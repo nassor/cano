@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.18.0 - 2026-12-25
+
 ### Changed
 
 - **Breaking:** raised the minimum supported Rust version (MSRV) from `1.98.0` to `1.100.0`.
