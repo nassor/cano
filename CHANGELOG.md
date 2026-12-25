@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Changed
+
+- **Breaking:** raised the minimum supported Rust version (MSRV) from `1.98.0` to `1.100.0`.
+- **Breaking:** upgraded optional and re-exported dependencies to new major versions: `redb` `5.0`, `metrics` `0.25`, `deadpool-postgres` `0.15`, `async-nats` `0.53`, and `wasip3` `0.12`. Updated `smallvec` to `2.0` and bumped compatible and development dependencies (`tokio` `1.55`, `tracing` `0.1.45`, `tokio-postgres` `0.7.19`, `cuca` `0.11`, `wide` `1.8`, `metrics-util` `0.21`, `metrics-tracing-context` `0.19`, `testcontainers` `0.29`). Adapted `cano/src/rate_limit.rs` for `smallvec` `2.0` and imported `redb::ReadableTable` in `cano/src/store/redb.rs` and `cano/examples/workflow_resources.rs`.
+- **Breaking:** `store-nats` no longer enables `async-nats`'s `nkeys` feature by default, removing the transitive `nkeys`, `ed25519-dalek`, and `curve25519-dalek` crates (`RUSTSEC-2026-0620`). Applications using NKey or JWT credentials can enable `async-nats` with the `nkeys` feature directly.
+
 ## 0.17.0 - 2026-11-19
 
 ### Added

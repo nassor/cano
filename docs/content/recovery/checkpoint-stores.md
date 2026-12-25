@@ -297,7 +297,9 @@ per-append 16-byte token so retried appends after a lost ACK match only their ow
 <code>NatsStore</code> keeps every run in one JetStream Key/Value bucket,
 <code>cano_checkpoints</code> by default (<code>DEFAULT_CHECKPOINT_BUCKET</code>, stream <code>KV_cano_checkpoints</code>). The module
 <code>cano::store::nats</code> re-exports <a href="https://docs.rs/async-nats">async-nats</a>.
-Clones share the client.
+Clones share the client. <code>store-nats</code> does not enable <code>async-nats</code>'s
+<code>nkeys</code> feature by default; applications using NKey or JWT credentials should add
+<code>async-nats</code> with the <code>nkeys</code> feature in their own <code>Cargo.toml</code>.
 </p>
 <p>
 With the <code>scheduler</code> feature <code>NatsStore</code> also implements <code>SchedulerStore</code> in a

@@ -170,7 +170,7 @@ Each of these is opt-in and costs nothing when unused: the FSM dispatch path sta
 <p>Full coverage: the <a href="resilience/">Resilience</a>, <a href="recovery/">Recovery</a>, <a href="saga/">Saga</a> and <a href="observers/">Observers</a> guides.</p>
 
 <h2>Getting started</h2>
-<p>Cano requires Rust 1.98.0 or later (edition 2024), or Rust 1.100.0+ for WASI Preview 3 (<code>wasm32-wasip3</code>). Add it to your <code>Cargo.toml</code>:</p>
+<p>Cano requires Rust 1.100.0 or later (edition 2024). Add it to your <code>Cargo.toml</code>:</p>
 
 <div class="getting-started-code">
 

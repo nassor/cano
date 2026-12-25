@@ -5,7 +5,9 @@
 //!
 //! Compiled with the `store-nats` feature. [`async_nats`] is re-exported here so you can
 //! build [`ConnectOptions`](async_nats::ConnectOptions), a client or a JetStream context
-//! without adding it as a dependency.
+//! without adding it as a dependency. `store-nats` does not enable `async-nats`'s `nkeys`
+//! feature by default; applications using NKey or JWT credentials should add `async-nats`
+//! with the `nkeys` feature in their own `Cargo.toml`.
 //!
 //! ## Bucket layout
 //!
