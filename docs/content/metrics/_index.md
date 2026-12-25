@@ -59,11 +59,11 @@ enables every optional feature (<code>scheduler</code>, <code>tracing</code>, <c
 ```toml
 [dependencies]
 cano = { version = "@CANO_MINOR@", features = ["metrics"] }
-metrics = "0.24"
+metrics = "0.25"
 
 # The metrics crate is a facade, so you also need a recorder or exporter:
-metrics-exporter-prometheus = "0.18"                                  # for production
-# or: metrics-util = { version = "0.20", features = ["debugging"] }   # for debugging snapshots
+metrics-exporter-prometheus = "0.19"                                  # for production
+# or: metrics-util = { version = "0.21", features = ["debugging"] }   # for debugging snapshots
 ```
 
 <p>
@@ -343,9 +343,9 @@ your application. Cano never depends on it, in the same way it never depends on
 ```toml
 [dependencies]
 cano = { version = "@CANO_MINOR@", features = ["metrics", "tracing"] }
-metrics = "0.24"
-metrics-util = "0.20"
-metrics-tracing-context = "0.18"
+metrics = "0.25"
+metrics-util = "0.21"
+metrics-tracing-context = "0.19"
 tracing-subscriber = "0.3"
 ```
 

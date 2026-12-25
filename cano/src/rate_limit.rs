@@ -921,7 +921,7 @@ impl MultiRateLimiter {
         // keeps the reservation list on the stack and avoids a heap allocation
         // per acquire on the multi-limiter hot path (the paced `acquire_for`
         // loop re-runs this on every retry).
-        let mut held: SmallVec<[Reservation; 8]> = SmallVec::new();
+        let mut held: SmallVec<Reservation, 8> = SmallVec::new();
         for tier in &self.tiers {
             if (!only.is_empty() && !only.contains(&tier.name)) || tier.cost == 0 {
                 continue;
@@ -961,7 +961,7 @@ impl Resource for MultiRateLimiter {}
 /// refills or resets on its own clock).
 #[must_use = "the permit marks the rate-limited call's scope"]
 pub struct MultiPermit {
-    _reservations: SmallVec<[Reservation; 8]>,
+    _reservations: SmallVec<Reservation, 8>,
 }
 
 impl std::fmt::Debug for MultiPermit {

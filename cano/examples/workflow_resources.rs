@@ -28,7 +28,7 @@
 //! cargo run --example workflow_resources
 //! ```
 use cano::prelude::*;
-use redb::{Database, ReadableDatabase, TableDefinition};
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
