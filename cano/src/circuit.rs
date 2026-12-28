@@ -65,12 +65,34 @@
 
 use crate::error::CanoError;
 use crate::resource::Resource;
+use crate::sync::Mutex;
 use cano_macros::resource;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "tracing")]
 use tracing::info;
+
+const TAG_MASK: u64 = 0b11;
+const TAG_CLOSED: u64 = 0;
+const TAG_OPEN: u64 = 1;
+const TAG_HALF_OPEN: u64 = 2;
+const EPOCH_MASK: u64 = (1u64 << 62) - 1;
+
+#[inline]
+const fn pack_state(epoch: u64, tag: u64) -> u64 {
+    ((epoch & EPOCH_MASK) << 2) | (tag & TAG_MASK)
+}
+
+#[inline]
+const fn state_tag(state: CircuitState) -> u64 {
+    match state {
+        CircuitState::Closed => TAG_CLOSED,
+        CircuitState::Open { .. } => TAG_OPEN,
+        CircuitState::HalfOpen => TAG_HALF_OPEN,
+    }
+}
 
 /// Policy parameters controlling [`CircuitBreaker`] state transitions.
 #[derive(Debug, Clone)]
@@ -148,7 +170,7 @@ impl Inner {
     }
 
     fn bump_epoch(&mut self) {
-        self.epoch = self.epoch.wrapping_add(1);
+        self.epoch = self.epoch.wrapping_add(1) & EPOCH_MASK;
     }
 
     /// Apply a state transition: install the new state, reset the half-open
@@ -161,6 +183,231 @@ impl Inner {
     }
 }
 
+#[derive(Debug)]
+struct BreakerInner {
+    policy: CircuitPolicy,
+    created_at: Instant,
+    /// Packed `(epoch << 2) | state_tag` for lock-free `Closed` / `Open` fast paths.
+    packed: AtomicU64,
+    /// Mirrors `Inner::consecutive_failures` so `record_success` can skip locking in
+    /// steady-state `Closed` when no failures are pending.
+    consecutive_failures: AtomicU32,
+    /// `Open` expiry as nanoseconds since `created_at` (`u64::MAX` when saturated).
+    open_until_nanos: AtomicU64,
+    state: Mutex<Inner>,
+}
+
+impl BreakerInner {
+    fn sync_open_deadline(&self, until: Instant) {
+        let nanos = until
+            .saturating_duration_since(self.created_at)
+            .as_nanos()
+            .min(u128::from(u64::MAX)) as u64;
+        self.open_until_nanos.store(nanos, Ordering::Release);
+    }
+
+    fn try_acquire_raw(&self) -> Result<(bool, u64), CanoError> {
+        let p = self.packed.load(Ordering::Acquire);
+        let tag = p & TAG_MASK;
+        if tag == TAG_CLOSED {
+            #[cfg(feature = "metrics")]
+            crate::metrics::circuit_acquire("acquired");
+            return Ok((false, p >> 2));
+        }
+        if tag == TAG_OPEN {
+            let until_ns = self.open_until_nanos.load(Ordering::Acquire);
+            if self.created_at.elapsed().as_nanos() < u128::from(until_ns)
+                && self.packed.load(Ordering::Acquire) == p
+            {
+                #[cfg(feature = "metrics")]
+                crate::metrics::circuit_acquire("rejected");
+                return Err(CanoError::circuit_open(
+                    "circuit breaker open: rejecting call",
+                ));
+            }
+        }
+
+        let mut inner = self.state.lock();
+
+        // Lazy Open -> HalfOpen transition. We only flip when a caller actually
+        // tries to acquire; no background task is required. The epoch bump
+        // here invalidates any still-in-flight permits issued during the prior
+        // Open / Closed session, so their outcomes won't corrupt this probe.
+        if let CircuitState::Open { until } = inner.state
+            && Instant::now() >= until
+        {
+            inner.transition(CircuitState::HalfOpen);
+            self.packed
+                .store(pack_state(inner.epoch, TAG_HALF_OPEN), Ordering::Release);
+            #[cfg(feature = "tracing")]
+            info!(
+                half_open_max_calls = self.policy.half_open_max_calls,
+                "circuit breaker transition: Open -> HalfOpen"
+            );
+            #[cfg(feature = "metrics")]
+            crate::metrics::circuit_transition("open_to_halfopen");
+        }
+
+        let epoch = inner.epoch;
+        let result = match inner.state {
+            CircuitState::Closed => Ok((false, epoch)),
+            CircuitState::Open { .. } => Err(CanoError::circuit_open(
+                "circuit breaker open: rejecting call",
+            )),
+            CircuitState::HalfOpen => {
+                if inner.half_open_in_flight >= self.policy.half_open_max_calls {
+                    Err(CanoError::circuit_half_open_busy(
+                        "circuit breaker half-open: trial slot exhausted",
+                    ))
+                } else {
+                    inner.half_open_in_flight += 1;
+                    Ok((true, epoch))
+                }
+            }
+        };
+        drop(inner);
+        #[cfg(feature = "metrics")]
+        crate::metrics::circuit_acquire(if result.is_ok() {
+            "acquired"
+        } else {
+            "rejected"
+        });
+        result
+    }
+
+    fn record_success_raw(&self, was_half_open: bool, permit_epoch: u64) {
+        let p = self.packed.load(Ordering::Acquire);
+        if permit_epoch != (p >> 2) {
+            // Stale outcome from a prior epoch — skip accounting and metrics.
+            return;
+        }
+        if !was_half_open
+            && (p & TAG_MASK) == TAG_CLOSED
+            && self.consecutive_failures.load(Ordering::Acquire) == 0
+        {
+            #[cfg(feature = "metrics")]
+            crate::metrics::circuit_outcome("success");
+            return;
+        }
+
+        let mut inner = self.state.lock();
+
+        // Re-check under the lock in case a transition raced past the fast path.
+        if permit_epoch != inner.epoch {
+            return;
+        }
+        #[cfg(feature = "metrics")]
+        crate::metrics::circuit_outcome("success");
+
+        if was_half_open && inner.half_open_in_flight > 0 {
+            inner.half_open_in_flight -= 1;
+        }
+
+        match inner.state {
+            CircuitState::Closed => {
+                if inner.consecutive_failures != 0 {
+                    inner.consecutive_failures = 0;
+                    self.consecutive_failures.store(0, Ordering::Release);
+                }
+            }
+            CircuitState::HalfOpen => {
+                inner.half_open_successes = inner.half_open_successes.saturating_add(1);
+                if inner.half_open_successes >= self.policy.half_open_max_calls {
+                    inner.consecutive_failures = 0;
+                    self.consecutive_failures.store(0, Ordering::Release);
+                    inner.transition(CircuitState::Closed);
+                    self.packed.store(
+                        pack_state(inner.epoch, state_tag(inner.state)),
+                        Ordering::Release,
+                    );
+                    #[cfg(feature = "tracing")]
+                    info!(
+                        successes = self.policy.half_open_max_calls,
+                        "circuit breaker transition: HalfOpen -> Closed"
+                    );
+                    #[cfg(feature = "metrics")]
+                    crate::metrics::circuit_transition("halfopen_to_closed");
+                }
+            }
+            CircuitState::Open { .. } => {
+                // Unreachable when epoch is current — any transition out of
+                // Closed/HalfOpen would have bumped the epoch.
+                debug_assert!(
+                    false,
+                    "record_success on Open with current epoch is unreachable; epoch tracking should have filtered the stale outcome"
+                );
+            }
+        }
+    }
+
+    fn do_record_failure(&self, was_half_open: bool, permit_epoch: u64) {
+        if permit_epoch != (self.packed.load(Ordering::Acquire) >> 2) {
+            return;
+        }
+
+        let mut inner = self.state.lock();
+
+        // Stale outcome from a prior epoch — see `record_success_raw` for rationale.
+        // Skip the metric too, so stale permits can't inflate the totals.
+        if permit_epoch != inner.epoch {
+            return;
+        }
+        #[cfg(feature = "metrics")]
+        crate::metrics::circuit_outcome("failure");
+
+        if was_half_open && inner.half_open_in_flight > 0 {
+            inner.half_open_in_flight -= 1;
+        }
+
+        match inner.state {
+            CircuitState::Closed => {
+                inner.consecutive_failures = inner.consecutive_failures.saturating_add(1);
+                self.consecutive_failures
+                    .store(inner.consecutive_failures, Ordering::Release);
+                if inner.consecutive_failures >= self.policy.failure_threshold {
+                    let until = open_deadline(self.policy.reset_timeout);
+                    inner.transition(CircuitState::Open { until });
+                    self.sync_open_deadline(until);
+                    self.packed
+                        .store(pack_state(inner.epoch, TAG_OPEN), Ordering::Release);
+                    #[cfg(feature = "tracing")]
+                    info!(
+                        failure_threshold = self.policy.failure_threshold,
+                        reset_timeout_ms = self.policy.reset_timeout.as_millis() as u64,
+                        "circuit breaker transition: Closed -> Open"
+                    );
+                    #[cfg(feature = "metrics")]
+                    crate::metrics::circuit_transition("closed_to_open");
+                }
+            }
+            CircuitState::HalfOpen => {
+                // `consecutive_failures` is only read in the Closed arm; the path back
+                // to Closed (via HalfOpen -> Closed) resets it. No write needed here.
+                let until = open_deadline(self.policy.reset_timeout);
+                inner.transition(CircuitState::Open { until });
+                self.sync_open_deadline(until);
+                self.packed
+                    .store(pack_state(inner.epoch, TAG_OPEN), Ordering::Release);
+                #[cfg(feature = "tracing")]
+                info!(
+                    reset_timeout_ms = self.policy.reset_timeout.as_millis() as u64,
+                    "circuit breaker transition: HalfOpen -> Open"
+                );
+                #[cfg(feature = "metrics")]
+                crate::metrics::circuit_transition("halfopen_to_open");
+            }
+            CircuitState::Open { .. } => {
+                // Unreachable when epoch is current; the epoch check above filters
+                // stale outcomes from prior state-machine sessions.
+                debug_assert!(
+                    false,
+                    "record_failure on Open with current epoch is unreachable; epoch tracking should have filtered the stale outcome"
+                );
+            }
+        }
+    }
+}
+
 /// A reusable circuit breaker.
 ///
 /// **Availability:** since `0.11.0` · **wasm-supported**
@@ -170,8 +417,7 @@ impl Inner {
 /// caller. See the [module documentation](self) for the state-machine semantics.
 #[derive(Debug, Clone)]
 pub struct CircuitBreaker {
-    inner: Arc<Mutex<Inner>>,
-    policy: CircuitPolicy,
+    inner: Arc<BreakerInner>,
 }
 
 /// Upper bound on `CircuitPolicy::half_open_max_calls`.
@@ -245,19 +491,26 @@ impl CircuitBreaker {
             policy.half_open_max_calls
         );
         Self {
-            inner: Arc::new(Mutex::new(Inner::new())),
-            policy,
+            inner: Arc::new(BreakerInner {
+                policy,
+                created_at: Instant::now(),
+                packed: AtomicU64::new(pack_state(0, TAG_CLOSED)),
+                consecutive_failures: AtomicU32::new(0),
+                open_until_nanos: AtomicU64::new(0),
+                state: Mutex::new(Inner::new()),
+            }),
         }
     }
 
     /// Return the policy this breaker was constructed with.
+    #[inline]
     pub fn policy(&self) -> &CircuitPolicy {
-        &self.policy
+        &self.inner.policy
     }
 
     /// Inspect the current state. Useful for observability and tests.
     pub fn state(&self) -> CircuitState {
-        let inner = self.inner.lock().expect("circuit breaker mutex poisoned");
+        let inner = self.inner.state.lock();
         inner.state
     }
 
@@ -276,52 +529,21 @@ impl CircuitBreaker {
     /// has `half_open_max_calls` trials in flight — the breaker has recovered but every
     /// probe slot is occupied, so callers can distinguish the two back-off strategies.
     pub fn try_acquire(&self) -> Result<Permit, CanoError> {
-        let mut inner = self.inner.lock().expect("circuit breaker mutex poisoned");
+        self.inner
+            .try_acquire_raw()
+            .map(|(was_half_open, epoch)| Permit::new(Arc::clone(&self.inner), was_half_open, epoch))
+    }
 
-        // Lazy Open -> HalfOpen transition. We only flip when a caller actually
-        // tries to acquire; no background task is required. The epoch bump
-        // here invalidates any still-in-flight permits issued during the prior
-        // Open / Closed session, so their outcomes won't corrupt this probe.
-        if let CircuitState::Open { until } = inner.state
-            && Instant::now() >= until
-        {
-            inner.transition(CircuitState::HalfOpen);
-            #[cfg(feature = "tracing")]
-            info!(
-                half_open_max_calls = self.policy.half_open_max_calls,
-                "circuit breaker transition: Open -> HalfOpen"
-            );
-            #[cfg(feature = "metrics")]
-            crate::metrics::circuit_transition("open_to_halfopen");
-        }
-
-        let epoch = inner.epoch;
-        let result = match inner.state {
-            CircuitState::Closed => Ok(Permit::new(self.clone(), false, epoch)),
-            CircuitState::Open { .. } => Err(CanoError::circuit_open(
-                "circuit breaker open: rejecting call",
-            )),
-            CircuitState::HalfOpen => {
-                if inner.half_open_in_flight >= self.policy.half_open_max_calls {
-                    Err(CanoError::circuit_half_open_busy(
-                        "circuit breaker half-open: trial slot exhausted",
-                    ))
-                } else {
-                    inner.half_open_in_flight += 1;
-                    Ok(Permit::new(self.clone(), true, epoch))
-                }
-            }
-        };
-        #[cfg(feature = "metrics")]
-        {
-            drop(inner);
-            crate::metrics::circuit_acquire(if result.is_ok() {
-                "acquired"
-            } else {
-                "rejected"
-            });
-        }
-        result
+    #[inline]
+    pub(crate) fn try_acquire_borrowed(&self) -> Result<BorrowedPermit<'_>, CanoError> {
+        self.inner
+            .try_acquire_raw()
+            .map(|(was_half_open, epoch)| BorrowedPermit {
+                inner: &self.inner,
+                was_half_open,
+                consumed: false,
+                epoch,
+            })
     }
 
     /// Record a successful call, consuming the permit.
@@ -331,49 +553,15 @@ impl CircuitBreaker {
     /// have been observed.
     pub fn record_success(&self, mut permit: Permit) {
         permit.consumed = true;
-        let mut inner = self.inner.lock().expect("circuit breaker mutex poisoned");
+        self.inner
+            .record_success_raw(permit.was_half_open, permit.epoch);
+    }
 
-        // Stale outcome from a prior epoch: the in-flight slot, if any, was
-        // already wiped by `reset_half_open()` at the transition. Skip both
-        // counter accounting and the in-flight decrement — and do NOT emit the
-        // outcome metric, so a stale permit can't inflate the totals.
-        if permit.epoch != inner.epoch {
-            return;
-        }
-        #[cfg(feature = "metrics")]
-        crate::metrics::circuit_outcome("success");
-
-        if permit.was_half_open && inner.half_open_in_flight > 0 {
-            inner.half_open_in_flight -= 1;
-        }
-
-        match inner.state {
-            CircuitState::Closed => {
-                inner.consecutive_failures = 0;
-            }
-            CircuitState::HalfOpen => {
-                inner.half_open_successes = inner.half_open_successes.saturating_add(1);
-                if inner.half_open_successes >= self.policy.half_open_max_calls {
-                    inner.consecutive_failures = 0;
-                    inner.transition(CircuitState::Closed);
-                    #[cfg(feature = "tracing")]
-                    info!(
-                        successes = self.policy.half_open_max_calls,
-                        "circuit breaker transition: HalfOpen -> Closed"
-                    );
-                    #[cfg(feature = "metrics")]
-                    crate::metrics::circuit_transition("halfopen_to_closed");
-                }
-            }
-            CircuitState::Open { .. } => {
-                // Unreachable when epoch is current — any transition out of
-                // Closed/HalfOpen would have bumped the epoch.
-                debug_assert!(
-                    false,
-                    "record_success on Open with current epoch is unreachable; epoch tracking should have filtered the stale outcome"
-                );
-            }
-        }
+    #[inline]
+    pub(crate) fn record_success_borrowed(&self, mut permit: BorrowedPermit<'_>) {
+        permit.consumed = true;
+        self.inner
+            .record_success_raw(permit.was_half_open, permit.epoch);
     }
 
     /// Record a failed call, consuming the permit.
@@ -383,64 +571,15 @@ impl CircuitBreaker {
     /// with a fresh cool-down deadline.
     pub fn record_failure(&self, mut permit: Permit) {
         permit.consumed = true;
-        self.do_record_failure(permit.was_half_open, permit.epoch);
+        self.inner
+            .do_record_failure(permit.was_half_open, permit.epoch);
     }
 
-    fn do_record_failure(&self, was_half_open: bool, permit_epoch: u64) {
-        let mut inner = self.inner.lock().expect("circuit breaker mutex poisoned");
-
-        // Stale outcome from a prior epoch — see `record_success` for rationale.
-        // Skip the metric too, so stale permits can't inflate the totals.
-        if permit_epoch != inner.epoch {
-            return;
-        }
-        #[cfg(feature = "metrics")]
-        crate::metrics::circuit_outcome("failure");
-
-        if was_half_open && inner.half_open_in_flight > 0 {
-            inner.half_open_in_flight -= 1;
-        }
-
-        match inner.state {
-            CircuitState::Closed => {
-                inner.consecutive_failures = inner.consecutive_failures.saturating_add(1);
-                if inner.consecutive_failures >= self.policy.failure_threshold {
-                    inner.transition(CircuitState::Open {
-                        until: open_deadline(self.policy.reset_timeout),
-                    });
-                    #[cfg(feature = "tracing")]
-                    info!(
-                        failure_threshold = self.policy.failure_threshold,
-                        reset_timeout_ms = self.policy.reset_timeout.as_millis() as u64,
-                        "circuit breaker transition: Closed -> Open"
-                    );
-                    #[cfg(feature = "metrics")]
-                    crate::metrics::circuit_transition("closed_to_open");
-                }
-            }
-            CircuitState::HalfOpen => {
-                // `consecutive_failures` is only read in the Closed arm; the path back
-                // to Closed (via HalfOpen -> Closed) resets it. No write needed here.
-                inner.transition(CircuitState::Open {
-                    until: open_deadline(self.policy.reset_timeout),
-                });
-                #[cfg(feature = "tracing")]
-                info!(
-                    reset_timeout_ms = self.policy.reset_timeout.as_millis() as u64,
-                    "circuit breaker transition: HalfOpen -> Open"
-                );
-                #[cfg(feature = "metrics")]
-                crate::metrics::circuit_transition("halfopen_to_open");
-            }
-            CircuitState::Open { .. } => {
-                // Unreachable when epoch is current; the epoch check above filters
-                // stale outcomes from prior state-machine sessions.
-                debug_assert!(
-                    false,
-                    "record_failure on Open with current epoch is unreachable; epoch tracking should have filtered the stale outcome"
-                );
-            }
-        }
+    #[inline]
+    pub(crate) fn record_failure_borrowed(&self, mut permit: BorrowedPermit<'_>) {
+        permit.consumed = true;
+        self.inner
+            .do_record_failure(permit.was_half_open, permit.epoch);
     }
 }
 
@@ -455,7 +594,7 @@ impl Resource for CircuitBreaker {}
 /// when the caller panics or returns early.
 #[must_use = "drop a Permit only as a deliberate failure signal; pass it to record_success or record_failure to indicate the call outcome"]
 pub struct Permit {
-    breaker: CircuitBreaker,
+    inner: Arc<BreakerInner>,
     was_half_open: bool,
     consumed: bool,
     /// Epoch the permit was issued in. Used at consumption time to ignore
@@ -464,9 +603,9 @@ pub struct Permit {
 }
 
 impl Permit {
-    fn new(breaker: CircuitBreaker, was_half_open: bool, epoch: u64) -> Self {
+    fn new(inner: Arc<BreakerInner>, was_half_open: bool, epoch: u64) -> Self {
         Self {
-            breaker,
+            inner,
             was_half_open,
             consumed: false,
             epoch,
@@ -487,7 +626,25 @@ impl std::fmt::Debug for Permit {
 impl Drop for Permit {
     fn drop(&mut self) {
         if !self.consumed {
-            self.breaker
+            self.inner
+                .do_record_failure(self.was_half_open, self.epoch);
+        }
+    }
+}
+
+/// Borrowed internal permit used by the retry loop to skip per-attempt `Arc` refcount RMWs.
+pub(crate) struct BorrowedPermit<'a> {
+    inner: &'a BreakerInner,
+    was_half_open: bool,
+    consumed: bool,
+    epoch: u64,
+}
+
+impl Drop for BorrowedPermit<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if !self.consumed {
+            self.inner
                 .do_record_failure(self.was_half_open, self.epoch);
         }
     }
@@ -983,6 +1140,71 @@ mod tests {
         });
         // 6 × 30 attempts ≫ threshold 5 -> Open; state() reads cleanly (no poison / deadlock).
         assert!(matches!(breaker.state(), CircuitState::Open { .. }));
+    }
+
+    #[test]
+    fn circuit_breaker_size_is_single_arc() {
+        assert_eq!(
+            std::mem::size_of::<CircuitBreaker>(),
+            std::mem::size_of::<Arc<()>>()
+        );
+    }
+
+    #[test]
+    fn borrowed_permit_success_failure_and_drop() {
+        let breaker = CircuitBreaker::new(CircuitPolicy {
+            failure_threshold: 2,
+            reset_timeout: Duration::from_secs(60),
+            half_open_max_calls: 1,
+        });
+        let p = breaker.try_acquire_borrowed().unwrap();
+        breaker.record_success_borrowed(p);
+        assert_eq!(breaker.state(), CircuitState::Closed);
+
+        let p = breaker.try_acquire_borrowed().unwrap();
+        breaker.record_failure_borrowed(p);
+        assert_eq!(breaker.state(), CircuitState::Closed);
+
+        {
+            let _dropped = breaker.try_acquire_borrowed().unwrap();
+        }
+        assert!(matches!(breaker.state(), CircuitState::Open { .. }));
+        assert!(matches!(
+            breaker.try_acquire_borrowed(),
+            Err(CanoError::CircuitOpen(_))
+        ));
+    }
+
+    #[test]
+    fn concurrent_transitions_under_atomic_fast_path() {
+        let breaker = CircuitBreaker::new(CircuitPolicy {
+            failure_threshold: 2,
+            reset_timeout: Duration::from_millis(5),
+            half_open_max_calls: 2,
+        });
+        std::thread::scope(|s| {
+            for tid in 0..8 {
+                let b = breaker.clone();
+                s.spawn(move || {
+                    for i in 0..200 {
+                        match b.try_acquire() {
+                            Ok(permit) => match (tid + i) % 5 {
+                                0 => b.record_failure(permit),
+                                1 => drop(permit),
+                                _ => b.record_success(permit),
+                            },
+                            Err(CanoError::CircuitOpen(_) | CanoError::CircuitHalfOpenBusy(_)) => {
+                                if i % 20 == 0 {
+                                    std::thread::sleep(Duration::from_millis(6));
+                                }
+                            }
+                            Err(other) => panic!("unexpected error: {other:?}"),
+                        }
+                    }
+                });
+            }
+        });
+        let _ = breaker.state();
     }
 }
 

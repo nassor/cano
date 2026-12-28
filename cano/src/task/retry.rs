@@ -484,7 +484,7 @@ where
                 // the task and we do not consume a retry attempt — immediate retries
                 // would only add load to a dependency the breaker is already protecting.
                 let permit = match breaker {
-                    Some(b) => match b.try_acquire() {
+                    Some(b) => match b.try_acquire_borrowed() {
                         Ok(p) => Some(p),
                         Err(e) => {
                             #[cfg(feature = "tracing")]
@@ -507,8 +507,8 @@ where
 
                 if let (Some(b), Some(p)) = (breaker, permit) {
                     match &attempt_outcome {
-                        Ok(_) => b.record_success(p),
-                        Err(_) => b.record_failure(p),
+                        Ok(_) => b.record_success_borrowed(p),
+                        Err(_) => b.record_failure_borrowed(p),
                     }
                 }
 
