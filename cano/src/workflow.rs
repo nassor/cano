@@ -84,7 +84,7 @@ use crate::error::CanoError;
 use crate::observer::WorkflowObserver;
 use crate::resource::Resources;
 use crate::saga::ErasedCompensatable;
-use crate::task::{Task, TaskConfig};
+use crate::task::Task;
 
 #[cfg(feature = "tracing")]
 use tracing::{Instrument, Span, info_span};
@@ -95,7 +95,7 @@ mod join;
 #[cfg(all(test, feature = "runtime-tokio"))]
 pub(crate) mod test_support;
 
-use execution::Entry;
+use execution::{Entry, SplitBranch, StateSlot};
 pub use execution::StateEntry;
 pub use join::{JoinConfig, JoinStrategy};
 
@@ -227,8 +227,9 @@ pub struct Workflow<TState>
 where
     TState: Clone + std::fmt::Debug + std::hash::Hash + Eq + Send + Sync + 'static,
 {
-    /// What each state runs. `Arc`-wrapped so cloning a workflow shares the entries.
-    states: HashMap<TState, Arc<Entry<TState>>>,
+    /// What each state runs. `Arc`-wrapped so cloning a workflow shares the entries
+    /// and lazily cached `Debug` labels.
+    states: HashMap<TState, Arc<StateSlot<TState>>>,
     /// Shared resources for all tasks
     pub(crate) resources: Arc<Resources>,
     /// Total wall-clock budget for the entire `orchestrate` / `resume_from` call.
@@ -243,6 +244,8 @@ where
     /// Exit states that terminate workflow. Stored as a Vec because typical
     /// workflows have ≤16 exit states; linear scan beats HashSet on cache locality.
     exit_states: Vec<TState>,
+    /// Lazily cached `Debug` labels matching `exit_states` by index.
+    exit_labels: Vec<OnceLock<Arc<str>>>,
     /// Cached result of `validate()`. Populated on the first `orchestrate` call;
     /// subsequent calls read this and skip the O(states + splits) validation walk.
     validated: OnceLock<Result<(), CanoError>>,
@@ -286,6 +289,7 @@ where
             total_timeout: None,
             compensation_timeout: None,
             exit_states: Vec::new(),
+            exit_labels: Vec::new(),
             validated: OnceLock::new(),
             observers: Arc::new([]),
             compensators: HashMap::new(),
@@ -455,7 +459,7 @@ where
     /// Replaces any handler previously registered for `state`. Infallible.
     pub fn register<T: Registrable<TState>>(mut self, state: TState, task: T) -> Self {
         let entry = task.into_entry().0;
-        self.states.insert(state, Arc::new(entry));
+        self.states.insert(state, Arc::new(StateSlot::new(entry)));
         self.rebuild_compensators();
         self.validated = OnceLock::new();
         self
@@ -476,23 +480,24 @@ where
     where
         T: Task<TState> + 'static,
     {
-        let mut configs: Vec<Arc<TaskConfig>> = Vec::new();
+        let mut branches: Vec<SplitBranch<TState>> = Vec::new();
         let mut names: Vec<Cow<'static, str>> = Vec::new();
-        let mut arc_tasks: Vec<Arc<dyn Task<TState>>> = Vec::new();
         for t in tasks {
-            configs.push(Arc::new(t.config()));
+            let config = t.config();
             names.push(t.name());
-            arc_tasks.push(Arc::new(t));
+            branches.push(SplitBranch {
+                task: Box::new(t),
+                config,
+            });
         }
 
         self.states.insert(
             state,
-            Arc::new(Entry::Split {
-                tasks: arc_tasks,
-                configs,
+            Arc::new(StateSlot::new(Entry::Split {
+                branches: Arc::from(branches),
                 names,
                 join_config,
-            }),
+            })),
         );
         self.rebuild_compensators();
         self.validated = OnceLock::new();
@@ -504,8 +509,8 @@ where
     /// a stale compensator reachable by name.
     fn rebuild_compensators(&mut self) {
         self.compensators.clear();
-        for entry in self.states.values() {
-            if let Entry::Compensatable { task, name, .. } = &**entry {
+        for slot in self.states.values() {
+            if let Entry::Compensatable { task, name, .. } = &slot.entry {
                 self.compensators
                     .entry(Arc::clone(name))
                     .or_insert_with(|| Arc::clone(task));
@@ -517,6 +522,7 @@ where
     pub fn add_exit_state(mut self, state: TState) -> Self {
         if !self.exit_states.contains(&state) {
             self.exit_states.push(state);
+            self.exit_labels.push(OnceLock::new());
         }
         self.validated = OnceLock::new();
         self
@@ -530,6 +536,7 @@ where
         for state in states {
             if !self.exit_states.contains(&state) {
                 self.exit_states.push(state);
+                self.exit_labels.push(OnceLock::new());
             }
         }
         self.validated = OnceLock::new();
@@ -705,7 +712,7 @@ where
     pub(crate) fn has_suspend_states(&self) -> bool {
         self.states
             .values()
-            .any(|e| matches!(**e, Entry::Suspend { .. }))
+            .any(|s| matches!(s.entry, Entry::Suspend { .. }))
     }
 
     /// Validate the workflow configuration.
@@ -762,8 +769,8 @@ where
         }
         // Check duplicate compensator names across currently registered states.
         let mut seen_comp_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for entry in self.states.values() {
-            if let Entry::Compensatable { name, .. } = &**entry
+        for slot in self.states.values() {
+            if let Entry::Compensatable { name, .. } = &slot.entry
                 && !seen_comp_names.insert(name.as_ref())
             {
                 return Err(CanoError::configuration(format!(
@@ -793,8 +800,8 @@ where
         }
         // Each join_state in a Split entry must either be registered or an exit state;
         // otherwise orchestration will always error at runtime after the split completes.
-        for entry in self.states.values() {
-            if let Entry::Split { join_config, .. } = &**entry {
+        for slot in self.states.values() {
+            if let Entry::Split { join_config, .. } = &slot.entry {
                 Self::validate_join_config(join_config)?;
                 let js = &join_config.join_state;
                 if !self.states.contains_key(js) && !self.exit_states.contains(js) {
@@ -1017,8 +1024,12 @@ where
     }
 
     /// `validate()`, computed once and cached: the workflow shape is immutable post-build.
+    #[inline]
     pub(crate) fn validate_cached(&self) -> Result<(), CanoError> {
-        self.validated.get_or_init(|| self.validate()).clone()
+        match self.validated.get_or_init(|| self.validate()) {
+            Ok(()) => Ok(()),
+            Err(e) => Err(e.clone()),
+        }
     }
 
     async fn run_workflow(
@@ -1038,8 +1049,13 @@ where
     ) -> Result<TState, CanoError> {
         #[cfg(feature = "metrics")]
         let _active = crate::metrics::WorkflowActiveGuard::new();
-        let started = std::time::Instant::now();
-        let total_budget = self.resolve_total_budget(started);
+        let started: Option<std::time::Instant> =
+            if cfg!(feature = "metrics") || self.total_timeout.is_some() {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
+        let total_budget = started.and_then(|s| self.resolve_total_budget(s));
         let result = self
             .execute_workflow_from(
                 initial_state,
@@ -1075,7 +1091,7 @@ where
     pub(crate) fn record_run_outcome(
         &self,
         result: &Result<TState, CanoError>,
-        started: std::time::Instant,
+        started: Option<std::time::Instant>,
     ) {
         #[cfg(feature = "metrics")]
         crate::metrics::workflow_run(
@@ -1085,7 +1101,7 @@ where
                 Err(e) if e.is_cancelled() => "cancelled",
                 Err(_) => "failed",
             },
-            started.elapsed(),
+            started.map_or(Duration::ZERO, |s| s.elapsed()),
         );
     }
 
@@ -1095,7 +1111,7 @@ where
     fn is_parked_at(&self, state: &TState) -> bool {
         !self.exit_states.contains(state)
             && matches!(
-                self.states.get(state).map(|e| &**e),
+                self.states.get(state).map(|s| &s.entry),
                 Some(Entry::Suspend { .. })
             )
     }
@@ -1112,8 +1128,8 @@ where
             total_timeout: self.total_timeout,
             compensation_timeout: self.compensation_timeout,
             exit_states: self.exit_states.clone(),
-            // Fresh OnceLock: cloned workflows re-validate on first orchestrate.
-            validated: OnceLock::new(),
+            exit_labels: self.exit_labels.clone(),
+            validated: self.validated.clone(),
             observers: Arc::clone(&self.observers),
             compensators: self.compensators.clone(),
             checkpoint_store: self.checkpoint_store.clone(),

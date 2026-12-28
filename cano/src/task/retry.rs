@@ -457,6 +457,40 @@ where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = Result<TState, CanoError>>,
 {
+    // Fast path for the default `TaskConfig::new()` (single attempt, no timeout, no breaker):
+    // await the future directly without entering `run_retry_loop` or nesting attempt closures.
+    if matches!(config.retry_mode, RetryMode::None)
+        && config.attempt_timeout.is_none()
+        && config.circuit_breaker.is_none()
+    {
+        #[cfg(feature = "tracing")]
+        info!(max_attempts = 1usize, "Starting task execution with retry logic");
+        let run = run_fn();
+        #[cfg(feature = "tracing")]
+        let run = {
+            let span = if tracing::enabled!(tracing::Level::INFO) {
+                info_span!("task_attempt", attempt = 1usize, max_attempts = 1usize)
+            } else {
+                tracing::Span::none()
+            };
+            run.instrument(span)
+        };
+        let outcome = run.await;
+        #[cfg(feature = "metrics")]
+        crate::metrics::task_attempt(outcome.is_ok());
+        #[cfg(feature = "tracing")]
+        match &outcome {
+            Ok(_) => info!(attempt = 1usize, "Task execution successful"),
+            Err(e) => error!(
+                error = %e,
+                final_attempt = 1usize,
+                max_attempts = 1usize,
+                "Task execution failed after all retry attempts"
+            ),
+        }
+        return outcome;
+    }
+
     let max_attempts = config.retry_mode.max_attempts();
     // Hoisted: the breaker reference is immutable for the lifetime of this call,
     // so re-reading the `Option` every iteration is wasted work on the hot path.
@@ -569,11 +603,14 @@ where
             // entered on this thread while other tasks run here (or exits on the wrong thread after
             // a migration), corrupting every trace on the runtime.
             #[cfg(feature = "tracing")]
-            let attempt_future = attempt_future.instrument(info_span!(
-                "task_attempt",
-                attempt = attempt + 1,
-                max_attempts
-            ));
+            let attempt_future = {
+                let span = if tracing::enabled!(tracing::Level::INFO) {
+                    info_span!("task_attempt", attempt = attempt + 1, max_attempts)
+                } else {
+                    tracing::Span::none()
+                };
+                attempt_future.instrument(span)
+            };
             attempt_future
         },
         |failed_attempts| obs.on_retry(failed_attempts),

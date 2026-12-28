@@ -9,9 +9,10 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::panic::AssertUnwindSafe;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use futures_util::FutureExt;
+use smallvec::SmallVec;
 
 use crate::checkpoint::CheckpointRow;
 use crate::error::CanoError;
@@ -44,6 +45,88 @@ pub(super) const MAX_TRANSITION_PATH: usize = 64;
 #[doc(hidden)]
 pub struct StateEntry<TState>(pub(crate) Entry<TState>);
 
+/// One branch of a split state, storing the task and its config inline inside one
+/// shared `Arc<[SplitBranch<TState>]>` slice.
+pub(crate) struct SplitBranch<TState> {
+    pub(crate) task: Box<dyn Task<TState>>,
+    pub(crate) config: TaskConfig,
+}
+
+/// Registered state entry paired with its lazily cached `Debug` label.
+pub(crate) struct StateSlot<TState> {
+    pub(crate) entry: Entry<TState>,
+    label: OnceLock<Arc<str>>,
+}
+
+impl<TState> StateSlot<TState> {
+    pub(crate) fn new(entry: Entry<TState>) -> Self {
+        Self {
+            entry,
+            label: OnceLock::new(),
+        }
+    }
+
+    #[inline]
+    fn label(&self, state: &TState) -> Arc<str>
+    where
+        TState: std::fmt::Debug,
+    {
+        Arc::clone(self.label.get_or_init(|| Arc::from(format!("{state:?}"))))
+    }
+}
+
+/// Stack-inlined bounded transition history: zero heap allocations for runs with
+/// `<= 8` transitions, promoting once to a bounded `VecDeque` ring buffer beyond that.
+enum TransitionPath<T> {
+    Inline(SmallVec<T, 8>),
+    Ring(VecDeque<T>),
+}
+
+impl<T> TransitionPath<T> {
+    fn from_prior(mut prior: Vec<T>) -> Self {
+        if let Some(excess) = prior.len().checked_sub(MAX_TRANSITION_PATH) {
+            prior.drain(..excess);
+        }
+        if prior.len() <= 8 {
+            Self::Inline(SmallVec::from_vec(prior))
+        } else {
+            let mut ring = VecDeque::with_capacity(MAX_TRANSITION_PATH);
+            ring.extend(prior);
+            Self::Ring(ring)
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, state: T) {
+        match self {
+            Self::Inline(buf) => {
+                if buf.len() < 8 {
+                    buf.push(state);
+                } else {
+                    let mut ring = VecDeque::with_capacity(MAX_TRANSITION_PATH);
+                    ring.extend(buf.drain(..));
+                    ring.push_back(state);
+                    *self = Self::Ring(ring);
+                }
+            }
+            Self::Ring(ring) => {
+                if ring.len() == MAX_TRANSITION_PATH {
+                    ring.pop_front();
+                }
+                ring.push_back(state);
+            }
+        }
+    }
+
+    #[inline]
+    fn as_slice(&mut self) -> &[T] {
+        match self {
+            Self::Inline(buf) => buf.as_slice(),
+            Self::Ring(ring) => ring.make_contiguous(),
+        }
+    }
+}
+
 /// A registered state's engine path, with the task's name and config captured once
 /// at registration (no per-dispatch virtual calls).
 pub(crate) enum Entry<TState> {
@@ -58,8 +141,7 @@ pub(crate) enum Entry<TState> {
     },
     /// Parallel tasks joined by `join_config` (`Workflow::register_split`).
     Split {
-        tasks: Vec<Arc<dyn Task<TState>>>,
-        configs: Vec<Arc<TaskConfig>>,
+        branches: Arc<[SplitBranch<TState>]>,
         names: Vec<Cow<'static, str>>,
         join_config: JoinConfig<TState>,
     },
@@ -208,11 +290,13 @@ where
     }
 }
 
-/// What a split's branches did: successful branch indices, failed branches with their
+/// What a split's branches did: successful branch indices (populated only when
+/// `track_indices` is true), success/completion counts, failed branches with their
 /// errors (`usize::MAX` = a branch whose `JoinSet` slot panicked or was aborted, index
 /// lost), and how many never completed.
 struct SplitOutcome {
     successes: Vec<usize>,
+    success_count: usize,
     errors: Vec<(usize, CanoError)>,
     cancelled: usize,
     completed_indices: Vec<bool>,
@@ -296,15 +380,11 @@ where
         let mut current_state = initial_state;
         let mut sequence = start_sequence;
         // Path of states entered so far (one push per loop iteration, including
-        // router states and the terminal exit state). Pre-populated with the
-        // resumed run's pre-crash path so the wrapped error's `path` field is
-        // truthful across crashes. Stored as `TState` to avoid per-iteration
-        // `format!` allocations on the success path; formatted to `Vec<String>`
-        // only when folded into a `WithStateContext` on failure.
-        let mut transitions_so_far: VecDeque<TState> = prior_transitions.into();
-        if let Some(excess) = transitions_so_far.len().checked_sub(MAX_TRANSITION_PATH) {
-            transitions_so_far.drain(..excess);
-        }
+        // router states and the terminal exit state). Kept inline on the stack
+        // for `<= 8` transitions and promoted to a bounded `VecDeque` ring buffer
+        // only when needed. Formatted to `Vec<String>` only on failure.
+        let mut transitions_so_far: TransitionPath<TState> =
+            TransitionPath::from_prior(prior_transitions);
 
         #[cfg(feature = "tracing")]
         info!(initial_state = ?current_state, "Starting workflow execution");
@@ -343,45 +423,68 @@ where
                         workflow_id.as_deref(),
                         compensation_stack,
                         &current_state,
-                        transitions_so_far.make_contiguous(),
+                        transitions_so_far.as_slice(),
                         CanoError::cancelled(),
                         total_budget,
                     )
                     .await;
             }
 
-            // The `Debug` label of the state being entered. Needed for observer
-            // `on_state_enter`, checkpoint rows, and the `metrics` feature's
-            // `state` label; skipped (no allocation) when none are in play — the
-            // common, zero-overhead case. Computed once per iteration and
-            // reused on every hot path below.
-            let need_state_label = !self.observers.is_empty()
-                || self.checkpoint_store.is_some()
-                || cfg!(feature = "metrics");
-            let state_label: Option<String> = if need_state_label {
-                Some(format!("{current_state:?}"))
-            } else {
-                None
-            };
-
             // Record the state being entered for state-context error wrapping.
             // Unconditional — every state entered (including Router and exit
             // states) appears in `transitions_so_far`, which keeps only the most
             // recent `MAX_TRANSITION_PATH` states so a cyclic workflow can't grow it
             // without bound.
-            if transitions_so_far.len() == MAX_TRANSITION_PATH {
-                transitions_so_far.pop_front();
+            transitions_so_far.push(current_state.clone());
+
+            let need_state_label = !self.observers.is_empty()
+                || self.checkpoint_store.is_some()
+                || cfg!(feature = "metrics");
+
+            // When no checkpoint store is attached, check `exit_states` before probing
+            // `self.states` to skip the wasted HashMap lookup on terminal states.
+            let has_checkpoint_store = self.checkpoint_store.is_some();
+            if !has_checkpoint_store
+                && let Some(exit_idx) = self.exit_states.iter().position(|s| s == &current_state)
+            {
+                if need_state_label {
+                    let label = self.exit_labels[exit_idx]
+                        .get_or_init(|| Arc::from(format!("{current_state:?}")));
+                    notify_observers(&self.observers, |o| o.on_state_enter(label));
+                }
+                #[cfg(feature = "tracing")]
+                info!(final_state = ?current_state, "Workflow completed successfully");
+                return Ok(current_state);
             }
-            transitions_so_far.push_back(current_state.clone());
+
+            // One map lookup per iteration; everything below borrows from it.
+            let slot: Option<&StateSlot<TState>> = self.states.get(&current_state).map(|s| &**s);
+            let entry: Option<&Entry<TState>> = slot.map(|s| &s.entry);
+
+            // Lazily cached `Debug` label of the state being entered; skipped when no
+            // observer, checkpoint store, or metrics feature needs it.
+            let state_label: Option<Arc<str>> = if need_state_label {
+                Some(if let Some(s) = slot {
+                    s.label(&current_state)
+                } else if let Some(exit_idx) =
+                    self.exit_states.iter().position(|s| s == &current_state)
+                {
+                    Arc::clone(
+                        self.exit_labels[exit_idx]
+                            .get_or_init(|| Arc::from(format!("{current_state:?}"))),
+                    )
+                } else {
+                    Arc::from(format!("{current_state:?}"))
+                })
+            } else {
+                None
+            };
 
             // Notify observers of every state entry, including the initial state
             // and any terminal exit state.
             if let Some(ref label) = state_label {
                 notify_observers(&self.observers, |o| o.on_state_enter(label));
             }
-
-            // One map lookup per iteration; everything below borrows from it.
-            let entry: Option<&Entry<TState>> = self.states.get(&current_state).map(|e| &**e);
 
             // Checkpoint this state entry before touching its task. One row per state —
             // a split is one state, hence one row regardless of fan-out. Router states
@@ -391,7 +494,7 @@ where
             // (`skip_entry_row`, first iteration only).
             // `on_state_enter` already fired above — the FSM did enter the state.
             let skip = std::mem::take(&mut skip_entry_row);
-            if self.checkpoint_store.is_some()
+            if has_checkpoint_store
                 && !skip
                 && !matches!(
                     entry,
@@ -410,7 +513,7 @@ where
                             workflow_id.as_deref(),
                             compensation_stack,
                             &current_state,
-                            transitions_so_far.make_contiguous(),
+                            transitions_so_far.as_slice(),
                             err,
                             total_budget,
                         )
@@ -429,7 +532,7 @@ where
                             workflow_id.as_deref(),
                             compensation_stack,
                             &current_state,
-                            transitions_so_far.make_contiguous(),
+                            transitions_so_far.as_slice(),
                             err,
                             total_budget,
                         )
@@ -438,7 +541,7 @@ where
             }
 
             // Reached an exit state — the run succeeded. Clear the log (best-effort) and return.
-            if self.exit_states.contains(&current_state) {
+            if has_checkpoint_store && self.exit_states.contains(&current_state) {
                 #[cfg(feature = "tracing")]
                 info!(final_state = ?current_state, "Workflow completed successfully");
                 self.clear_checkpoint_log(workflow_id.as_deref()).await;
@@ -455,7 +558,7 @@ where
                         workflow_id.as_deref(),
                         compensation_stack,
                         &current_state,
-                        transitions_so_far.make_contiguous(),
+                        transitions_so_far.as_slice(),
                         err,
                         total_budget,
                     )
@@ -468,7 +571,7 @@ where
             // Reuse the already-computed label (see `need_state_label` above —
             // `metrics` feature is in that condition so this is always `Some`).
             #[cfg(feature = "metrics")]
-            let _state_label = state_label.as_deref().unwrap_or_default();
+            let _state_label_arc = state_label.as_ref();
             #[cfg(feature = "metrics")]
             let _dispatch_started = std::time::Instant::now();
 
@@ -499,12 +602,11 @@ where
                     .await
                 }
                 Entry::Split {
-                    tasks,
-                    configs,
+                    branches,
                     names,
                     join_config,
                 } => {
-                    let fut = self.execute_split_join(tasks, configs, names, join_config);
+                    let fut = self.execute_split_join(branches, names, join_config);
                     // Pre-format branch ids once (instead of per observer) — the
                     // helper invokes `task_failure_fan_out` once per observer, so
                     // formatting inside the closure would re-allocate every time.
@@ -553,11 +655,13 @@ where
                         .execute_compensatable_task(task.as_ref(), config, name)
                         .await;
                     #[cfg(feature = "metrics")]
-                    crate::metrics::task_dispatch_duration(
-                        _state_label,
-                        "compensatable",
-                        _dispatch_started.elapsed(),
-                    );
+                    if let Some(label) = _state_label_arc {
+                        crate::metrics::task_dispatch_duration(
+                            label,
+                            "compensatable",
+                            _dispatch_started.elapsed(),
+                        );
+                    }
                     match comp_result {
                         Ok((next_state, output_blob)) => {
                             // Persist a completion row carrying the output so a resumed
@@ -587,7 +691,7 @@ where
                                             workflow_id.as_deref(),
                                             compensation_stack,
                                             &current_state,
-                                            transitions_so_far.make_contiguous(),
+                                            transitions_so_far.as_slice(),
                                             err,
                                             total_budget,
                                         )
@@ -722,11 +826,13 @@ where
                                     match appended {
                                         Ok(()) => {
                                             #[cfg(feature = "metrics")]
-                                            crate::metrics::task_dispatch_duration(
-                                                _state_label,
-                                                "suspend",
-                                                _dispatch_started.elapsed(),
-                                            );
+                                            if let Some(label) = _state_label_arc {
+                                                crate::metrics::task_dispatch_duration(
+                                                    label,
+                                                    "suspend",
+                                                    _dispatch_started.elapsed(),
+                                                );
+                                            }
                                             #[cfg(feature = "tracing")]
                                             info!(state = ?current_state, "Workflow suspended");
                                             return Ok(current_state);
@@ -743,24 +849,22 @@ where
             // Compensatable records its own duration earlier (before the
             // completion-row append) so it is excluded here to avoid double-counting.
             #[cfg(feature = "metrics")]
-            if let Some(kind) = match entry {
-                Entry::Single {
-                    checkpoint: true, ..
-                } => Some("single"),
-                Entry::Single {
-                    checkpoint: false, ..
-                } => Some("router"),
-                Entry::Split { .. } => Some("split"),
-                Entry::Compensatable { .. } => None,
-                Entry::Stepped { .. } => Some("stepped"),
-                Entry::Stream { .. } => Some("stream"),
-                Entry::Suspend { .. } => Some("suspend"),
-            } {
-                crate::metrics::task_dispatch_duration(
-                    _state_label,
-                    kind,
-                    _dispatch_started.elapsed(),
-                );
+            if let Some(label) = _state_label_arc
+                && let Some(kind) = match entry {
+                    Entry::Single {
+                        checkpoint: true, ..
+                    } => Some("single"),
+                    Entry::Single {
+                        checkpoint: false, ..
+                    } => Some("router"),
+                    Entry::Split { .. } => Some("split"),
+                    Entry::Compensatable { .. } => None,
+                    Entry::Stepped { .. } => Some("stepped"),
+                    Entry::Stream { .. } => Some("stream"),
+                    Entry::Suspend { .. } => Some("suspend"),
+                }
+            {
+                crate::metrics::task_dispatch_duration(label, kind, _dispatch_started.elapsed());
             }
 
             current_state = match step {
@@ -782,7 +886,7 @@ where
                             workflow_id.as_deref(),
                             compensation_stack,
                             &current_state,
-                            transitions_so_far.make_contiguous(),
+                            transitions_so_far.as_slice(),
                             e,
                             total_budget,
                         )
@@ -1344,13 +1448,12 @@ where
 
     async fn execute_split_join(
         &self,
-        tasks: &[Arc<dyn Task<TState>>],
-        configs: &[Arc<TaskConfig>],
+        branches: &Arc<[SplitBranch<TState>]>,
         names: &[Cow<'static, str>],
         join_config: &JoinConfig<TState>,
     ) -> Result<TState, CanoError> {
         let resources = Arc::clone(&self.resources);
-        let total_tasks = tasks.len();
+        let total_tasks = branches.len();
 
         #[cfg(feature = "tracing")]
         info!(
@@ -1374,7 +1477,8 @@ where
         // here once results are collected. Both stay empty / `None` and cost nothing
         // when no observers are attached.
         let observers = (!self.observers.is_empty()).then(|| Arc::clone(&self.observers));
-        let task_ids: Vec<Arc<str>> = if observers.is_some() {
+        let track_indices = observers.is_some();
+        let task_ids: Vec<Arc<str>> = if track_indices {
             names
                 .iter()
                 .enumerate()
@@ -1385,13 +1489,12 @@ where
         };
 
         #[cfg_attr(not(feature = "tracing"), allow(unused_variables))]
-        for (idx, task) in tasks.iter().enumerate() {
+        for idx in 0..total_tasks {
             let task_id = task_ids.get(idx).cloned();
             if let Some(id) = &task_id {
                 notify_observers(&self.observers, |o| o.on_task_start(id));
             }
-            let task = Arc::clone(task);
-            let config = Arc::clone(&configs[idx]);
+            let branches = Arc::clone(branches);
             let branch_observers = observers.clone();
             let resources_clone = Arc::clone(&resources);
             let bulkhead_clone = bulkhead.clone();
@@ -1432,9 +1535,11 @@ where
                         .zip(task_id.as_deref())
                         .and_then(|(observers, name)| ObserverCtx::new(observers, name));
                     let resources = &*resources_clone;
-                    let result =
-                        run_with_retries_observed(&config, obs.as_ref(), || task.run(resources))
-                            .await;
+                    let slot = &branches[idx];
+                    let result = run_with_retries_observed(&slot.config, obs.as_ref(), || {
+                        slot.task.run(resources)
+                    })
+                    .await;
 
                     #[cfg(feature = "tracing")]
                     match &result {
@@ -1470,12 +1575,12 @@ where
 
         // Collect results using the unified strategy handler
         let split_result = self
-            .collect_results(join_set, join_config, total_tasks)
+            .collect_results(join_set, join_config, total_tasks, track_indices)
             .await?;
 
         #[cfg(feature = "metrics")]
         crate::metrics::split_branch_results(
-            split_result.successes.len(),
+            split_result.success_count,
             split_result.errors.len(),
             split_result.cancelled,
         );
@@ -1511,7 +1616,7 @@ where
             return Err(timeout_err);
         }
 
-        let successful = split_result.successes.len();
+        let successful = split_result.success_count;
         let _failed = split_result.errors.len();
         let _cancelled = split_result.cancelled;
 
@@ -1580,16 +1685,27 @@ where
         mut join_set: crate::rt::JoinSet<(usize, Result<TState, CanoError>)>,
         join_config: &JoinConfig<TState>,
         total_tasks: usize,
+        track_indices: bool,
     ) -> Result<SplitOutcome, CanoError> {
         let mut split_result = SplitOutcome {
-            successes: Vec::with_capacity(total_tasks),
+            successes: if track_indices {
+                Vec::with_capacity(total_tasks)
+            } else {
+                Vec::new()
+            },
+            success_count: 0,
             errors: Vec::new(),
             cancelled: 0,
             completed_indices: Vec::new(),
             timed_out: false,
         };
-        // Bitset over task indices; cheaper than HashSet<usize> on cache and alloc.
-        let mut completed_indices: Vec<bool> = vec![false; total_tasks];
+        // Bitset over task indices; allocated only when observers need per-branch attribution.
+        let mut completed_indices: Vec<bool> = if track_indices {
+            vec![false; total_tasks]
+        } else {
+            Vec::new()
+        };
+        let mut completed_count = 0usize;
 
         // Determine deadline if timeout is configured
         let deadline = join_config.timeout.map(super::deadline_after);
@@ -1616,11 +1732,18 @@ where
 
             match next_result {
                 Some(Ok((index, Ok(_)))) => {
-                    completed_indices[index] = true;
-                    split_result.successes.push(index);
+                    completed_count += 1;
+                    split_result.success_count += 1;
+                    if track_indices {
+                        completed_indices[index] = true;
+                        split_result.successes.push(index);
+                    }
                 }
                 Some(Ok((index, Err(e)))) => {
-                    completed_indices[index] = true;
+                    completed_count += 1;
+                    if track_indices {
+                        completed_indices[index] = true;
+                    }
                     split_result.errors.push((index, e));
                 }
                 Some(Err(join_err)) => {
@@ -1636,11 +1759,11 @@ where
 
             // Check if we can return early based on strategy
             match &join_config.strategy {
-                JoinStrategy::Any if !split_result.successes.is_empty() => {
+                JoinStrategy::Any if split_result.success_count > 0 => {
                     join_set.abort_all();
                     break;
                 }
-                JoinStrategy::PartialResults(min) if split_result.successes.len() >= *min => {
+                JoinStrategy::PartialResults(min) if split_result.success_count >= *min => {
                     join_set.abort_all();
                     break;
                 }
@@ -1650,7 +1773,7 @@ where
 
         // Identify cancelled tasks (those that didn't complete).
         // JoinSet::abort_all() and drop handle cleanup automatically.
-        split_result.cancelled = completed_indices.iter().filter(|done| !**done).count();
+        split_result.cancelled = total_tasks.saturating_sub(completed_count);
         split_result.completed_indices = completed_indices;
 
         Ok(split_result)
@@ -4022,5 +4145,31 @@ mod engine_contract_tests {
             .await
             .unwrap_err();
         assert!(matches!(err.inner(), CanoError::WorkflowTimeout { .. }));
+    }
+
+    #[test]
+    fn transition_path_inline_promotion_and_ring_truncation() {
+        use super::{MAX_TRANSITION_PATH, TransitionPath};
+        let mut path = TransitionPath::from_prior(Vec::new());
+        for i in 0..8usize {
+            path.push(i);
+        }
+        assert!(matches!(path, TransitionPath::Inline(_)));
+        assert_eq!(path.as_slice(), &[0, 1, 2, 3, 4, 5, 6, 7]);
+
+        path.push(8);
+        assert!(matches!(path, TransitionPath::Ring(_)));
+        assert_eq!(path.as_slice(), &(0..=8).collect::<Vec<_>>()[..]);
+
+        for i in 9..80usize {
+            path.push(i);
+        }
+        let expected: Vec<usize> = (80 - MAX_TRANSITION_PATH..80).collect();
+        assert_eq!(path.as_slice(), expected.as_slice());
+
+        let mut from_big = TransitionPath::from_prior((0..100usize).collect());
+        assert!(matches!(from_big, TransitionPath::Ring(_)));
+        let expected_big: Vec<usize> = (100 - MAX_TRANSITION_PATH..100).collect();
+        assert_eq!(from_big.as_slice(), expected_big.as_slice());
     }
 }

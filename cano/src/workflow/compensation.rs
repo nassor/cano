@@ -723,7 +723,7 @@ where
         // (`ResumeInput`), or is not suspended at all. `check_input` runs before the
         // append so a wrongly typed input never becomes a durable row; an append
         // failure (a concurrent `resume_with` that won) returns without a drain.
-        let suspend_task = match self.states.get(&resume_state).map(|e| &**e) {
+        let suspend_task = match self.states.get(&resume_state).map(|s| &s.entry) {
             Some(Entry::Suspend { task, .. }) => Some(task),
             _ => None,
         };
@@ -767,7 +767,7 @@ where
         // cancelled token or transient store-append error can never roll back an
         // already-completed saga.
         if resume_input.is_none() && self.exit_states.contains(&resume_state) {
-            let started = std::time::Instant::now();
+            let started = cfg!(feature = "metrics").then(std::time::Instant::now);
             #[cfg(feature = "tracing")]
             info!(
                 workflow_id = %workflow_id,
@@ -828,8 +828,13 @@ where
         // the call here.
         #[cfg(feature = "metrics")]
         let _active = crate::metrics::WorkflowActiveGuard::new();
-        let started = std::time::Instant::now();
-        let total_budget = self.resolve_total_budget(started);
+        let started: Option<std::time::Instant> =
+            if cfg!(feature = "metrics") || self.total_timeout.is_some() {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
+        let total_budget = started.and_then(|s| self.resolve_total_budget(s));
         let exec = self.execute_workflow_from(
             resume_state,
             sequence,

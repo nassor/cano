@@ -440,9 +440,17 @@ pub(crate) fn workflow_run(outcome: &'static str, dur: Duration) {
     histogram!(WORKFLOW_DURATION_SECONDS, "outcome" => outcome).record(dur.as_secs_f64());
 }
 
-pub(crate) fn task_dispatch_duration(state: &str, kind: &'static str, dur: Duration) {
-    histogram!(TASK_DURATION_SECONDS, "state" => state.to_owned(), "kind" => kind)
-        .record(dur.as_secs_f64());
+pub(crate) fn task_dispatch_duration(
+    state: &std::sync::Arc<str>,
+    kind: &'static str,
+    dur: Duration,
+) {
+    histogram!(
+        TASK_DURATION_SECONDS,
+        "state" => metrics::SharedString::from(std::sync::Arc::clone(state)),
+        "kind" => kind
+    )
+    .record(dur.as_secs_f64());
 }
 
 pub(crate) fn split_branch_results(successes: usize, failures: usize, cancelled: usize) {
