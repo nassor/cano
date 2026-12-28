@@ -97,7 +97,13 @@ impl Blackboard {
     /// share across async tasks, but it does not need to implement `Clone`.
     #[inline]
     pub fn put<TState: 'static + Send + Sync>(&self, key: &str, value: TState) {
-        self.data.write().insert(key.to_string(), Arc::new(value));
+        let value: Arc<dyn std::any::Any + Send + Sync> = Arc::new(value);
+        let mut data = self.data.write();
+        if let Some(slot) = data.get_mut(key) {
+            *slot = value;
+        } else {
+            data.insert(key.to_string(), value);
+        }
     }
 
     /// Remove a value by key.
@@ -121,30 +127,25 @@ impl Blackboard {
         let mut data = self.data.write();
 
         if let Some(existing) = data.get_mut(key) {
-            // Fast path: key exists — swap in a placeholder so we can take ownership
-            // of the original Arc without a remove + re-insert round-trip.
-            let placeholder: Arc<dyn std::any::Any + Send + Sync> = Arc::new(());
-            let arc = std::mem::replace(existing, placeholder);
-            match arc.downcast::<Vec<TState>>() {
-                Ok(arc_vec) => {
-                    // Try to take ownership of the Vec to avoid a clone when no
-                    // other Arc references exist (the common case when the value
-                    // was only put/appended and never retrieved via get_shared).
-                    let mut vec = match Arc::try_unwrap(arc_vec) {
-                        Ok(v) => v,
-                        Err(shared) => (*shared).clone(),
-                    };
+            // Fast path: uniquely owned Arc — mutate the Vec in place with zero heap
+            // allocations (no placeholder Arc, no unwrap, no re-box).
+            if let Some(inner) = Arc::get_mut(existing) {
+                if let Some(vec) = inner.downcast_mut::<Vec<TState>>() {
                     vec.push(item);
-                    // Put the updated Vec back in-place — no HashMap remove/insert.
-                    *existing = Arc::new(vec);
-                    Ok(())
+                    return Ok(());
                 }
-                Err(other) => {
-                    // Type mismatch — restore the original Arc, return a non-destructive error.
-                    *existing = other;
-                    Err(BlackboardError::append_type_mismatch(key))
-                }
+                return Err(BlackboardError::append_type_mismatch(key));
             }
+            // Shared via `get_shared`: copy-on-write without touching `existing` on
+            // type mismatch.
+            let Some(shared_vec) = existing.downcast_ref::<Vec<TState>>() else {
+                return Err(BlackboardError::append_type_mismatch(key));
+            };
+            let mut vec = Vec::with_capacity(shared_vec.len() + 1);
+            vec.extend_from_slice(shared_vec);
+            vec.push(item);
+            *existing = Arc::new(vec);
+            Ok(())
         } else {
             data.insert(key.to_string(), Arc::new(vec![item]));
             Ok(())
@@ -778,5 +779,28 @@ mod tests {
         board.put("not_clone", NotClone(7));
         let got: Arc<NotClone> = board.get_shared("not_clone").unwrap();
         assert_eq!(got.0, 7);
+    }
+
+    #[test]
+    fn test_append_copy_on_write_when_shared() {
+        let board = Blackboard::new();
+        board.put("items", vec![1i32, 2]);
+        let snapshot = board.get_shared::<Vec<i32>>("items").unwrap();
+
+        board.append("items", 3i32).unwrap();
+        assert_eq!(*snapshot, vec![1, 2], "held Arc must stay unchanged");
+        assert_eq!(board.get::<Vec<i32>>("items").unwrap(), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn test_append_type_mismatch_when_shared_is_non_destructive() {
+        let board = Blackboard::new();
+        board.put("msg", "keep".to_string());
+        let snapshot = board.get_shared::<String>("msg").unwrap();
+
+        let err = board.append("msg", 1i32).unwrap_err();
+        assert!(matches!(err, BlackboardError::AppendTypeMismatch(_)));
+        assert_eq!(*snapshot, "keep");
+        assert_eq!(board.get::<String>("msg").unwrap(), "keep");
     }
 }
