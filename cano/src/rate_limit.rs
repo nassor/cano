@@ -172,6 +172,15 @@ struct State {
     last_refill: Instant,
 }
 
+#[derive(Debug)]
+struct RateLimiterInner {
+    policy: RateLimiterPolicy,
+    refill_per_sec: f64,
+    inv_refill_per_sec: f64,
+    capacity_f: f64,
+    state: Mutex<State>,
+}
+
 /// A reusable token-bucket rate limiter.
 ///
 /// **Availability:** since `0.14.0` · **wasm-supported**
@@ -181,8 +190,7 @@ struct State {
 /// the token-bucket semantics.
 #[derive(Debug, Clone)]
 pub struct RateLimiter {
-    inner: Arc<Mutex<State>>,
-    policy: RateLimiterPolicy,
+    inner: Arc<RateLimiterInner>,
 }
 
 impl RateLimiter {
@@ -200,19 +208,27 @@ impl RateLimiter {
             policy.tokens_per_period >= 1 && !policy.refill_period.is_zero(),
             "refill rate must be > 0"
         );
-        let capacity = policy.capacity() as f64;
+        let refill_per_sec = policy.refill_per_sec();
+        let inv_refill_per_sec = 1.0 / refill_per_sec;
+        let capacity_f = policy.capacity() as f64;
         Self {
-            inner: Arc::new(Mutex::new(State {
-                tokens: capacity,
-                last_refill: Instant::now(),
-            })),
-            policy,
+            inner: Arc::new(RateLimiterInner {
+                policy,
+                refill_per_sec,
+                inv_refill_per_sec,
+                capacity_f,
+                state: Mutex::new(State {
+                    tokens: capacity_f,
+                    last_refill: Instant::now(),
+                }),
+            }),
         }
     }
 
     /// Return the policy this limiter was constructed with.
+    #[inline]
     pub fn policy(&self) -> &RateLimiterPolicy {
-        &self.policy
+        &self.inner.policy
     }
 
     /// Try to consume one token without blocking. Equivalent to
@@ -286,11 +302,11 @@ impl RateLimiter {
     /// plus your own backoff if you need strict ordering.
     pub async fn acquire_n(&self, cost: u64) -> Permit {
         let cost_f = cost as f64;
-        let capacity = self.policy.capacity() as f64;
+        let capacity = self.inner.capacity_f;
         // Shared park-until-admitted loop (also used by `FixedWindow::acquire_n`);
         // the closure owns the token-bucket-specific admit/refill decision.
         park_until_admitted(cost, || {
-            let mut st = self.inner.lock();
+            let mut st = self.inner.state.lock();
             self.refill_locked(&mut st);
             if st.tokens >= cost_f {
                 st.tokens -= cost_f;
@@ -304,7 +320,7 @@ impl RateLimiter {
                 // `try_from_secs_f64` clamps an astronomically slow refill (a wait that
                 // would overflow `Duration`) to `Duration::MAX` instead of panicking.
                 Err(
-                    Duration::try_from_secs_f64((deficit / self.policy.refill_per_sec()).max(0.0))
+                    Duration::try_from_secs_f64((deficit * self.inner.inv_refill_per_sec).max(0.0))
                         .unwrap_or(Duration::MAX),
                 )
             }
@@ -314,7 +330,7 @@ impl RateLimiter {
 
     /// Whole tokens currently available (after a lazy refill). For observability.
     pub fn tokens_available(&self) -> u64 {
-        let mut st = self.inner.lock();
+        let mut st = self.inner.state.lock();
         self.refill_locked(&mut st);
         st.tokens.floor().max(0.0) as u64
     }
@@ -331,16 +347,16 @@ impl RateLimiter {
         // A cost larger than capacity can never be satisfied — report it as never (matching
         // `WindowedRateLimiter::time_until`) so a parking caller sleeps once on MAX instead of
         // busy-looping on a finite-but-unsatisfiable deficit.
-        if cost_f > self.policy.capacity() as f64 {
+        if cost_f > self.inner.capacity_f {
             return Duration::MAX;
         }
-        let mut st = self.inner.lock();
+        let mut st = self.inner.state.lock();
         self.refill_locked(&mut st);
         if st.tokens >= cost_f {
             Duration::ZERO
         } else {
             let deficit = cost_f - st.tokens;
-            Duration::try_from_secs_f64((deficit / self.policy.refill_per_sec()).max(0.0))
+            Duration::try_from_secs_f64((deficit * self.inner.inv_refill_per_sec).max(0.0))
                 .unwrap_or(Duration::MAX)
         }
     }
@@ -351,7 +367,10 @@ impl RateLimiter {
             return true;
         }
         let cost_f = cost as f64;
-        let mut st = self.inner.lock();
+        if cost_f > self.inner.capacity_f {
+            return false;
+        }
+        let mut st = self.inner.state.lock();
         self.refill_locked(&mut st);
         if st.tokens >= cost_f {
             st.tokens -= cost_f;
@@ -371,18 +390,19 @@ impl RateLimiter {
         if cost == 0 {
             return;
         }
-        let mut st = self.inner.lock();
-        st.tokens = (st.tokens + cost as f64).min(self.policy.capacity() as f64);
+        let mut st = self.inner.state.lock();
+        st.tokens = (st.tokens + cost as f64).min(self.inner.capacity_f);
     }
 
+    #[inline]
     fn refill_locked(&self, st: &mut State) {
         let now = Instant::now();
         let elapsed = now.saturating_duration_since(st.last_refill);
         if elapsed.is_zero() {
             return;
         }
-        let credit = elapsed.as_secs_f64() * self.policy.refill_per_sec();
-        st.tokens = (st.tokens + credit).min(self.policy.capacity() as f64);
+        let credit = elapsed.as_secs_f64() * self.inner.refill_per_sec;
+        st.tokens = (st.tokens + credit).min(self.inner.capacity_f);
         st.last_refill = now;
     }
 }
@@ -403,7 +423,7 @@ impl Meter for RateLimiter {
         RateLimiter::time_until(self, cost)
     }
     fn snapshot(&self) -> MeterStatus {
-        let capacity = self.policy.capacity() as u64;
+        let capacity = self.inner.policy.capacity() as u64;
         let available = self.tokens_available();
         MeterStatus {
             used: capacity.saturating_sub(available),
@@ -541,6 +561,12 @@ struct WindowState {
     generation: u64,
 }
 
+#[derive(Debug)]
+struct WindowedInner {
+    policy: WindowPolicy,
+    state: Mutex<WindowState>,
+}
+
 /// A fixed-window rate limiter: admits up to `limit` units per `window`, with a hard reset.
 ///
 /// **Availability:** since `0.15.0` · **wasm-supported**
@@ -557,8 +583,7 @@ struct WindowState {
 /// [`Resource`] so it can live in [`Resources`](crate::resource::Resources).
 #[derive(Debug, Clone)]
 pub struct WindowedRateLimiter {
-    inner: Arc<Mutex<WindowState>>,
-    policy: WindowPolicy,
+    inner: Arc<WindowedInner>,
 }
 
 impl WindowedRateLimiter {
@@ -573,18 +598,21 @@ impl WindowedRateLimiter {
         assert!(policy.limit >= 1, "WindowPolicy::limit must be >= 1");
         assert!(!policy.window.is_zero(), "WindowPolicy::window must be > 0");
         Self {
-            inner: Arc::new(Mutex::new(WindowState {
-                window_start: Instant::now(),
-                used: 0,
-                generation: 0,
-            })),
-            policy,
+            inner: Arc::new(WindowedInner {
+                policy,
+                state: Mutex::new(WindowState {
+                    window_start: Instant::now(),
+                    used: 0,
+                    generation: 0,
+                }),
+            }),
         }
     }
 
     /// Return the policy this limiter was constructed with.
+    #[inline]
     pub fn policy(&self) -> &WindowPolicy {
-        &self.policy
+        &self.inner.policy
     }
 
     /// Try to consume one unit without blocking. Equivalent to `try_acquire_n(1)`.
@@ -634,17 +662,17 @@ impl WindowedRateLimiter {
         // Shared park-until-admitted loop (also used by `RateLimiter::acquire_n`);
         // the closure owns the fixed-window-specific admit/roll decision.
         park_until_admitted(cost, || {
-            let mut st = self.inner.lock();
-            self.roll_locked(&mut st);
+            let mut st = self.inner.state.lock();
+            let now = self.roll_locked(&mut st);
             if let Some(next) = st.used.checked_add(cost)
-                && next <= self.policy.limit
+                && next <= self.inner.policy.limit
             {
                 st.used = next;
                 Ok(WindowPermit { _private: () })
-            } else if cost > self.policy.limit {
+            } else if cost > self.inner.policy.limit {
                 Err(Duration::MAX)
             } else {
-                Err(self.time_until_reset(&st))
+                Err(self.time_until_reset(&st, now))
             }
         })
         .await
@@ -652,16 +680,16 @@ impl WindowedRateLimiter {
 
     /// Units consumed in the current window (after a lazy reset).
     pub fn used(&self) -> u64 {
-        let mut st = self.inner.lock();
-        self.roll_locked(&mut st);
+        let mut st = self.inner.state.lock();
+        let _ = self.roll_locked(&mut st);
         st.used
     }
 
     /// Units still available in the current window.
     pub fn remaining(&self) -> u64 {
-        let mut st = self.inner.lock();
-        self.roll_locked(&mut st);
-        self.policy.limit.saturating_sub(st.used)
+        let mut st = self.inner.state.lock();
+        let _ = self.roll_locked(&mut st);
+        self.inner.policy.limit.saturating_sub(st.used)
     }
 
     /// When the current window resets.
@@ -670,8 +698,8 @@ impl WindowedRateLimiter {
     /// effectively never-resetting window), returns the window start as a sentinel;
     /// [`Meter::snapshot`]'s `resets_at` reports `None` for that same case.
     pub fn resets_at(&self) -> Instant {
-        let mut st = self.inner.lock();
-        self.roll_locked(&mut st);
+        let mut st = self.inner.state.lock();
+        let _ = self.roll_locked(&mut st);
         self.boundary(&st).unwrap_or(st.window_start)
     }
 
@@ -682,31 +710,35 @@ impl WindowedRateLimiter {
         if cost == 0 {
             return Duration::ZERO;
         }
-        let mut st = self.inner.lock();
-        self.roll_locked(&mut st);
+        if cost > self.inner.policy.limit {
+            return Duration::MAX;
+        }
+        let mut st = self.inner.state.lock();
+        let now = self.roll_locked(&mut st);
         if st
             .used
             .checked_add(cost)
-            .is_some_and(|next| next <= self.policy.limit)
+            .is_some_and(|next| next <= self.inner.policy.limit)
         {
             Duration::ZERO
-        } else if cost > self.policy.limit {
-            Duration::MAX
         } else {
-            self.time_until_reset(&st)
+            self.time_until_reset(&st, now)
         }
     }
 
     /// Debit `cost` units if the current window has room. Returns `Some(generation)` (the epoch a
     /// refund must match) on success, `None` if rejected. `cost == 0` always succeeds.
     fn debit(&self, cost: u64) -> Option<u64> {
-        let mut st = self.inner.lock();
-        self.roll_locked(&mut st);
+        if cost > self.inner.policy.limit {
+            return None;
+        }
+        let mut st = self.inner.state.lock();
+        let _ = self.roll_locked(&mut st);
         if cost == 0 {
             return Some(st.generation);
         }
         if let Some(next) = st.used.checked_add(cost)
-            && next <= self.policy.limit
+            && next <= self.inner.policy.limit
         {
             st.used = next;
             Some(st.generation)
@@ -721,8 +753,8 @@ impl WindowedRateLimiter {
         if cost == 0 {
             return;
         }
-        let mut st = self.inner.lock();
-        self.roll_locked(&mut st);
+        let mut st = self.inner.state.lock();
+        let _ = self.roll_locked(&mut st);
         if epoch == st.generation {
             st.used = st.used.saturating_sub(cost);
         }
@@ -730,25 +762,30 @@ impl WindowedRateLimiter {
 
     /// The instant the current window resets, or `None` if it would overflow `Instant` (an
     /// absurdly long window — treated as never resetting).
+    #[inline]
     fn boundary(&self, st: &WindowState) -> Option<Instant> {
-        st.window_start.checked_add(self.policy.window)
+        st.window_start.checked_add(self.inner.policy.window)
     }
 
     /// Time until the current window resets ([`Duration::MAX`] for an overflowing window).
-    fn time_until_reset(&self, st: &WindowState) -> Duration {
+    #[inline]
+    fn time_until_reset(&self, st: &WindowState, now: Instant) -> Duration {
         self.boundary(st)
-            .map(|b| b.saturating_duration_since(Instant::now()))
+            .map(|b| b.saturating_duration_since(now))
             .unwrap_or(Duration::MAX)
     }
 
-    /// Reset the window if it has fully elapsed. Lazy — called on every access; no background task.
-    fn roll_locked(&self, st: &mut WindowState) {
+    /// Reset the window if it has fully elapsed. Returns `now` so callers reuse a single clock
+    /// read under the lock.
+    #[inline]
+    fn roll_locked(&self, st: &mut WindowState) -> Instant {
         let now = Instant::now();
-        if now.saturating_duration_since(st.window_start) >= self.policy.window {
+        if now.saturating_duration_since(st.window_start) >= self.inner.policy.window {
             st.window_start = now;
             st.used = 0;
             st.generation = st.generation.wrapping_add(1);
         }
+        now
     }
 }
 
@@ -766,17 +803,17 @@ impl Meter for WindowedRateLimiter {
         WindowedRateLimiter::time_until(self, cost)
     }
     fn snapshot(&self) -> MeterStatus {
-        let mut st = self.inner.lock();
-        self.roll_locked(&mut st);
+        let mut st = self.inner.state.lock();
+        let now = self.roll_locked(&mut st);
         let resets_at = self.boundary(&st);
-        let available_in = if st.used < self.policy.limit {
+        let available_in = if st.used < self.inner.policy.limit {
             Duration::ZERO
         } else {
-            self.time_until_reset(&st)
+            self.time_until_reset(&st, now)
         };
         MeterStatus {
             used: st.used,
-            limit: self.policy.limit,
+            limit: self.inner.policy.limit,
             available_in,
             resets_at,
         }
@@ -917,38 +954,48 @@ impl MultiRateLimiter {
     /// Reserve every applicable tier atomically. `Ok(permit)` if all admit; `Err((tier, retry))`
     /// for the first that rejects, after refunding the reservations gathered before it.
     fn reserve_all(&self, only: &[&str]) -> Result<MultiPermit, (&'static str, Duration)> {
-        // Inline buffer: the common tier count is small (2-5), so a `SmallVec`
-        // keeps the reservation list on the stack and avoids a heap allocation
-        // per acquire on the multi-limiter hot path (the paced `acquire_for`
-        // loop re-runs this on every retry).
-        let mut held: SmallVec<Reservation, 8> = SmallVec::new();
-        for tier in &self.tiers {
+        struct RollbackGuard<'a> {
+            tiers: &'a [Tier],
+            held: SmallVec<(usize, u64), 8>,
+            committed: bool,
+        }
+        impl Drop for RollbackGuard<'_> {
+            fn drop(&mut self) {
+                if !self.committed {
+                    for &(idx, epoch) in &self.held {
+                        let tier = &self.tiers[idx];
+                        tier.meter.credit(tier.cost, epoch);
+                    }
+                }
+            }
+        }
+
+        // Stack-only rollback list: avoids cloning and dropping `Arc<dyn Meter>` for each tier
+        // on every acquire while staying panic-safe and atomic on rejection.
+        let mut guard = RollbackGuard {
+            tiers: &self.tiers,
+            held: SmallVec::new(),
+            committed: false,
+        };
+        for (idx, tier) in self.tiers.iter().enumerate() {
             if (!only.is_empty() && !only.contains(&tier.name)) || tier.cost == 0 {
                 continue;
             }
             match tier.meter.try_debit(tier.cost) {
-                Some(epoch) => held.push(Reservation {
-                    meter: Arc::clone(&tier.meter),
-                    cost: tier.cost,
-                    epoch,
-                    committed: false,
-                }),
+                Some(epoch) => guard.held.push((idx, epoch)),
                 None => {
                     // Floor the retry-after so the natural `loop { sleep(retry_after) }` retry
                     // pattern can't busy-spin if the tier freed up between try_debit and this read.
                     let retry_after = tier.meter.time_until(tier.cost).max(MULTI_MIN_BACKOFF);
-                    // Dropping `held` refunds every reservation gathered so far → zero leak.
-                    drop(held);
+                    // Dropping `guard` refunds every tier debited so far → zero leak.
+                    drop(guard);
                     return Err((tier.name, retry_after));
                 }
             }
         }
-        for r in &mut held {
-            r.commit();
-        }
-        Ok(MultiPermit {
-            _reservations: held,
-        })
+        let tiers = guard.held.len();
+        guard.committed = true;
+        Ok(MultiPermit { tiers })
     }
 }
 
@@ -957,17 +1004,16 @@ impl Resource for MultiRateLimiter {}
 
 /// A successful [`MultiRateLimiter`] acquisition, marking the scope of one multi-limited call.
 ///
-/// Holds the committed reservations; dropping it is a no-op (the units stay spent until each tier
-/// refills or resets on its own clock).
+/// Dropping it is a no-op (the units stay spent until each tier refills or resets on its own clock).
 #[must_use = "the permit marks the rate-limited call's scope"]
 pub struct MultiPermit {
-    _reservations: SmallVec<Reservation, 8>,
+    tiers: usize,
 }
 
 impl std::fmt::Debug for MultiPermit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MultiPermit")
-            .field("tiers", &self._reservations.len())
+            .field("tiers", &self.tiers)
             .finish_non_exhaustive()
     }
 }
