@@ -522,7 +522,10 @@ where
         && config.circuit_breaker.is_none()
     {
         #[cfg(feature = "tracing")]
-        info!(max_attempts = 1usize, "Starting task execution with retry logic");
+        info!(
+            max_attempts = 1usize,
+            "Starting task execution with retry logic"
+        );
         let run = run_fn();
         #[cfg(feature = "tracing")]
         let run = {

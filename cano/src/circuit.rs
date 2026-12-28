@@ -529,9 +529,9 @@ impl CircuitBreaker {
     /// has `half_open_max_calls` trials in flight — the breaker has recovered but every
     /// probe slot is occupied, so callers can distinguish the two back-off strategies.
     pub fn try_acquire(&self) -> Result<Permit, CanoError> {
-        self.inner
-            .try_acquire_raw()
-            .map(|(was_half_open, epoch)| Permit::new(Arc::clone(&self.inner), was_half_open, epoch))
+        self.inner.try_acquire_raw().map(|(was_half_open, epoch)| {
+            Permit::new(Arc::clone(&self.inner), was_half_open, epoch)
+        })
     }
 
     #[inline]
@@ -626,8 +626,7 @@ impl std::fmt::Debug for Permit {
 impl Drop for Permit {
     fn drop(&mut self) {
         if !self.consumed {
-            self.inner
-                .do_record_failure(self.was_half_open, self.epoch);
+            self.inner.do_record_failure(self.was_half_open, self.epoch);
         }
     }
 }
@@ -644,8 +643,7 @@ impl Drop for BorrowedPermit<'_> {
     #[inline]
     fn drop(&mut self) {
         if !self.consumed {
-            self.inner
-                .do_record_failure(self.was_half_open, self.epoch);
+            self.inner.do_record_failure(self.was_half_open, self.epoch);
         }
     }
 }

@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Changed
+
+- **Performance (no API changes):**
+  - `CircuitBreaker`: switched to `crate::sync::Mutex`, moved `CircuitPolicy` inside `Arc`, added lock-free atomic fast paths for steady-state `Closed` and non-expired `Open`, and used borrowed internal permits in the retry loop.
+  - `Blackboard`: mutated uniquely owned `Vec` values in place via `Arc::get_mut` in `append`, and avoided key `String` reallocation on overwrite in `put`.
+  - `Resources`: removed the `Box<dyn Any>` indirection around `Arc<R>`, used zero-sized futures for default `Resource` hooks, and skipped no-op `setup` / `teardown` calls for stateless resources marked by `#[derive(Resource)]`, `#[resource]`, and `Blackboard`.
+  - `RateLimiter`, `WindowedRateLimiter`, and `MultiRateLimiter`: shrank `MultiPermit` to 8 bytes with a stack rollback guard (removing per-tier `Arc` clones), precomputed token-bucket refill math, moved policies into `Arc`, and reused a single clock read in `WindowedRateLimiter`.
+  - `Workflow` FSM and retry loop: cached `Arc<str>` state labels lazily (`SharedString` for `metrics`), inlined short transition paths (`<= 8` states) on the stack, checked exit states before map lookup when no checkpoint store is attached, coalesced split branches into one `Arc<[SplitBranch]>`, skipped index tracking on unobserved splits, skipped unused `Instant::now()` calls, avoided cloning `Ok(())` in `validate_cached`, preserved cached validation on `Workflow::clone`, added a direct fast path in `run_with_retries_observed` for default `TaskConfig::new()`, and guarded `task_attempt` tracing spans with `tracing::enabled!`.
+  - Task models and checkpoint codec: added a sequential fast path and removed `Arc`/per-item clones in `BatchTask`, moved cursors in `SteppedTask` when `RetryMode::None`, pre-allocated `StreamTask` count windows and specialized `drive_window` polling, and pre-sized `postcard` encode buffers in `store::codec`.
+  - Internal maps: switched `Workflow::states`, `Workflow::compensators`, `Resources::by_name`, and `Blackboard::data` to a zero-dependency internal `FxHasher`.
+  - Benchmarks: added Criterion benchmark groups for `WindowedRateLimiter`, `MultiRateLimiter`, `BatchTask`, `SteppedTask`, and `StreamTask`.
+
 ## 0.18.0 - 2026-12-25
 
 ### Changed

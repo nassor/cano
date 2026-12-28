@@ -374,8 +374,7 @@ where
         } else {
             let items_ref = items.as_slice();
             let retry_ref = &retry_mode;
-            let mut indexed: Vec<(usize, Result<B::ItemOutput, CanoError>)> =
-                Vec::with_capacity(n);
+            let mut indexed: Vec<(usize, Result<B::ItemOutput, CanoError>)> = Vec::with_capacity(n);
             #[cfg(feature = "metrics")]
             let mut ok_count = 0usize;
             let mut stream = futures_util::stream::iter(0..n)

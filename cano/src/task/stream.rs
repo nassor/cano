@@ -350,7 +350,8 @@ where
         StreamWindow::Duration(d) => (None, Some((*d).max(MIN_DURATION_WINDOW))),
     };
 
-    let mut buf: Vec<T::Output> = count_limit.map_or_else(Vec::new, |n| Vec::with_capacity(n.min(4096)));
+    let mut buf: Vec<T::Output> =
+        count_limit.map_or_else(Vec::new, |n| Vec::with_capacity(n.min(4096)));
     let mut last_cursor: Option<T::Cursor> = None;
 
     // The duration-window deadline future, created once and reused across loop

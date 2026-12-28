@@ -773,7 +773,10 @@ mod tests {
                 },
             )
             .add_exit_state(MyState::Done);
-        assert_eq!(wf_none.orchestrate(MyState::Work).await.unwrap(), MyState::Done);
+        assert_eq!(
+            wf_none.orchestrate(MyState::Work).await.unwrap(),
+            MyState::Done
+        );
         assert_eq!(none_attempts.load(Ordering::Relaxed), 1);
 
         let retry_attempts = Arc::new(AtomicU32::new(0));
@@ -786,7 +789,10 @@ mod tests {
                 },
             )
             .add_exit_state(MyState::Done);
-        assert_eq!(wf_retry.orchestrate(MyState::Work).await.unwrap(), MyState::Done);
+        assert_eq!(
+            wf_retry.orchestrate(MyState::Work).await.unwrap(),
+            MyState::Done
+        );
         assert_eq!(retry_attempts.load(Ordering::Relaxed), 2);
     }
 }

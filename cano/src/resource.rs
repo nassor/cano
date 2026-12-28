@@ -296,6 +296,13 @@ impl Hasher for TypeIdHasher {
 
 type TypeMap = HashMap<TypeId, Arc<dyn Any + Send + Sync>, BuildHasherDefault<TypeIdHasher>>;
 
+struct LifecycleEntry {
+    label: Cow<'static, str>,
+    resource: Arc<dyn Resource>,
+    has_setup: bool,
+    has_teardown: bool,
+}
+
 /// A map of lifecycle-managed resources, keyed by type (and optionally by name).
 ///
 /// **Availability:** since `0.10.0` · **wasm-supported**
@@ -309,8 +316,8 @@ pub struct Resources {
     /// Named resources; each entry is an `Arc<R>` coerced to `Arc<dyn Any>`.
     by_name: FxHashMap<Cow<'static, str>, Arc<dyn Any + Send + Sync>>,
     /// Insertion order for FIFO setup / LIFO teardown, labelled with the name (or the type
-    /// name for unnamed resources) for health reports, plus `(has_setup, has_teardown)`.
-    lifecycle: Vec<(Cow<'static, str>, Arc<dyn Resource>, bool, bool)>,
+    /// name for unnamed resources) for health reports.
+    lifecycle: Vec<LifecycleEntry>,
     has_any_setup: bool,
     has_any_teardown: bool,
 }
@@ -495,7 +502,12 @@ impl Resources {
         };
         self.has_any_setup |= has_setup;
         self.has_any_teardown |= has_teardown;
-        self.lifecycle.push((label, arc, has_setup, has_teardown));
+        self.lifecycle.push(LifecycleEntry {
+            label,
+            resource: arc,
+            has_setup,
+            has_teardown,
+        });
         Ok(())
     }
 
@@ -516,11 +528,11 @@ impl Resources {
             return Ok(());
         }
 
-        for (idx, (label, resource, has_setup, _)) in self.lifecycle.iter().enumerate() {
-            if !has_setup {
+        for (idx, entry) in self.lifecycle.iter().enumerate() {
+            if !entry.has_setup {
                 continue;
             }
-            let outcome = AssertUnwindSafe(async { resource.setup().await })
+            let outcome = AssertUnwindSafe(async { entry.resource.setup().await })
                 .catch_unwind()
                 .await;
             let err = match outcome {
@@ -529,8 +541,8 @@ impl Resources {
                 Err(payload) => {
                     let msg = crate::workflow::panic_payload_message(&*payload);
                     #[cfg(feature = "tracing")]
-                    tracing::error!(resource = %label, panic = %msg, "resource setup panicked");
-                    let _ = label;
+                    tracing::error!(resource = %entry.label, panic = %msg, "resource setup panicked");
+                    let _ = &entry.label;
                     CanoError::generic(format!("resource setup panicked: {msg}"))
                 }
             };
@@ -568,11 +580,11 @@ impl Resources {
         }
 
         let mut first_error: Option<CanoError> = None;
-        for (label, resource, _, has_teardown) in self.lifecycle[range].iter().rev() {
-            if !has_teardown {
+        for entry in self.lifecycle[range].iter().rev() {
+            if !entry.has_teardown {
                 continue;
             }
-            let outcome = AssertUnwindSafe(async { resource.teardown().await })
+            let outcome = AssertUnwindSafe(async { entry.resource.teardown().await })
                 .catch_unwind()
                 .await;
             let maybe_err = match outcome {
@@ -580,7 +592,7 @@ impl Resources {
                 Ok(Err(e)) => Some(e),
                 Err(payload) => {
                     let msg = crate::workflow::panic_payload_message(&*payload);
-                    let _ = label;
+                    let _ = &entry.label;
                     Some(CanoError::generic(format!(
                         "resource teardown panicked: {msg}"
                     )))
@@ -588,7 +600,7 @@ impl Resources {
             };
             if let Some(e) = maybe_err {
                 #[cfg(feature = "tracing")]
-                tracing::error!(resource = %label, "resource teardown failed: {e}");
+                tracing::error!(resource = %entry.label, "resource teardown failed: {e}");
                 #[cfg(not(feature = "tracing"))]
                 eprintln!("cano: resource teardown error: {e}");
                 if first_error.is_none() {
@@ -608,8 +620,8 @@ impl Resources {
     /// Checks run sequentially, so a slow `health` implementation delays the rest.
     pub async fn check_all_health(&self) -> Vec<(Cow<'static, str>, HealthStatus)> {
         let mut out = Vec::with_capacity(self.lifecycle.len());
-        for (label, resource, _, _) in &self.lifecycle {
-            out.push((label.clone(), resource.health().await));
+        for entry in &self.lifecycle {
+            out.push((entry.label.clone(), entry.resource.health().await));
         }
         out
     }
@@ -621,8 +633,8 @@ impl Resources {
     /// resources are registered.
     pub async fn aggregate_health(&self) -> HealthStatus {
         let mut worst = HealthStatus::Healthy;
-        for (_, resource, _, _) in &self.lifecycle {
-            let status = resource.health().await;
+        for entry in &self.lifecycle {
+            let status = entry.resource.health().await;
             if status.severity() > worst.severity() {
                 worst = status;
             }
@@ -634,7 +646,7 @@ impl Resources {
 impl fmt::Debug for Resources {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list()
-            .entries(self.lifecycle.iter().map(|(label, _, _, _)| label))
+            .entries(self.lifecycle.iter().map(|entry| &entry.label))
             .finish()
     }
 }

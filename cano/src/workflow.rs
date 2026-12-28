@@ -95,8 +95,8 @@ mod join;
 #[cfg(all(test, feature = "runtime-tokio"))]
 pub(crate) mod test_support;
 
-use execution::{Entry, SplitBranch, StateSlot};
 pub use execution::StateEntry;
+use execution::{Entry, SplitBranch, StateSlot};
 pub use join::{JoinConfig, JoinStrategy};
 
 /// A task that [`Workflow::register`] accepts.

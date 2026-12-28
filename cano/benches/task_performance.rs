@@ -872,11 +872,7 @@ fn bench_stream_task_execution(c: &mut Criterion) {
             Ok(s)
         }
 
-        async fn process_item(
-            &self,
-            _res: &Resources,
-            item: u32,
-        ) -> Result<(u32, u32), CanoError> {
+        async fn process_item(&self, _res: &Resources, item: u32) -> Result<(u32, u32), CanoError> {
             Ok((item.wrapping_mul(2), item))
         }
 
