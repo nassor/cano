@@ -75,10 +75,85 @@ fn bench_shared_concurrent(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_windowed_try_acquire(c: &mut Criterion) {
+    let mut group = c.benchmark_group("windowed_rate_limiter_try_acquire");
+
+    let big = WindowedRateLimiter::new(WindowPolicy::new(u64::MAX / 2, Duration::from_secs(3600)));
+    group.bench_function("success", |b| {
+        b.iter(|| {
+            let permit = big.try_acquire();
+            std::hint::black_box(&permit);
+        });
+    });
+
+    let empty = WindowedRateLimiter::new(WindowPolicy::new(1, Duration::from_secs(3600)));
+    let _ = empty.try_acquire().expect("drain the only unit");
+    group.bench_function("rejected", |b| {
+        b.iter(|| {
+            let permit = empty.try_acquire();
+            std::hint::black_box(&permit);
+        });
+    });
+
+    group.finish();
+}
+
+fn bench_multi_try_acquire(c: &mut Criterion) {
+    use std::sync::Arc;
+
+    let mut group = c.benchmark_group("multi_rate_limiter_try_acquire");
+
+    let t1 = Arc::new(RateLimiter::new(big_bucket()));
+    let t2 = Arc::new(WindowedRateLimiter::new(WindowPolicy::new(
+        u64::MAX / 2,
+        Duration::from_secs(3600),
+    )));
+    let t3 = Arc::new(RateLimiter::new(big_bucket()));
+    let multi = MultiRateLimiter::new()
+        .with_tier("t1", t1.clone(), 1)
+        .with_tier("t2", t2.clone(), 1)
+        .with_tier("t3", t3.clone(), 1);
+
+    group.bench_function("3_tiers_success", |b| {
+        b.iter(|| {
+            let permit = multi.try_acquire().unwrap();
+            std::hint::black_box(&permit);
+        });
+    });
+
+    group.bench_function("3_tiers_filtered", |b| {
+        b.iter(|| {
+            let permit = multi.try_acquire_for(&["t1", "t3"]).unwrap();
+            std::hint::black_box(&permit);
+        });
+    });
+
+    let blocked = Arc::new(WindowedRateLimiter::new(WindowPolicy::new(
+        1,
+        Duration::from_secs(3600),
+    )));
+    let _ = blocked.try_acquire().expect("drain blocking tier");
+    let multi_reject = MultiRateLimiter::new()
+        .with_tier("t1", t1, 1)
+        .with_tier("t2", t2, 1)
+        .with_tier("t3", blocked, 1);
+
+    group.bench_function("3_tiers_rejected_rollback", |b| {
+        b.iter(|| {
+            let res = multi_reject.try_acquire();
+            std::hint::black_box(&res);
+        });
+    });
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_try_acquire_success,
     bench_try_acquire_rejected,
     bench_shared_concurrent,
+    bench_windowed_try_acquire,
+    bench_multi_try_acquire,
 );
 criterion_main!(benches);

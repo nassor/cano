@@ -754,6 +754,161 @@ fn bench_task_run_bare(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_batch_task_execution(c: &mut Criterion) {
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    enum BatchState {
+        Process,
+        Done,
+    }
+
+    struct BenchBatch {
+        n: usize,
+        conc: usize,
+    }
+
+    #[cano::task::batch(state = BatchState)]
+    impl BenchBatch {
+        fn concurrency(&self) -> usize {
+            self.conc
+        }
+
+        async fn load(&self, _res: &Resources) -> Result<Vec<u32>, CanoError> {
+            Ok((0..self.n as u32).collect())
+        }
+
+        async fn process_item(&self, item: &u32) -> Result<u32, CanoError> {
+            Ok(item.wrapping_mul(3).wrapping_add(1))
+        }
+
+        async fn finish(
+            &self,
+            _res: &Resources,
+            outputs: Vec<Result<u32, CanoError>>,
+        ) -> Result<BatchState, CanoError> {
+            std::hint::black_box(&outputs);
+            Ok(BatchState::Done)
+        }
+    }
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut group = c.benchmark_group("batch_task_execution");
+
+    for conc in [1usize, 8] {
+        let wf = Workflow::bare()
+            .register(BatchState::Process, BenchBatch { n: 100, conc })
+            .add_exit_state(BatchState::Done);
+        group.bench_with_input(BenchmarkId::new("100_items_conc", conc), &conc, |b, _| {
+            b.to_async(&rt)
+                .iter(|| async { wf.orchestrate(BatchState::Process).await.unwrap() });
+        });
+    }
+
+    group.finish();
+}
+
+fn bench_stepped_task_execution(c: &mut Criterion) {
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    enum StepState {
+        Run,
+        Done,
+    }
+
+    struct BenchStepper {
+        steps: usize,
+    }
+
+    #[cano::task::stepped(state = StepState)]
+    impl BenchStepper {
+        async fn step(
+            &self,
+            _res: &Resources,
+            cursor: Option<String>,
+        ) -> Result<StepOutcome<String, StepState>, CanoError> {
+            let cur = cursor.unwrap_or_else(|| "cursor-token-payload-0000".to_string());
+            let n: usize = cur[21..].parse().unwrap_or(0) + 1;
+            if n >= self.steps {
+                Ok(StepOutcome::Done(StepState::Done))
+            } else {
+                Ok(StepOutcome::More(format!("cursor-token-payload-{n:04}")))
+            }
+        }
+    }
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let wf = Workflow::bare()
+        .register(StepState::Run, BenchStepper { steps: 50 })
+        .add_exit_state(StepState::Done);
+
+    c.bench_function("stepped_task_execution", |b| {
+        b.to_async(&rt)
+            .iter(|| async { wf.orchestrate(StepState::Run).await.unwrap() });
+    });
+}
+
+fn bench_stream_task_execution(c: &mut Criterion) {
+    use std::pin::Pin;
+
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    enum StreamState {
+        Consume,
+        Done,
+    }
+
+    struct BenchStream;
+
+    #[cano::task::stream(state = StreamState)]
+    impl BenchStream {
+        fn window(&self) -> StreamWindow {
+            StreamWindow::Count(32)
+        }
+
+        async fn open(
+            &self,
+            _res: &Resources,
+            _cursor: Option<u32>,
+        ) -> Result<Pin<Box<dyn futures_util::Stream<Item = u32> + Send>>, CanoError> {
+            let s: Pin<Box<dyn futures_util::Stream<Item = u32> + Send>> =
+                Box::pin(futures_util::stream::iter(0..256u32));
+            Ok(s)
+        }
+
+        async fn process_item(
+            &self,
+            _res: &Resources,
+            item: u32,
+        ) -> Result<(u32, u32), CanoError> {
+            Ok((item.wrapping_mul(2), item))
+        }
+
+        async fn flush_window(
+            &self,
+            _res: &Resources,
+            outputs: Vec<u32>,
+        ) -> Result<WindowSignal<StreamState>, CanoError> {
+            std::hint::black_box(&outputs);
+            Ok(WindowSignal::Continue)
+        }
+
+        async fn on_close(
+            &self,
+            _res: &Resources,
+            _reason: CloseReason,
+        ) -> Result<StreamState, CanoError> {
+            Ok(StreamState::Done)
+        }
+    }
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let wf = Workflow::bare()
+        .register(StreamState::Consume, BenchStream)
+        .add_exit_state(StreamState::Done);
+
+    c.bench_function("stream_task_execution", |b| {
+        b.to_async(&rt)
+            .iter(|| async { wf.orchestrate(StreamState::Consume).await.unwrap() });
+    });
+}
+
 criterion_group!(
     benches,
     bench_task_creation,
@@ -763,6 +918,9 @@ criterion_group!(
     bench_concurrent_task_execution,
     bench_task_dispatch,
     bench_task_config_scenarios,
-    bench_task_run_bare
+    bench_task_run_bare,
+    bench_batch_task_execution,
+    bench_stepped_task_execution,
+    bench_stream_task_execution
 );
 criterion_main!(benches);
