@@ -441,6 +441,64 @@ where
     run_with_retries_observed(config, (), run_fn)
 }
 
+/// Single-attempt variant of [`run_with_retries_observed`] taking an owned future so
+/// callers with `RetryMode::None` (such as `SteppedTask`) can move non-`Copy` inputs
+/// into the call without cloning them. Still enforces `attempt_timeout`,
+/// `circuit_breaker`, `obs.on_circuit_open`, `metrics::task_attempt`, and `tracing`.
+pub(crate) async fn run_single_attempt_observed<TState, Fut>(
+    config: &TaskConfig,
+    obs: impl RetryHooks,
+    fut: Fut,
+) -> Result<TState, CanoError>
+where
+    TState: Send + Sync,
+    Fut: std::future::Future<Output = Result<TState, CanoError>>,
+{
+    let breaker = config.circuit_breaker.as_ref();
+    let permit = match breaker {
+        Some(b) => match b.try_acquire_borrowed() {
+            Ok(p) => Some(p),
+            Err(e) => {
+                #[cfg(feature = "tracing")]
+                warn!(error = %e, "Circuit breaker open; short-circuiting task");
+                #[cfg(feature = "metrics")]
+                crate::metrics::circuit_rejection();
+                obs.on_circuit_open();
+                return Err(e);
+            }
+        },
+        None => None,
+    };
+
+    #[cfg(feature = "tracing")]
+    let fut = {
+        let span = if tracing::enabled!(tracing::Level::INFO) {
+            info_span!("task_attempt", attempt = 1usize, max_attempts = 1usize)
+        } else {
+            tracing::Span::none()
+        };
+        fut.instrument(span)
+    };
+
+    let outcome = match config.attempt_timeout {
+        Some(d) => match crate::rt::timeout(d, fut).await {
+            Ok(inner) => inner,
+            Err(_) => Err(CanoError::timeout("task attempt exceeded attempt_timeout")),
+        },
+        None => fut.await,
+    };
+
+    if let (Some(b), Some(p)) = (breaker, permit) {
+        match &outcome {
+            Ok(_) => b.record_success_borrowed(p),
+            Err(_) => b.record_failure_borrowed(p),
+        }
+    }
+    #[cfg(feature = "metrics")]
+    crate::metrics::task_attempt(outcome.is_ok());
+    outcome
+}
+
 /// [`run_with_retries`] that also reports `on_retry` / `on_circuit_open` to `obs`.
 #[cfg_attr(feature = "tracing", instrument(
     name = "run_with_retries",

@@ -107,8 +107,8 @@
 
 use crate::error::CanoError;
 use crate::resource::Resources;
-use crate::task::TaskConfig;
-use crate::task::retry::{ObserverCtx, run_with_retries_observed};
+use crate::task::retry::{ObserverCtx, run_single_attempt_observed, run_with_retries_observed};
+use crate::task::{RetryMode, TaskConfig};
 use futures_util::future::BoxFuture;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -261,6 +261,10 @@ where
 {
     loop {
         let outcome = match retry {
+            Some((config, obs)) if matches!(config.retry_mode, RetryMode::None) => {
+                run_single_attempt_observed(config, obs.as_ref(), task.step(res, cursor.take()))
+                    .await?
+            }
             Some((config, obs)) => {
                 run_with_retries_observed(config, obs.as_ref(), || task.step(res, cursor.clone()))
                     .await?
@@ -715,6 +719,75 @@ mod tests {
         let result = Task::run(&stepper, &res).await.unwrap();
         assert_eq!(result, MyState::Done);
         assert_eq!(calls.load(Ordering::Relaxed), 4);
+    }
+
+    #[tokio::test]
+    async fn string_cursor_works_with_none_and_fixed_retry() {
+        use crate::workflow::Workflow;
+        use std::time::Duration;
+
+        struct StringStepper {
+            retries: bool,
+            attempts_on_step1: Arc<AtomicU32>,
+        }
+
+        #[task::stepped]
+        impl SteppedTask<MyState> for StringStepper {
+            type Cursor = String;
+
+            fn config(&self) -> TaskConfig {
+                if self.retries {
+                    TaskConfig::new().with_fixed_retry(2, Duration::from_millis(1))
+                } else {
+                    TaskConfig::new()
+                }
+            }
+
+            async fn step(
+                &self,
+                _res: &Resources,
+                cursor: Option<String>,
+            ) -> Result<StepOutcome<String, MyState>, CanoError> {
+                match cursor.as_deref() {
+                    None => Ok(StepOutcome::More("step-1".to_string())),
+                    Some("step-1") => {
+                        let n = self.attempts_on_step1.fetch_add(1, Ordering::Relaxed);
+                        if self.retries && n == 0 {
+                            return Err(CanoError::task_execution("transient"));
+                        }
+                        Ok(StepOutcome::More("step-2".to_string()))
+                    }
+                    Some("step-2") => Ok(StepOutcome::Done(MyState::Done)),
+                    Some(other) => panic!("unexpected cursor: {other}"),
+                }
+            }
+        }
+
+        let none_attempts = Arc::new(AtomicU32::new(0));
+        let wf_none = Workflow::bare()
+            .register(
+                MyState::Work,
+                StringStepper {
+                    retries: false,
+                    attempts_on_step1: Arc::clone(&none_attempts),
+                },
+            )
+            .add_exit_state(MyState::Done);
+        assert_eq!(wf_none.orchestrate(MyState::Work).await.unwrap(), MyState::Done);
+        assert_eq!(none_attempts.load(Ordering::Relaxed), 1);
+
+        let retry_attempts = Arc::new(AtomicU32::new(0));
+        let wf_retry = Workflow::bare()
+            .register(
+                MyState::Work,
+                StringStepper {
+                    retries: true,
+                    attempts_on_step1: Arc::clone(&retry_attempts),
+                },
+            )
+            .add_exit_state(MyState::Done);
+        assert_eq!(wf_retry.orchestrate(MyState::Work).await.unwrap(), MyState::Done);
+        assert_eq!(retry_attempts.load(Ordering::Relaxed), 2);
     }
 }
 

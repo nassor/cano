@@ -350,7 +350,7 @@ where
         StreamWindow::Duration(d) => (None, Some((*d).max(MIN_DURATION_WINDOW))),
     };
 
-    let mut buf: Vec<T::Output> = Vec::new();
+    let mut buf: Vec<T::Output> = count_limit.map_or_else(Vec::new, |n| Vec::with_capacity(n.min(4096)));
     let mut last_cursor: Option<T::Cursor> = None;
 
     // The duration-window deadline future, created once and reused across loop
@@ -365,6 +365,7 @@ where
 
     // Resolves when the token fires, or never (no token). Built once and polled by
     // reference so the `select!` below does not re-register a waiter per item.
+    let has_token = token.is_some();
     let cancelled = async {
         match token {
             Some(t) => t.cancelled().await,
@@ -372,6 +373,12 @@ where
         }
     };
     tokio::pin!(cancelled);
+
+    enum DriveEvent<I> {
+        Cancelled,
+        Tick,
+        Item(Option<I>),
+    }
 
     loop {
         // Count-window flush.
@@ -381,15 +388,41 @@ where
             return flush_full_window(task, res, std::mem::take(&mut buf), last_cursor).await;
         }
 
-        tokio::select! {
-            biased;
-            _ = &mut cancelled => {
+        let event = match (has_token, tick.as_mut()) {
+            (false, None) => DriveEvent::Item(stream.next().await),
+            (true, None) => {
+                tokio::select! {
+                    biased;
+                    _ = &mut cancelled => DriveEvent::Cancelled,
+                    item = stream.next() => DriveEvent::Item(item),
+                }
+            }
+            (false, Some(sleep)) => {
+                tokio::select! {
+                    biased;
+                    _ = sleep.as_mut() => DriveEvent::Tick,
+                    item = stream.next() => DriveEvent::Item(item),
+                }
+            }
+            (true, Some(sleep)) => {
+                tokio::select! {
+                    biased;
+                    _ = &mut cancelled => DriveEvent::Cancelled,
+                    _ = sleep.as_mut() => DriveEvent::Tick,
+                    item = stream.next() => DriveEvent::Item(item),
+                }
+            }
+        };
+
+        match event {
+            DriveEvent::Cancelled => {
                 // On cancel, flush the partial window (if any) and run `on_close` for
                 // cleanup; the run ends as `Cancelled` (resumable). `WindowSignal` from the
                 // cancel-drain flush is ignored — honouring `Stop` here would contradict
                 // that a cancelled run always surfaces `CanoError::Cancelled`.
                 if !buf.is_empty() {
-                    let drain_flush = flush_partial_window(task, res, std::mem::take(&mut buf)).await;
+                    let drain_flush =
+                        flush_partial_window(task, res, std::mem::take(&mut buf)).await;
                     if let Err(e) = drain_flush {
                         // The drain flush failed: `on_close(Cancelled)` still gets its
                         // cleanup shot (best-effort — its own error is dropped in favour
@@ -404,17 +437,11 @@ where
                 // a cancelled run ends as `CanoError::Cancelled` (an `Err` it returns IS
                 // propagated). Resume continues from the committed `final_cursor`.
                 let _ = task.on_close(res, CloseReason::Cancelled).await?;
-                return Ok(WindowStep::Cancelled { final_cursor: last_cursor });
+                return Ok(WindowStep::Cancelled {
+                    final_cursor: last_cursor,
+                });
             }
-            _ = async {
-                // Resolves at the duration-window deadline, or never (count windows).
-                // The pinned future is borrowed here and re-armed in the empty-window
-                // arm below, so no new `Sleep` is registered per item.
-                match tick.as_mut() {
-                    Some(sleep) => sleep.as_mut().await,
-                    None => std::future::pending::<()>().await,
-                }
-            } => {
+            DriveEvent::Tick => {
                 // Duration window elapsed.
                 if buf.is_empty() {
                     // Empty tumbling window: re-arm the deadline and keep waiting.
@@ -425,66 +452,65 @@ where
                 }
                 return flush_full_window(task, res, std::mem::take(&mut buf), last_cursor).await;
             }
-            item = stream.next() => {
-                match item {
-                    Some(item) => {
-                        // Bound a single `process_item` by `config().attempt_timeout` when set
-                        // (a hung source item is the realistic failure mode). A timeout becomes
-                        // an ordinary item error governed by `on_item_error()` below. Outer
-                        // retry (`max_attempts`) is intentionally NOT applied — the per-item
-                        // policy + the loop are the resilience surface.
-                        let processed = match attempt_timeout {
-                            Some(d) => match crate::rt::timeout(d, task.process_item(res, item)).await {
-                                Ok(inner) => inner,
-                                Err(_elapsed) => Err(CanoError::timeout(
-                                    "stream process_item exceeded attempt_timeout",
-                                )),
-                            },
-                            None => task.process_item(res, item).await,
-                        };
-                        match processed {
-                            Ok((out, cursor)) => {
-                                *consecutive_errors = 0;
-                                buf.push(out);
-                                last_cursor = Some(cursor);
-                                #[cfg(feature = "metrics")]
-                                crate::metrics::stream_items(1, 0);
-                            }
-                            Err(e) => {
-                                #[cfg(feature = "metrics")]
-                                crate::metrics::stream_items(0, 1);
-                                match policy {
-                                    StreamErrorPolicy::FailFast => return Err(e),
-                                    StreamErrorPolicy::SkipAndContinue => {}
-                                    StreamErrorPolicy::RetryOnError { max_errors } => {
-                                        if *consecutive_errors >= *max_errors {
-                                            return Err(e);
-                                        }
-                                        *consecutive_errors += 1;
-                                    }
-                                }
-                            }
-                        }
+            DriveEvent::Item(Some(item)) => {
+                // Bound a single `process_item` by `config().attempt_timeout` when set
+                // (a hung source item is the realistic failure mode). A timeout becomes
+                // an ordinary item error governed by `on_item_error()` below. Outer
+                // retry (`max_attempts`) is intentionally NOT applied — the per-item
+                // policy + the loop are the resilience surface.
+                let processed = match attempt_timeout {
+                    Some(d) => match crate::rt::timeout(d, task.process_item(res, item)).await {
+                        Ok(inner) => inner,
+                        Err(_elapsed) => Err(CanoError::timeout(
+                            "stream process_item exceeded attempt_timeout",
+                        )),
+                    },
+                    None => task.process_item(res, item).await,
+                };
+                match processed {
+                    Ok((out, cursor)) => {
+                        *consecutive_errors = 0;
+                        buf.push(out);
+                        last_cursor = Some(cursor);
+                        #[cfg(feature = "metrics")]
+                        crate::metrics::stream_items(1, 0);
                     }
-                    None => {
-                        // Source exhausted: flush the final partial window. Honor a `Stop`
-                        // here (transition to it) just like a full window; on `Continue`
-                        // fall through to `on_close(Exhausted)` for the terminal transition.
-                        if !buf.is_empty() {
-                            match flush_partial_window(task, res, std::mem::take(&mut buf)).await? {
-                                WindowSignal::Stop(result) => {
-                                    return Ok(WindowStep::Done {
-                                        final_cursor: last_cursor,
-                                        result,
-                                    });
+                    Err(e) => {
+                        #[cfg(feature = "metrics")]
+                        crate::metrics::stream_items(0, 1);
+                        match policy {
+                            StreamErrorPolicy::FailFast => return Err(e),
+                            StreamErrorPolicy::SkipAndContinue => {}
+                            StreamErrorPolicy::RetryOnError { max_errors } => {
+                                if *consecutive_errors >= *max_errors {
+                                    return Err(e);
                                 }
-                                WindowSignal::Continue => {}
+                                *consecutive_errors += 1;
                             }
                         }
-                        let result = task.on_close(res, CloseReason::Exhausted).await?;
-                        return Ok(WindowStep::Done { final_cursor: last_cursor, result });
                     }
                 }
+            }
+            DriveEvent::Item(None) => {
+                // Source exhausted: flush the final partial window. Honor a `Stop`
+                // here (transition to it) just like a full window; on `Continue`
+                // fall through to `on_close(Exhausted)` for the terminal transition.
+                if !buf.is_empty() {
+                    match flush_partial_window(task, res, std::mem::take(&mut buf)).await? {
+                        WindowSignal::Stop(result) => {
+                            return Ok(WindowStep::Done {
+                                final_cursor: last_cursor,
+                                result,
+                            });
+                        }
+                        WindowSignal::Continue => {}
+                    }
+                }
+                let result = task.on_close(res, CloseReason::Exhausted).await?;
+                return Ok(WindowStep::Done {
+                    final_cursor: last_cursor,
+                    result,
+                });
             }
         }
     }
