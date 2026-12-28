@@ -182,7 +182,14 @@ impl Blackboard {
     }
 }
 
-impl crate::resource::Resource for Blackboard {}
+impl crate::resource::Resource for Blackboard {
+    fn __cano_has_setup(&self) -> bool {
+        false
+    }
+    fn __cano_has_teardown(&self) -> bool {
+        false
+    }
+}
 
 #[cfg(all(test, feature = "runtime-tokio"))]
 mod tests {

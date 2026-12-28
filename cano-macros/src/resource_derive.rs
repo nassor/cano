@@ -18,6 +18,13 @@ pub(crate) fn expand(input: TokenStream) -> syn::Result<TokenStream> {
 
     Ok(quote! {
         #[automatically_derived]
-        impl #impl_generics ::cano::Resource for #struct_name #ty_generics #where_clause {}
+        impl #impl_generics ::cano::Resource for #struct_name #ty_generics #where_clause {
+            fn __cano_has_setup(&self) -> bool {
+                false
+            }
+            fn __cano_has_teardown(&self) -> bool {
+                false
+            }
+        }
     })
 }
