@@ -86,6 +86,7 @@
 //! `Resources` is **not** `Clone`; share one between several owners by wrapping it in an `Arc`.
 
 use crate::error::CanoError;
+use crate::hash::FxHashMap;
 use cano_macros::resource;
 use std::any::{Any, TypeId};
 use std::borrow::Cow;
@@ -306,7 +307,7 @@ pub struct Resources {
     /// One resource per type; each entry is an `Arc<R>` coerced to `Arc<dyn Any>`.
     by_type: TypeMap,
     /// Named resources; each entry is an `Arc<R>` coerced to `Arc<dyn Any>`.
-    by_name: HashMap<Cow<'static, str>, Arc<dyn Any + Send + Sync>>,
+    by_name: FxHashMap<Cow<'static, str>, Arc<dyn Any + Send + Sync>>,
     /// Insertion order for FIFO setup / LIFO teardown, labelled with the name (or the type
     /// name for unnamed resources) for health reports, plus `(has_setup, has_teardown)`.
     lifecycle: Vec<(Cow<'static, str>, Arc<dyn Resource>, bool, bool)>,

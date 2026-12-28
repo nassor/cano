@@ -299,6 +299,7 @@ pub mod blackboard;
 pub mod checkpoint;
 pub mod circuit;
 pub mod error;
+pub(crate) mod hash;
 pub mod observer;
 pub mod rate_limit;
 pub mod resource;

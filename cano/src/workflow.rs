@@ -74,13 +74,13 @@
 //! ```
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use crate::CancellationToken;
 use crate::checkpoint::CheckpointStore;
 use crate::error::CanoError;
+use crate::hash::FxHashMap;
 use crate::observer::WorkflowObserver;
 use crate::resource::Resources;
 use crate::saga::ErasedCompensatable;
@@ -229,7 +229,7 @@ where
 {
     /// What each state runs. `Arc`-wrapped so cloning a workflow shares the entries
     /// and lazily cached `Debug` labels.
-    states: HashMap<TState, Arc<StateSlot<TState>>>,
+    states: FxHashMap<TState, Arc<StateSlot<TState>>>,
     /// Shared resources for all tasks
     pub(crate) resources: Arc<Resources>,
     /// Total wall-clock budget for the entire `orchestrate` / `resume_from` call.
@@ -256,7 +256,7 @@ where
     /// keyed by the task's [`name`](crate::saga::CompensatableTask::name). Used to look a
     /// compensator up by id when draining the compensation stack — including a stack
     /// rehydrated from a checkpoint log, where only the `task_id` string is available.
-    compensators: HashMap<Arc<str>, Arc<dyn ErasedCompensatable<TState>>>,
+    compensators: FxHashMap<Arc<str>, Arc<dyn ErasedCompensatable<TState>>>,
     /// Optional append-only checkpoint store. When set (alongside [`workflow_id`](Self::workflow_id)),
     /// every state entry writes a [`CheckpointRow`](crate::checkpoint::CheckpointRow) before the state's task runs, so a
     /// crashed run can be resumed via [`resume_from`](Self::resume_from). `None` by default —
@@ -284,7 +284,7 @@ where
     /// Create a new workflow with the given resources
     pub fn new(resources: Resources) -> Self {
         Self {
-            states: HashMap::new(),
+            states: FxHashMap::default(),
             resources: Arc::new(resources),
             total_timeout: None,
             compensation_timeout: None,
@@ -292,7 +292,7 @@ where
             exit_labels: Vec::new(),
             validated: OnceLock::new(),
             observers: Arc::new([]),
-            compensators: HashMap::new(),
+            compensators: FxHashMap::default(),
             checkpoint_store: None,
             workflow_id: None,
             workflow_version: 0,
@@ -785,7 +785,8 @@ where
             ));
         }
         if self.checkpoint_store.is_some() {
-            let mut seen_labels: HashMap<String, &TState> = HashMap::new();
+            let mut seen_labels: std::collections::HashMap<String, &TState> =
+                std::collections::HashMap::new();
             for state in self.all_states() {
                 let label = format!("{state:?}");
                 if let Some(prev) = seen_labels.insert(label.clone(), state)
@@ -1062,7 +1063,7 @@ where
                 0,
                 workflow_id,
                 Vec::new(),
-                HashMap::new(),
+                std::collections::HashMap::new(),
                 None,
                 Vec::new(),
                 total_budget,

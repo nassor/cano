@@ -1,6 +1,6 @@
 use super::{BlackboardResult, error::BlackboardError};
+use crate::hash::FxHashMap;
 use crate::sync::RwLock;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Thread-safe in-memory typed key-value blackboard
@@ -26,7 +26,7 @@ use std::sync::Arc;
 #[derive(Default, Clone)]
 pub struct Blackboard {
     /// Internal HashMap storing the key-value pairs, wrapped in Arc<RwLock<_>> for thread safety
-    data: Arc<RwLock<HashMap<String, Arc<dyn std::any::Any + Send + Sync>>>>,
+    data: Arc<RwLock<FxHashMap<String, Arc<dyn std::any::Any + Send + Sync>>>>,
 }
 
 impl Blackboard {
@@ -39,7 +39,7 @@ impl Blackboard {
     /// A new, empty `Blackboard` instance
     pub fn new() -> Self {
         Self {
-            data: Arc::new(RwLock::new(HashMap::new())),
+            data: Arc::new(RwLock::new(FxHashMap::default())),
         }
     }
 
