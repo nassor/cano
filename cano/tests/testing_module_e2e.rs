@@ -266,3 +266,52 @@ mod scheduler_testing {
         a.stop().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn failing_store_stub_task_fail_n_times_and_trace_export() {
+    let store = Arc::new(FailingCheckpointStore::new());
+    store.fail_next_append("disk hiccup");
+    let err = store
+        .append("r", CheckpointRow::new(0, "Start", "t"))
+        .await
+        .unwrap_err();
+    assert!(err.message().contains("disk hiccup"));
+
+    store.fail_after_appends(1, "out of space");
+    store
+        .append("r", CheckpointRow::new(0, "Start", "t"))
+        .await
+        .unwrap();
+    assert!(
+        store
+            .append("r", CheckpointRow::new(1, "Work", "t"))
+            .await
+            .is_err()
+    );
+    store.fail_next_load("read error");
+    assert!(store.load_run("r").await.is_err());
+    store.fail_next_clear("clear error");
+    assert!(store.clear("r").await.is_err());
+
+    let stub = StubTask::sequence([S::Work, S::Finish]);
+    let flaky = FailNTimesTask::new(2, S::Done)
+        .with_config(TaskConfig::new().with_fixed_retry(3, std::time::Duration::from_millis(1)));
+    let obs = Arc::new(RecordingObserver::new());
+    let wf = Workflow::bare()
+        .register(S::Start, stub.clone())
+        .register(S::Work, StubTask::ok(S::Finish))
+        .register(S::Finish, flaky.clone())
+        .add_exit_state(S::Done)
+        .with_observer(obs.clone());
+
+    assert_eq!(wf.orchestrate(S::Start).await.unwrap(), S::Done);
+    assert_eq!(stub.calls(), 1);
+    assert_eq!(flaky.attempts(), 3);
+
+    let mermaid = obs.to_mermaid();
+    assert!(mermaid.starts_with("flowchart LR\n"));
+    assert!(mermaid.contains("-->"));
+    let dot = obs.to_dot();
+    assert!(dot.starts_with("digraph workflow"));
+    assert!(dot.contains("\"Start\" -> \"Work\";"));
+}

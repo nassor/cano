@@ -18,8 +18,11 @@
 //!
 //! | helper | what it gives you |
 //! |---|---|
-//! | [`RecordingObserver`] | a [`WorkflowObserver`] that captures every lifecycle event into an inspectable [`Vec<RecordedEvent>`] |
+//! | [`RecordingObserver`] | a [`WorkflowObserver`] that captures every lifecycle event into an inspectable [`Vec<RecordedEvent>`] (plus [`to_mermaid`](RecordingObserver::to_mermaid) / [`to_dot`](RecordingObserver::to_dot) trace export) |
 //! | [`InMemoryCheckpointStore`] | a process-local [`CheckpointStore`] for resume/recovery tests, with no on-disk file needed |
+//! | [`FailingCheckpointStore`] | wraps any [`CheckpointStore`] with configurable append/load/clear fault injection |
+//! | [`StubTask`] | a reusable stub [`Task`] returning a fixed state, a sequence of states, or an error, with a call counter |
+//! | [`FailNTimesTask`] | a [`Task`] that fails its first *N* invocations before returning the target state |
 //! | [`panic_on_attempt`] | a [`PanicOnAttempt`] task factory that panics on its first *N* attempts — exercises the panic-safety path (panics fail fast, they are not retried) |
 //! | [`assert_compensation_ran`] | a saga assertion that compares the recorded compensation order against an expected sequence |
 //! | [`assert_checkpoint_store_contract`] | runs the [`CheckpointStore`] contract against any implementation, yours included |
@@ -61,7 +64,8 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crate::sync::Mutex;
@@ -292,6 +296,73 @@ impl RecordingObserver {
         let registered: Vec<TState> = workflow.registered_states().cloned().collect();
         self.assert_all_states_entered(&registered)
     }
+
+    /// Render the observed state transitions as a Mermaid flowchart (`flowchart LR`).
+    pub fn to_mermaid(&self) -> String {
+        let states = self.states_entered();
+        let mut out = String::from("flowchart LR\n");
+        if states.is_empty() {
+            return out;
+        }
+        let mut ids: HashMap<&str, String> = HashMap::new();
+        fn node_id<'a>(ids: &mut HashMap<&'a str, String>, label: &'a str) -> String {
+            if let Some(existing) = ids.get(label) {
+                return existing.clone();
+            }
+            let sanitized: String = label
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let id = format!("s{}_{}", ids.len(), sanitized);
+            ids.insert(label, id.clone());
+            id
+        }
+        if states.len() == 1 {
+            let label = states[0].as_str();
+            let id = node_id(&mut ids, label);
+            let escaped = label.replace('"', "\\\"");
+            out.push_str(&format!("    {id}[\"{escaped}\"]\n"));
+            return out;
+        }
+        for pair in states.windows(2) {
+            let from_label = pair[0].as_str();
+            let to_label = pair[1].as_str();
+            let from_id = node_id(&mut ids, from_label);
+            let to_id = node_id(&mut ids, to_label);
+            let from_esc = from_label.replace('"', "\\\"");
+            let to_esc = to_label.replace('"', "\\\"");
+            out.push_str(&format!(
+                "    {from_id}[\"{from_esc}\"] --> {to_id}[\"{to_esc}\"]\n"
+            ));
+        }
+        out
+    }
+
+    /// Render the observed state transitions as a Graphviz DOT directed graph.
+    pub fn to_dot(&self) -> String {
+        let states = self.states_entered();
+        let mut out = String::from("digraph workflow {\n");
+        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+        if states.len() == 1 {
+            out.push_str(&format!("    \"{}\";\n", esc(&states[0])));
+        } else {
+            for pair in states.windows(2) {
+                out.push_str(&format!(
+                    "    \"{}\" -> \"{}\";\n",
+                    esc(&pair[0]),
+                    esc(&pair[1])
+                ));
+            }
+        }
+        out.push_str("}\n");
+        out
+    }
 }
 
 impl WorkflowObserver for RecordingObserver {
@@ -473,6 +544,311 @@ impl CheckpointStore for InMemoryCheckpointStore {
             runs.remove(&id);
         }
         Ok(count)
+    }
+}
+
+/// Fault-injection wrapper around any [`CheckpointStore`] (defaults to
+/// [`InMemoryCheckpointStore`]).
+pub struct FailingCheckpointStore<S = InMemoryCheckpointStore> {
+    inner: S,
+    next_append_err: Mutex<Option<String>>,
+    fail_after_appends: Mutex<Option<(usize, String)>>,
+    next_load_err: Mutex<Option<String>>,
+    next_clear_err: Mutex<Option<String>>,
+}
+
+impl Default for FailingCheckpointStore<InMemoryCheckpointStore> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FailingCheckpointStore<InMemoryCheckpointStore> {
+    /// Create a fault-injecting store wrapping a fresh [`InMemoryCheckpointStore`].
+    pub fn new() -> Self {
+        Self::wrapping(InMemoryCheckpointStore::new())
+    }
+}
+
+impl<S: CheckpointStore> FailingCheckpointStore<S> {
+    /// Wrap an existing [`CheckpointStore`] with fault-injection controls.
+    pub fn wrapping(inner: S) -> Self {
+        Self {
+            inner,
+            next_append_err: Mutex::new(None),
+            fail_after_appends: Mutex::new(None),
+            next_load_err: Mutex::new(None),
+            next_clear_err: Mutex::new(None),
+        }
+    }
+
+    /// Borrow the wrapped inner store.
+    pub fn inner(&self) -> &S {
+        &self.inner
+    }
+
+    /// Fail the very next `append` call with `message`.
+    pub fn fail_next_append(&self, message: impl Into<String>) {
+        *self.next_append_err.lock() = Some(message.into());
+    }
+
+    /// Allow `ok_count` subsequent `append` calls, then fail all later `append` calls
+    /// with `message` until cleared by another call.
+    pub fn fail_after_appends(&self, ok_count: usize, message: impl Into<String>) {
+        *self.fail_after_appends.lock() = Some((ok_count, message.into()));
+    }
+
+    /// Fail the very next `load_run` call with `message`.
+    pub fn fail_next_load(&self, message: impl Into<String>) {
+        *self.next_load_err.lock() = Some(message.into());
+    }
+
+    /// Fail the very next `clear` call with `message`.
+    pub fn fail_next_clear(&self, message: impl Into<String>) {
+        *self.next_clear_err.lock() = Some(message.into());
+    }
+}
+
+#[crate::checkpoint_store]
+impl<S: CheckpointStore> CheckpointStore for FailingCheckpointStore<S> {
+    async fn append(&self, workflow_id: &str, row: CheckpointRow) -> Result<(), CanoError> {
+        if let Some(msg) = self.next_append_err.lock().take() {
+            return Err(CanoError::checkpoint_store(msg));
+        }
+        {
+            let mut guard = self.fail_after_appends.lock();
+            if let Some((remaining, msg)) = guard.as_mut() {
+                if *remaining == 0 {
+                    return Err(CanoError::checkpoint_store(msg.clone()));
+                }
+                *remaining -= 1;
+            }
+        }
+        self.inner.append(workflow_id, row).await
+    }
+
+    async fn load_run(&self, workflow_id: &str) -> Result<Vec<CheckpointRow>, CanoError> {
+        if let Some(msg) = self.next_load_err.lock().take() {
+            return Err(CanoError::checkpoint_store(msg));
+        }
+        self.inner.load_run(workflow_id).await
+    }
+
+    async fn clear(&self, workflow_id: &str) -> Result<(), CanoError> {
+        if let Some(msg) = self.next_clear_err.lock().take() {
+            return Err(CanoError::checkpoint_store(msg));
+        }
+        self.inner.clear(workflow_id).await
+    }
+
+    async fn list_runs(&self, filter: &RunFilter) -> Result<Vec<RunSummary>, CanoError> {
+        self.inner.list_runs(filter).await
+    }
+
+    async fn prune_older_than(&self, cutoff_ms: u64) -> Result<u64, CanoError> {
+        self.inner.prune_older_than(cutoff_ms).await
+    }
+}
+
+enum StubMode<TState> {
+    Ok(TState),
+    Sequence {
+        states: Vec<TState>,
+        cursor: Mutex<usize>,
+    },
+    Err(String),
+}
+
+/// Reusable stub [`Task`] returning a fixed state, a sequence of states (repeating the
+/// last element once exhausted), or a fixed error, while counting invocations.
+pub struct StubTask<TState> {
+    mode: Arc<StubMode<TState>>,
+    calls: Arc<AtomicUsize>,
+    name: Cow<'static, str>,
+    config: TaskConfig,
+}
+
+impl<TState> Clone for StubTask<TState> {
+    fn clone(&self) -> Self {
+        Self {
+            mode: Arc::clone(&self.mode),
+            calls: Arc::clone(&self.calls),
+            name: self.name.clone(),
+            config: self.config.clone(),
+        }
+    }
+}
+
+impl<TState> StubTask<TState> {
+    /// Return `next` on every invocation.
+    pub fn ok(next: TState) -> Self {
+        Self::with_mode(StubMode::Ok(next))
+    }
+
+    /// Return each state from `states` in order, repeating the final state once exhausted.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `states` is empty.
+    pub fn sequence(states: impl IntoIterator<Item = TState>) -> Self {
+        let states: Vec<TState> = states.into_iter().collect();
+        assert!(
+            !states.is_empty(),
+            "StubTask::sequence requires at least one state"
+        );
+        Self::with_mode(StubMode::Sequence {
+            states,
+            cursor: Mutex::new(0),
+        })
+    }
+
+    /// Fail every invocation with `CanoError::task_execution(message)`.
+    pub fn err(message: impl Into<String>) -> Self {
+        Self::with_mode(StubMode::Err(message.into()))
+    }
+
+    fn with_mode(mode: StubMode<TState>) -> Self {
+        Self {
+            mode: Arc::new(mode),
+            calls: Arc::new(AtomicUsize::new(0)),
+            name: Cow::Borrowed("StubTask"),
+            config: TaskConfig::new(),
+        }
+    }
+
+    /// Override the task's reported [`Task::name`].
+    pub fn with_name(mut self, name: impl Into<Cow<'static, str>>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    /// Override the task's [`TaskConfig`].
+    pub fn with_config(mut self, config: TaskConfig) -> Self {
+        self.config = config;
+        self
+    }
+
+    /// Number of times `run` has been called (shared across clones).
+    pub fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[crate::task]
+impl<TState> Task<TState> for StubTask<TState>
+where
+    TState: Clone + std::fmt::Debug + Send + Sync + 'static,
+{
+    fn config(&self) -> TaskConfig {
+        self.config.clone()
+    }
+
+    fn name(&self) -> Cow<'static, str> {
+        self.name.clone()
+    }
+
+    async fn run(&self) -> Result<TState, CanoError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        match self.mode.as_ref() {
+            StubMode::Ok(next) => Ok(next.clone()),
+            StubMode::Sequence { states, cursor } => {
+                let mut idx = cursor.lock();
+                let pos = (*idx).min(states.len() - 1);
+                if *idx + 1 < states.len() {
+                    *idx += 1;
+                }
+                Ok(states[pos].clone())
+            }
+            StubMode::Err(msg) => Err(CanoError::task_execution(msg.clone())),
+        }
+    }
+}
+
+/// A [`Task`] that returns `Err` on its first `failures` invocations before returning
+/// `Ok(next)`. Useful for exercising retry policies and `resume_from`.
+pub struct FailNTimesTask<TState> {
+    failures: u32,
+    next: TState,
+    error_message: String,
+    attempts: Arc<AtomicU32>,
+    name: Cow<'static, str>,
+    config: TaskConfig,
+}
+
+impl<TState: Clone> Clone for FailNTimesTask<TState> {
+    fn clone(&self) -> Self {
+        Self {
+            failures: self.failures,
+            next: self.next.clone(),
+            error_message: self.error_message.clone(),
+            attempts: Arc::clone(&self.attempts),
+            name: self.name.clone(),
+            config: self.config.clone(),
+        }
+    }
+}
+
+impl<TState> FailNTimesTask<TState> {
+    /// Create a task that fails `failures` times before returning `next`.
+    pub fn new(failures: u32, next: TState) -> Self {
+        Self {
+            failures,
+            next,
+            error_message: "injected transient failure".to_string(),
+            attempts: Arc::new(AtomicU32::new(0)),
+            name: Cow::Borrowed("FailNTimesTask"),
+            config: TaskConfig::new(),
+        }
+    }
+
+    /// Override the error message returned on failing attempts.
+    pub fn with_error_message(mut self, message: impl Into<String>) -> Self {
+        self.error_message = message.into();
+        self
+    }
+
+    /// Override the task's reported [`Task::name`].
+    pub fn with_name(mut self, name: impl Into<Cow<'static, str>>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    /// Override the task's [`TaskConfig`].
+    pub fn with_config(mut self, config: TaskConfig) -> Self {
+        self.config = config;
+        self
+    }
+
+    /// Number of attempts executed so far (shared across clones).
+    pub fn attempts(&self) -> u32 {
+        self.attempts.load(Ordering::SeqCst)
+    }
+}
+
+#[crate::task]
+impl<TState> Task<TState> for FailNTimesTask<TState>
+where
+    TState: Clone + std::fmt::Debug + Send + Sync + 'static,
+{
+    fn config(&self) -> TaskConfig {
+        self.config.clone()
+    }
+
+    fn name(&self) -> Cow<'static, str> {
+        self.name.clone()
+    }
+
+    async fn run(&self) -> Result<TState, CanoError> {
+        let prev = self.attempts.fetch_add(1, Ordering::SeqCst);
+        if prev < self.failures {
+            Err(CanoError::task_execution(format!(
+                "{} (attempt {})",
+                self.error_message,
+                prev + 1
+            )))
+        } else {
+            Ok(self.next.clone())
+        }
     }
 }
 

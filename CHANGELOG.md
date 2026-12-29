@@ -4,6 +4,9 @@
 
 ### Added
 
+- `cano::testing` additions (`testing` feature): `FailingCheckpointStore` (fault injection wrapper
+  around any `CheckpointStore`), `StubTask`, `FailNTimesTask`, and
+  `RecordingObserver::to_mermaid` / `RecordingObserver::to_dot` trace exporters.
 - **Breaking:** `CheckpointRow` now includes `metadata: BTreeMap<String, String>`
   (with `with_metadata` / `with_metadata_map` builders; `store::codec` writes `ROW_TAG_V5`/`V6`
   while decoding legacy untagged and `V1`..`V4` rows; `PostgresStore` adds a nullable `metadata`
