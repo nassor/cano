@@ -392,6 +392,7 @@ where
         mirrored: None,
         claiming: false,
         aborted: false,
+        paused: false,
     };
     FlowRuntime {
         flow: Arc::new(WorkflowFlow {

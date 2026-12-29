@@ -305,7 +305,9 @@ impl PostgresStore {
                 .query_opt(&select, &[&workflow_id, &sequence])
                 .await
                 .map_err(|e| statement_failure("append", &e))?;
-            if stored.is_some_and(|stored| same_row(&stored, row, write_id_slice)) {
+            if stored.is_some_and(|stored| {
+                same_row(&stored, row, write_id_slice, metadata_bytes.as_deref())
+            }) {
                 return Ok(());
             }
         }
@@ -1059,7 +1061,7 @@ impl Statements {
                  FROM {table} WHERE workflow_id = $1 ORDER BY sequence"
             ),
             select_row: format!(
-                "SELECT state, task_id, kind, workflow_version, output_blob, write_id FROM {table} \
+                "SELECT state, task_id, kind, workflow_version, output_blob, write_id, metadata FROM {table} \
                  WHERE workflow_id = $1 AND sequence = $2"
             ),
             delete: format!("DELETE FROM {table} WHERE workflow_id = $1"),
@@ -1252,7 +1254,12 @@ fn kind_from_db(kind: i16) -> Option<RowKind> {
 }
 
 /// Whether a `select_row` result holds `row`'s payload and this invocation's `write_id`.
-fn same_row(stored: &tokio_postgres::Row, row: &CheckpointRow, write_id: &[u8]) -> bool {
+fn same_row(
+    stored: &tokio_postgres::Row,
+    row: &CheckpointRow,
+    write_id: &[u8],
+    metadata_bytes: Option<&[u8]>,
+) -> bool {
     stored.try_get::<_, &str>(0).is_ok_and(|s| s == row.state)
         && stored.try_get::<_, &str>(1).is_ok_and(|s| s == row.task_id)
         && stored
@@ -1267,6 +1274,9 @@ fn same_row(stored: &tokio_postgres::Row, row: &CheckpointRow, write_id: &[u8]) 
         && stored
             .try_get::<_, Option<&[u8]>>(5)
             .is_ok_and(|id| id == Some(write_id))
+        && stored
+            .try_get::<_, Option<&[u8]>>(6)
+            .is_ok_and(|m| m == metadata_bytes)
 }
 
 /// Map a `select_run` row; any out-of-range or unknown value is a fatal failure.

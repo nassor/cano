@@ -301,6 +301,9 @@ struct FlowCell {
     /// Set if an in-flight run task was aborted during shutdown (including when an
     /// earlier `stop()` future was dropped mid-sequence).
     aborted: bool,
+    /// Standalone pause flag persisted across in-flight runs so pausing while
+    /// running transitions to `Status::Paused` once the run finishes.
+    paused: bool,
 }
 
 /// Everything a running scheduler keeps per flow.

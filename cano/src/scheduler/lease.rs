@@ -155,6 +155,10 @@ pub(super) struct FlowRecord {
     pub(super) last_error: Option<String>,
     pub(super) state: FlowState,
     pub(super) lease: Option<Lease>,
+    /// Persisted pause flag so pausing a flow mid-run preserves `Paused` when the run ends
+    /// and prevents `Due::Trigger` from bypassing pause.
+    #[serde(default)]
+    pub(super) paused: bool,
     /// When set to the active lease's id, the lease holder cancels its in-flight run
     /// on the next renewal round (`RunningScheduler::cancel_flow_cluster`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -245,9 +249,24 @@ impl FlowRecord {
         now: DateTime<Utc>,
     ) {
         match result {
-            Ok(()) => self.succeed(),
-            Err(e) if e.is_cancelled() => self.cancelled(now),
-            Err(e) => self.fail(policy, e.to_string(), now),
+            Ok(()) => {
+                self.succeed();
+                if self.paused {
+                    self.state = FlowState::Paused;
+                }
+            }
+            Err(e) if e.is_cancelled() => {
+                self.cancelled(now);
+                if self.paused && self.state == FlowState::Idle {
+                    self.state = FlowState::Paused;
+                }
+            }
+            Err(e) => {
+                self.fail(policy, e.to_string(), now);
+                if self.paused && self.state != FlowState::Tripped {
+                    self.state = FlowState::Paused;
+                }
+            }
         }
         self.lease = None;
         self.cancel_requested_lease_id = None;
@@ -691,7 +710,7 @@ impl Coordinator {
 
             let refusal = if record.state == FlowState::Tripped {
                 Some(Refusal::Tripped)
-            } else if record.state == FlowState::Paused && !matches!(due, Due::Trigger) {
+            } else if record.state == FlowState::Paused || record.paused {
                 Some(Refusal::Paused)
             } else if !due.is_due(&record, now) {
                 Some(Refusal::NotDue)
@@ -1175,8 +1194,11 @@ impl Coordinator {
                     Some((v, r)) => (Some(v), r),
                     None => (None, FlowRecord::default()),
                 };
+                record.paused = paused;
                 if paused {
-                    record.state = FlowState::Paused;
+                    if record.state != FlowState::Tripped {
+                        record.state = FlowState::Paused;
+                    }
                 } else if record.state == FlowState::Paused {
                     record.state = FlowState::Idle;
                 }

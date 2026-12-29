@@ -108,9 +108,13 @@ where
     }
 
     async fn run(&self, res: &Resources) -> Result<TState, CanoError> {
-        let mut opts = RunOptions::new()
-            .with_resources(res.view_without_lifecycle())
-            .with_base_lifecycle(true);
+        let mut opts = RunOptions::new().with_base_lifecycle(true);
+        opts.fallback_resources = Some(res.view_without_lifecycle());
+        if let Some(parent_meta) = res.metadata() {
+            for (k, v) in parent_meta {
+                opts = opts.with_metadata(k.clone(), v.clone());
+            }
+        }
 
         let child_id = res.workflow_id().map(|pid| format!("{pid}/{}", self.name));
         if let Some(ref cid) = child_id {
@@ -396,5 +400,89 @@ mod tests {
         assert_eq!(init_runs.load(Ordering::SeqCst), 0, "Init must not re-run");
         assert_eq!(step_runs.load(Ordering::SeqCst), 1, "Step must resume");
         assert!(store.load_run("order-1/billing").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn subworkflow_child_resources_take_precedence_and_inherit_metadata() {
+        let store = Arc::new(InMemoryCheckpointStore::new());
+        let parent_board = crate::blackboard::Blackboard::new();
+        parent_board.put("owner", "parent".to_string());
+        let child_board = crate::blackboard::Blackboard::new();
+        child_board.put("owner", "child".to_string());
+
+        let seen_owner = Arc::new(std::sync::Mutex::new(String::new()));
+        let seen_tag = Arc::new(std::sync::Mutex::new(String::new()));
+
+        struct CheckChild {
+            seen_owner: Arc<std::sync::Mutex<String>>,
+            seen_tag: Arc<std::sync::Mutex<String>>,
+        }
+        #[crate::task]
+        impl Task<Child> for CheckChild {
+            async fn run(&self, res: &Resources) -> Result<Child, CanoError> {
+                let board = res.get::<crate::blackboard::Blackboard>()?;
+                let owner: String = board.get("owner")?;
+                *self.seen_owner.lock().unwrap() = owner;
+                board.put("child_only", 1u32);
+                let lc = res.get::<LifecycleCount>()?;
+                *self.seen_tag.lock().unwrap() = lc.tag.to_string();
+                Ok(Child::Finished)
+            }
+        }
+
+        let child = Arc::new(
+            Workflow::new(Resources::new().insert(child_board.clone()))
+                .register(
+                    Child::Init,
+                    CheckChild {
+                        seen_owner: Arc::clone(&seen_owner),
+                        seen_tag: Arc::clone(&seen_tag),
+                    },
+                )
+                .add_exit_state(Child::Finished)
+                .with_checkpoint_store(store.clone())
+                .with_retain_completed_checkpoints(true),
+        );
+
+        let parent = Workflow::new(Resources::new().insert(parent_board.clone()).insert(
+            LifecycleCount {
+                setups: AtomicUsize::new(0),
+                teardowns: AtomicUsize::new(0),
+                tag: "inherited-from-parent",
+            },
+        ))
+        .register(
+            Parent::Start,
+            SubWorkflow::new(child, Child::Init, |_| Ok(Parent::Done)).with_name("iso"),
+        )
+        .add_exit_state(Parent::Done)
+        .with_workflow_id("p-meta")
+        .with_checkpoint_metadata("trace_id", "tr-999");
+
+        assert_eq!(
+            parent
+                .orchestrate_with(
+                    Parent::Start,
+                    RunOptions::new().with_metadata("req_id", "req-7"),
+                )
+                .await
+                .unwrap(),
+            Parent::Done
+        );
+        assert_eq!(*seen_owner.lock().unwrap(), "child");
+        assert_eq!(*seen_tag.lock().unwrap(), "inherited-from-parent");
+        assert!(!parent_board.contains_key("child_only"));
+        assert!(child_board.contains_key("child_only"));
+
+        let child_rows = store.load_run("p-meta/iso").await.unwrap();
+        assert!(!child_rows.is_empty());
+        assert_eq!(
+            child_rows[0].metadata.get("trace_id").map(String::as_str),
+            Some("tr-999")
+        );
+        assert_eq!(
+            child_rows[0].metadata.get("req_id").map(String::as_str),
+            Some("req-7")
+        );
     }
 }

@@ -438,6 +438,17 @@ impl Resources {
         }
     }
 
+    /// Build a layered view where lookups check `primary` first and fall back to
+    /// `fallback`. Lifecycle calls apply only to `primary`.
+    #[inline]
+    pub(crate) fn with_fallback(primary: &Resources, fallback: Resources) -> Self {
+        Self {
+            inner: Arc::clone(&primary.inner),
+            parent: Some(fallback.inner),
+            run_context: primary.run_context.clone(),
+        }
+    }
+
     /// Return a lifecycle-free view containing every resource visible through `self`
     /// (flattening any `parent` overlay). Used when propagating parent resources into
     /// a [`SubWorkflow`](crate::SubWorkflow) without re-running parent lifecycle hooks.

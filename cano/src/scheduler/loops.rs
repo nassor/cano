@@ -87,7 +87,7 @@ fn reserve(
             outcome = Err(Refused::Refusal(Refusal::Tripped));
             return false;
         }
-        if standalone && cell.info.status == Status::Paused {
+        if standalone && (cell.paused || cell.info.status == Status::Paused) {
             outcome = Err(Refused::Refusal(Refusal::Paused));
             return false;
         }
@@ -491,18 +491,24 @@ fn apply_outcome(rt: &FlowRuntime, result: CanoResult<()>) {
         let info = &mut cell.info;
         match result {
             Ok(()) => {
-                info.status = Status::Completed;
+                info.status = if cell.paused {
+                    Status::Paused
+                } else {
+                    Status::Completed
+                };
                 info.failure_streak = 0;
                 info.next_eligible = None;
                 cell.last_error = None;
             }
             // A deliberate cancellation (`cancel_flow` or shutdown) is not a fault:
             // preserve an active backoff window if one is still pending, otherwise return
-            // to `Idle` without touching the streak. A dirty rollback is
+            // to `Idle` (or `Paused`) without touching the streak. A dirty rollback is
             // `CompensationFailed`, not cancelled, and takes the backoff arm.
             Err(e) if e.is_cancelled() => {
                 let now = Utc::now();
-                if info.failure_streak > 0
+                if cell.paused {
+                    info.status = Status::Paused;
+                } else if info.failure_streak > 0
                     && let Some(until) = info.next_eligible
                     && until > now
                 {
@@ -523,10 +529,14 @@ fn apply_outcome(rt: &FlowRuntime, result: CanoResult<()>) {
                 info.failure_streak = streak;
                 info.next_eligible = until;
                 if let Some(until) = until {
-                    info.status = Status::Backoff {
-                        until,
-                        streak,
-                        last_error,
+                    info.status = if cell.paused {
+                        Status::Paused
+                    } else {
+                        Status::Backoff {
+                            until,
+                            streak,
+                            last_error,
+                        }
                     };
                     #[cfg(feature = "metrics")]
                     crate::metrics::scheduler_flow_backoff(&info.id);
@@ -678,14 +688,24 @@ pub(super) async fn once_at_loop(
             }
             continue;
         }
-        if rt.cell.borrow().info.status == Status::Paused {
+        if rt.cell.borrow().info.status == Status::Paused || rt.cell.borrow().paused {
             if !sleep_or_shutdown(MIN_POLL.max(Duration::from_millis(50)), &shutdown).await {
                 return;
             }
             continue;
         }
-        let _ = dispatch(&rt, &shutdown, &cancel_runs, Due::OnceAt(run_at)).await;
-        return;
+        match dispatch(&rt, &shutdown, &cancel_runs, Due::OnceAt(run_at)).await {
+            Tick::Refused(Refused::Store(_)) => {
+                let retry_wait = rt.coordinator.as_ref().map_or(Duration::from_secs(1), |c| {
+                    (c.ttl() / 3).clamp(Duration::from_millis(50), Duration::from_secs(5))
+                });
+                if !sleep_or_shutdown(retry_wait, &shutdown).await {
+                    return;
+                }
+                continue;
+            }
+            _ => return,
+        }
     }
 }
 

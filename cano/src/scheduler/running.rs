@@ -282,6 +282,7 @@ impl RunningScheduler {
             return Ok(());
         }
         rt.cell.send_modify(|cell| {
+            cell.paused = true;
             if cell.info.status != Status::Running {
                 cell.info.status = Status::Paused;
             }
@@ -298,6 +299,7 @@ impl RunningScheduler {
             return Ok(());
         }
         rt.cell.send_modify(|cell| {
+            cell.paused = false;
             if cell.info.status == Status::Paused {
                 cell.info.status = Status::Idle;
             }
@@ -408,10 +410,23 @@ impl RunningScheduler {
         if let Some(token) = rt.cell.borrow().run_token.clone() {
             token.cancel();
         }
-        if !rt.torn_down.swap(true, std::sync::atomic::Ordering::AcqRel) {
-            rt.flow.teardown().await;
+        let mut rx = rt.cell.subscribe();
+        let wait_res = tokio::time::timeout(
+            self.inner.cancel_timeout,
+            rx.wait_for(|cell| !cell.claiming && cell.info.status != Status::Running),
+        )
+        .await;
+        match wait_res {
+            Ok(_) => {
+                if !rt.torn_down.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                    rt.flow.teardown().await;
+                }
+                Ok(())
+            }
+            Err(_) => Err(CanoError::timeout(format!(
+                "remove_flow '{id}' timed out waiting for in-flight run to stop before teardown"
+            ))),
         }
-        Ok(())
     }
 
     async fn add_flow<TState>(
@@ -2529,5 +2544,121 @@ mod tests {
 
         a.stop().await.unwrap();
         b.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn remove_flow_waits_for_in_flight_run_before_teardown() {
+        use crate::resource::Resource;
+        let events = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let started = Arc::new(tokio::sync::Notify::new());
+
+        struct TrackTeardown(Arc<std::sync::Mutex<Vec<&'static str>>>);
+        #[crate::resource]
+        impl Resource for TrackTeardown {
+            async fn teardown(&self) -> Result<(), CanoError> {
+                self.0.lock().unwrap().push("teardown");
+                Ok(())
+            }
+        }
+        struct WaitCancel {
+            started: Arc<tokio::sync::Notify>,
+            events: Arc<std::sync::Mutex<Vec<&'static str>>>,
+        }
+        // CompensatableTask is never dropped mid-run on cancel, so `remove_flow`
+        // must wait until `task_done` is recorded before calling `teardown()`.
+        #[crate::saga::task]
+        impl crate::saga::CompensatableTask<TestState> for WaitCancel {
+            type Output = ();
+            async fn run(
+                &self,
+                _res: &crate::resource::Resources,
+            ) -> Result<(TestState, ()), CanoError> {
+                self.started.notify_one();
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                self.events.lock().unwrap().push("task_done");
+                Ok((TestState::Complete, ()))
+            }
+            async fn compensate(
+                &self,
+                _res: &crate::resource::Resources,
+                _out: (),
+            ) -> Result<(), CanoError> {
+                Ok(())
+            }
+        }
+        let wf = Workflow::new(
+            crate::resource::Resources::new().insert(TrackTeardown(Arc::clone(&events))),
+        )
+        .register(
+            TestState::Start,
+            WaitCancel {
+                started: Arc::clone(&started),
+                events: Arc::clone(&events),
+            },
+        )
+        .add_exit_state(TestState::Complete);
+
+        let running = Scheduler::new()
+            .with_cancel_timeout(Duration::from_secs(2))
+            .manual("live", wf, TestState::Start)
+            .start()
+            .await
+            .unwrap();
+        running.trigger("live").await.unwrap();
+        started.notified().await;
+        running.remove_flow("live").await.unwrap();
+        assert_eq!(*events.lock().unwrap(), vec!["task_done", "teardown"]);
+        running.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn store_backed_pause_rejects_trigger_and_survives_in_flight_completion() {
+        let store = Arc::new(crate::testing::InMemorySchedulerStore::new());
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let started = Arc::new(tokio::sync::Notify::new());
+        struct GatedTask {
+            started: Arc<tokio::sync::Notify>,
+            gate: Arc<tokio::sync::Notify>,
+        }
+        #[task]
+        impl Task<TestState> for GatedTask {
+            async fn run(&self) -> Result<TestState, CanoError> {
+                self.started.notify_one();
+                self.gate.notified().await;
+                Ok(TestState::Complete)
+            }
+        }
+        let wf = Workflow::bare()
+            .register(
+                TestState::Start,
+                GatedTask {
+                    started: Arc::clone(&started),
+                    gate: Arc::clone(&gate),
+                },
+            )
+            .add_exit_state(TestState::Complete);
+
+        let running = Scheduler::new()
+            .with_store(store)
+            .with_instance_id("n1")
+            .manual("p", wf, TestState::Start)
+            .start()
+            .await
+            .unwrap();
+
+        running.trigger("p").await.unwrap();
+        started.notified().await;
+        running.pause_flow("p").await.unwrap();
+        gate.notify_one();
+        let info = running.wait_idle("p").await.unwrap();
+        assert_eq!(info.status, Status::Paused);
+        assert!(
+            running.trigger("p").await.is_err(),
+            "paused flow must reject trigger"
+        );
+
+        running.resume_flow("p").await.unwrap();
+        assert_eq!(running.status("p").unwrap().status, Status::Idle);
+        running.stop().await.unwrap();
     }
 }

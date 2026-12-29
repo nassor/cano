@@ -286,6 +286,7 @@ where
     state_label: &'a str,
     task_name: &'a str,
     sequence: &'a mut u64,
+    metadata: Option<&'a std::collections::BTreeMap<String, String>>,
 }
 
 impl<TState> CursorSink for CheckpointSink<'_, TState>
@@ -303,6 +304,7 @@ where
                     self.sequence,
                     row,
                     "step cursor checkpoint",
+                    self.metadata,
                 )
                 .await
         })
@@ -563,13 +565,16 @@ where
                 };
                 // `state_label` is always `Some` here (checkpoint_store ⇒ label computed).
                 let label = state_label.as_deref().unwrap_or_default();
-                let mut row = CheckpointRow::new(sequence, label, entry.map_or("", Entry::task_id))
+                let row = CheckpointRow::new(sequence, label, entry.map_or("", Entry::task_id))
                     .with_workflow_version(self.workflow_version);
-                if !run_ctx.metadata().is_empty() {
-                    row = row.with_metadata_map(run_ctx.metadata().clone());
-                }
                 if let Err(err) = self
-                    .append_row(wf_id, &mut sequence, row, "checkpoint")
+                    .append_row(
+                        wf_id,
+                        &mut sequence,
+                        row,
+                        "checkpoint",
+                        Some(run_ctx.metadata()),
+                    )
                     .await
                 {
                     return self
@@ -757,6 +762,7 @@ where
                                         &mut sequence,
                                         row,
                                         "compensation checkpoint",
+                                        run_resources.metadata(),
                                     )
                                     .await
                                 {
@@ -952,6 +958,7 @@ where
                                                     &mut sequence,
                                                     row,
                                                     "suspend checkpoint",
+                                                    run_resources.metadata(),
                                                 )
                                                 .await
                                             }
@@ -1320,8 +1327,14 @@ where
         let row = CheckpointRow::new(*sequence, state_label, task_name)
             .with_state_snapshot(bytes)
             .with_workflow_version(self.workflow_version);
-        self.append_row(workflow_id, sequence, row, "state snapshot")
-            .await
+        self.append_row(
+            workflow_id,
+            sequence,
+            row,
+            "state snapshot",
+            resources.metadata(),
+        )
+        .await
     }
 
     /// Append `row` to the checkpoint log, then fire `on_checkpoint` and advance
@@ -1333,11 +1346,17 @@ where
         sequence: &mut u64,
         row: CheckpointRow,
         what: &str,
+        extra_meta: Option<&std::collections::BTreeMap<String, String>>,
     ) -> Result<(), CanoError> {
         let Some(store) = &self.checkpoint_store else {
             return Ok(());
         };
         let mut row = row;
+        if let Some(meta) = extra_meta {
+            for (k, v) in meta {
+                row.metadata.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
         if !self.checkpoint_metadata.is_empty() {
             for (k, v) in &self.checkpoint_metadata {
                 row.metadata.entry(k.clone()).or_insert_with(|| v.clone());
@@ -1364,6 +1383,7 @@ where
         state_label: &'a str,
         task_name: &'a str,
         sequence: &'a mut u64,
+        metadata: Option<&'a std::collections::BTreeMap<String, String>>,
     ) -> Option<CheckpointSink<'a, TState>> {
         let workflow_id = workflow_id.filter(|_| self.checkpoint_store.is_some())?;
         Some(CheckpointSink {
@@ -1372,6 +1392,7 @@ where
             state_label,
             task_name,
             sequence,
+            metadata,
         })
     }
 
@@ -1394,7 +1415,13 @@ where
         let obs = ObserverCtx::from_parts(&self.observers, task_name, resources.attempt_counter());
         notify_observers(&self.observers, |o| o.on_task_start(task_name));
 
-        let mut sink = self.cursor_sink(workflow_id, state_label, task_name, sequence);
+        let mut sink = self.cursor_sink(
+            workflow_id,
+            state_label,
+            task_name,
+            sequence,
+            resources.metadata(),
+        );
         let run = task.drive(
             resources,
             config,
@@ -1417,8 +1444,10 @@ where
 
     /// Execute a `Timer` state: on fresh entry runs `wait()`, persists
     /// [`RowKind::TimerDeadline`] when a checkpoint store is attached, sleeps,
-    /// and runs `after_wait()`. On resume with a persisted deadline, skips
-    /// `wait()` and sleeps only the remaining wall-clock time.
+    /// and runs `after_wait()`. On retry or resume with a persisted deadline, skips
+    /// `wait()` and sleeps only the remaining wall-clock time. Runs under full
+    /// `run_with_retries_observed` so retries, circuit breaker, `retry_if`,
+    /// `respect_retry_after`, observers, and tracing spans all apply.
     #[allow(clippy::too_many_arguments)]
     async fn execute_timer_task(
         &self,
@@ -1431,50 +1460,66 @@ where
         sequence: &mut u64,
         resume_deadline: Option<u64>,
     ) -> Result<TState, CanoError> {
+        let obs = ObserverCtx::from_parts(&self.observers, task_name, resources.attempt_counter());
         notify_observers(&self.observers, |o| o.on_task_start(task_name));
-        let inner = async {
-            let sleep_fut = async {
-                if let Some(deadline_ms) = resume_deadline {
-                    let rem = deadline_ms.saturating_sub(crate::rt::unix_millis_now());
-                    if rem > 0 {
-                        crate::rt::sleep(std::time::Duration::from_millis(rem)).await;
+
+        #[cfg(feature = "tracing")]
+        let task_span = if tracing::enabled!(tracing::Level::INFO) {
+            info_span!("single_task_execution")
+        } else {
+            tracing::Span::none()
+        };
+
+        let seq_lock = tokio::sync::Mutex::new(sequence);
+        let cached_deadline = crate::sync::Mutex::new(resume_deadline);
+
+        let run_future = run_with_retries_observed(config, obs.as_ref(), || async {
+            let existing = *cached_deadline.lock();
+            if let Some(deadline_ms) = existing {
+                let rem = deadline_ms.saturating_sub(crate::rt::unix_millis_now());
+                if rem > 0 {
+                    crate::rt::sleep(std::time::Duration::from_millis(rem)).await;
+                }
+            } else {
+                let outcome = task.wait(resources).await?;
+                let deadline_ms = outcome.to_unix_millis();
+                if self.checkpoint_store.is_some()
+                    && let Some(wf_id) = workflow_id
+                {
+                    let mut seq_guard = seq_lock.lock().await;
+                    let row = CheckpointRow::new(**seq_guard, state_label, task_name)
+                        .with_timer_deadline(deadline_ms)
+                        .with_workflow_version(self.workflow_version);
+                    self.append_row(
+                        wf_id,
+                        &mut seq_guard,
+                        row,
+                        "timer deadline",
+                        resources.metadata(),
+                    )
+                    .await?;
+                }
+                *cached_deadline.lock() = Some(deadline_ms);
+                match outcome {
+                    TimerOutcome::Duration(d) => crate::rt::sleep(d).await,
+                    TimerOutcome::Until(i) => {
+                        crate::rt::sleep_until(crate::rt::instant_from_std(i)).await
                     }
-                } else {
-                    let outcome = task.wait(resources).await?;
-                    if self.checkpoint_store.is_some()
-                        && let Some(wf_id) = workflow_id
-                    {
-                        let deadline_ms = outcome.to_unix_millis();
-                        let row = CheckpointRow::new(*sequence, state_label, task_name)
-                            .with_timer_deadline(deadline_ms)
-                            .with_workflow_version(self.workflow_version);
-                        self.append_row(wf_id, sequence, row, "timer deadline")
-                            .await?;
-                    }
-                    match outcome {
-                        TimerOutcome::Duration(d) => crate::rt::sleep(d).await,
-                        TimerOutcome::Until(i) => {
-                            crate::rt::sleep_until(crate::rt::instant_from_std(i)).await
-                        }
-                        TimerOutcome::UntilUnixMillis(ms) => {
-                            let rem = ms.saturating_sub(crate::rt::unix_millis_now());
-                            if rem > 0 {
-                                crate::rt::sleep(std::time::Duration::from_millis(rem)).await;
-                            }
+                    TimerOutcome::UntilUnixMillis(ms) => {
+                        let rem = ms.saturating_sub(crate::rt::unix_millis_now());
+                        if rem > 0 {
+                            crate::rt::sleep(std::time::Duration::from_millis(rem)).await;
                         }
                     }
                 }
-                task.after_wait(resources).await
-            };
-            match config.attempt_timeout {
-                Some(d) => match crate::rt::timeout(d, sleep_fut).await {
-                    Ok(res) => res,
-                    Err(_) => Err(CanoError::timeout("task attempt exceeded attempt_timeout")),
-                },
-                None => sleep_fut.await,
             }
-        };
-        let outcome = super::catch_panic_to_error(inner, "Timer task").await;
+            task.after_wait(resources).await
+        });
+
+        let run = super::catch_panic_to_error(run_future, "Timer task");
+        #[cfg(feature = "tracing")]
+        let run = run.instrument(task_span);
+        let outcome = run.await;
         match &outcome {
             Ok(_) => notify_observers(&self.observers, |o| o.on_task_success(task_name)),
             Err(e) => notify_observers(&self.observers, |o| o.on_task_failure(task_name, e)),
@@ -1643,8 +1688,14 @@ where
                     let row = CheckpointRow::new(*sequence, state_label, task_name)
                         .with_cursor(bytes)
                         .with_workflow_version(self.workflow_version);
-                    self.append_row(wf_id, sequence, row, "stream cursor checkpoint")
-                        .await?;
+                    self.append_row(
+                        wf_id,
+                        sequence,
+                        row,
+                        "stream cursor checkpoint",
+                        resources.metadata(),
+                    )
+                    .await?;
                 }
 
                 if let Some(result) = terminal {
@@ -4742,8 +4793,8 @@ mod run_context_tests {
         }
         #[crate::task]
         impl Task<TestState> for Probe {
-            fn config(&self) -> TaskConfig {
-                TaskConfig::new().with_fixed_retry(2, Duration::from_millis(1))
+            fn config(&self) -> crate::task::TaskConfig {
+                crate::task::TaskConfig::new().with_fixed_retry(2, Duration::from_millis(1))
             }
             async fn run(&self, res: &Resources) -> Result<TestState, CanoError> {
                 let ctx = res.run_context().expect("RunContext must be present");
@@ -5388,5 +5439,221 @@ mod durable_timer_and_suspend_deadline_tests {
         assert_eq!(pruned, 1);
         assert!(store.load_run("old-run").await.unwrap().is_empty());
         assert!(!store.load_run("retained-run").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn timer_task_retries_after_wait_without_rerunning_wait() {
+        let store = Arc::new(InMemoryCheckpointStore::new());
+        let waits = Arc::new(AtomicUsize::new(0));
+        let after_waits = Arc::new(AtomicUsize::new(0));
+
+        struct RetryingTimer {
+            waits: Arc<AtomicUsize>,
+            after_waits: Arc<AtomicUsize>,
+        }
+        #[crate::task::timer]
+        impl TimerTask<TestState> for RetryingTimer {
+            fn config(&self) -> crate::task::TaskConfig {
+                crate::task::TaskConfig::new().with_fixed_retry(2, Duration::from_millis(1))
+            }
+            async fn wait(&self, _res: &Resources) -> Result<TimerOutcome, CanoError> {
+                self.waits.fetch_add(1, Ordering::SeqCst);
+                Ok(TimerOutcome::Duration(Duration::from_millis(1)))
+            }
+            async fn after_wait(&self, _res: &Resources) -> Result<TestState, CanoError> {
+                let n = self.after_waits.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Err(CanoError::task_execution("transient after_wait"))
+                } else {
+                    Ok(TestState::Complete)
+                }
+            }
+        }
+
+        let wf = Workflow::bare()
+            .register(
+                TestState::Start,
+                RetryingTimer {
+                    waits: Arc::clone(&waits),
+                    after_waits: Arc::clone(&after_waits),
+                },
+            )
+            .add_exit_state(TestState::Complete)
+            .with_checkpoint_store(store.clone())
+            .with_retain_completed_checkpoints(true)
+            .with_workflow_id("timer-retry");
+
+        assert_eq!(
+            wf.orchestrate(TestState::Start).await.unwrap(),
+            TestState::Complete
+        );
+        assert_eq!(waits.load(Ordering::SeqCst), 1, "wait() must run once");
+        assert_eq!(
+            after_waits.load(Ordering::SeqCst),
+            2,
+            "after_wait() must retry"
+        );
+        let timer_rows = store
+            .load_run("timer-retry")
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.kind == RowKind::TimerDeadline)
+            .count();
+        assert_eq!(
+            timer_rows, 1,
+            "only one TimerDeadline row should be written"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_runs_filters_completed_and_in_progress_accurately() {
+        let store = Arc::new(InMemoryCheckpointStore::new());
+        let wf = Workflow::bare()
+            .register(
+                TestState::Start,
+                DurableTimer {
+                    wait_calls: Arc::new(AtomicUsize::new(0)),
+                },
+            )
+            .add_exit_state(TestState::Complete)
+            .with_checkpoint_store(store.clone())
+            .with_retain_completed_checkpoints(true);
+
+        store
+            .append("done-1", CheckpointRow::new(0, "Complete", ""))
+            .await
+            .unwrap();
+        store
+            .append("active-1", CheckpointRow::new(0, "Start", "t"))
+            .await
+            .unwrap();
+
+        let in_prog = wf
+            .list_runs(
+                &crate::checkpoint::RunFilter::new()
+                    .with_status(crate::checkpoint::RunStatus::InProgress),
+            )
+            .await
+            .unwrap();
+        assert_eq!(in_prog.len(), 1);
+        assert_eq!(in_prog[0].workflow_id, "active-1");
+
+        let done = wf
+            .list_runs(
+                &crate::checkpoint::RunFilter::new()
+                    .with_status(crate::checkpoint::RunStatus::Completed),
+            )
+            .await
+            .unwrap();
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].workflow_id, "done-1");
+    }
+
+    #[tokio::test]
+    async fn run_options_metadata_propagates_to_snapshot_and_compensation_rows() {
+        let store = Arc::new(InMemoryCheckpointStore::new());
+        struct WriteBoardAndComp;
+        #[crate::saga::task]
+        impl crate::saga::CompensatableTask<TestState> for WriteBoardAndComp {
+            type Output = u32;
+            fn name(&self) -> std::borrow::Cow<'static, str> {
+                std::borrow::Cow::Borrowed("wb_comp")
+            }
+            async fn run(&self, res: &Resources) -> Result<(TestState, u32), CanoError> {
+                res.get::<crate::blackboard::DurableBlackboard>()?
+                    .put("k", &123u32)?;
+                Ok((TestState::Complete, 42))
+            }
+            async fn compensate(&self, _res: &Resources, _out: u32) -> Result<(), CanoError> {
+                Ok(())
+            }
+        }
+
+        let res = Resources::new().insert(crate::blackboard::DurableBlackboard::new());
+        let wf = Workflow::new(res)
+            .register(TestState::Start, WriteBoardAndComp)
+            .add_exit_state(TestState::Complete)
+            .with_checkpoint_store(store.clone())
+            .with_retain_completed_checkpoints(true);
+
+        let opts = crate::RunOptions::new()
+            .with_workflow_id("meta-all-rows")
+            .with_metadata("req_id", "r-88");
+        assert_eq!(
+            wf.orchestrate_with(TestState::Start, opts).await.unwrap(),
+            TestState::Complete
+        );
+
+        let rows = store.load_run("meta-all-rows").await.unwrap();
+        assert!(
+            rows.iter()
+                .any(|r| r.kind == RowKind::CompensationCompletion)
+        );
+        assert!(rows.iter().any(|r| r.kind == RowKind::StateSnapshot));
+        for row in &rows {
+            assert_eq!(
+                row.metadata.get("req_id").map(String::as_str),
+                Some("r-88"),
+                "row kind {:?} missing RunOptions metadata",
+                row.kind
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_expired_exposes_workflow_id_and_metadata_in_on_timeout() {
+        let store = Arc::new(InMemoryCheckpointStore::new());
+        let past_ms = crate::rt::unix_millis_now().saturating_sub(500);
+        store
+            .append(
+                "exp-ctx",
+                CheckpointRow::new(0, "Start", "g").suspended_until(past_ms),
+            )
+            .await
+            .unwrap();
+
+        let seen_id = Arc::new(std::sync::Mutex::new(None));
+        let seen_meta = Arc::new(std::sync::Mutex::new(None));
+
+        struct CtxGate {
+            seen_id: Arc<std::sync::Mutex<Option<String>>>,
+            seen_meta: Arc<std::sync::Mutex<Option<String>>>,
+        }
+        #[crate::task::suspend]
+        impl SuspendTask<TestState> for CtxGate {
+            type Input = ();
+            async fn suspend(&self, _res: &Resources) -> Result<(), CanoError> {
+                Ok(())
+            }
+            async fn resume(&self, _res: &Resources, _in: ()) -> Result<TestState, CanoError> {
+                Ok(TestState::Complete)
+            }
+            async fn on_timeout(&self, res: &Resources) -> Result<TestState, CanoError> {
+                *self.seen_id.lock().unwrap() = res.workflow_id().map(str::to_string);
+                *self.seen_meta.lock().unwrap() =
+                    res.metadata().and_then(|m| m.get("tenant").cloned());
+                Ok(TestState::Complete)
+            }
+        }
+
+        let wf = Workflow::bare()
+            .register(
+                TestState::Start,
+                CtxGate {
+                    seen_id: Arc::clone(&seen_id),
+                    seen_meta: Arc::clone(&seen_meta),
+                },
+            )
+            .add_exit_state(TestState::Complete)
+            .with_checkpoint_store(store)
+            .with_checkpoint_metadata("tenant", "t-exp");
+
+        assert_eq!(
+            wf.resume_expired("exp-ctx").await.unwrap(),
+            Some(TestState::Complete)
+        );
+        assert_eq!(seen_id.lock().unwrap().as_deref(), Some("exp-ctx"));
+        assert_eq!(seen_meta.lock().unwrap().as_deref(), Some("t-exp"));
     }
 }
