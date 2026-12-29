@@ -68,7 +68,7 @@ use crate::resource::Resource;
 use crate::sync::Mutex;
 use cano_macros::resource;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "tracing")]
@@ -78,20 +78,14 @@ const TAG_MASK: u64 = 0b11;
 const TAG_CLOSED: u64 = 0;
 const TAG_OPEN: u64 = 1;
 const TAG_HALF_OPEN: u64 = 2;
-const EPOCH_MASK: u64 = (1u64 << 62) - 1;
+const HAS_FAILURES_BIT: u64 = 1u64 << 2;
+const EPOCH_SHIFT: u32 = 3;
+const EPOCH_MASK: u64 = (1u64 << 61) - 1;
 
 #[inline]
-const fn pack_state(epoch: u64, tag: u64) -> u64 {
-    ((epoch & EPOCH_MASK) << 2) | (tag & TAG_MASK)
-}
-
-#[inline]
-const fn state_tag(state: CircuitState) -> u64 {
-    match state {
-        CircuitState::Closed => TAG_CLOSED,
-        CircuitState::Open { .. } => TAG_OPEN,
-        CircuitState::HalfOpen => TAG_HALF_OPEN,
-    }
+const fn pack_state(epoch: u64, has_failures: bool, tag: u64) -> u64 {
+    let fail_bit = if has_failures { HAS_FAILURES_BIT } else { 0 };
+    ((epoch & EPOCH_MASK) << EPOCH_SHIFT) | fail_bit | (tag & TAG_MASK)
 }
 
 /// Policy parameters controlling [`CircuitBreaker`] state transitions.
@@ -187,11 +181,9 @@ impl Inner {
 struct BreakerInner {
     policy: CircuitPolicy,
     created_at: Instant,
-    /// Packed `(epoch << 2) | state_tag` for lock-free `Closed` / `Open` fast paths.
+    /// Packed `(epoch << 3) | (has_failures << 2) | state_tag` for lock-free
+    /// `Closed` / `Open` fast paths and single-load stale-epoch filtering.
     packed: AtomicU64,
-    /// Mirrors `Inner::consecutive_failures` so `record_success` can skip locking in
-    /// steady-state `Closed` when no failures are pending.
-    consecutive_failures: AtomicU32,
     /// `Open` expiry as nanoseconds since `created_at` (`u64::MAX` when saturated).
     open_until_nanos: AtomicU64,
     state: Mutex<Inner>,
@@ -212,7 +204,7 @@ impl BreakerInner {
         if tag == TAG_CLOSED {
             #[cfg(feature = "metrics")]
             crate::metrics::circuit_acquire("acquired");
-            return Ok((false, p >> 2));
+            return Ok((false, p >> EPOCH_SHIFT));
         }
         if tag == TAG_OPEN {
             let until_ns = self.open_until_nanos.load(Ordering::Acquire);
@@ -237,8 +229,10 @@ impl BreakerInner {
             && Instant::now() >= until
         {
             inner.transition(CircuitState::HalfOpen);
-            self.packed
-                .store(pack_state(inner.epoch, TAG_HALF_OPEN), Ordering::Release);
+            self.packed.store(
+                pack_state(inner.epoch, false, TAG_HALF_OPEN),
+                Ordering::Release,
+            );
             #[cfg(feature = "tracing")]
             info!(
                 half_open_max_calls = self.policy.half_open_max_calls,
@@ -277,14 +271,11 @@ impl BreakerInner {
 
     fn record_success_raw(&self, was_half_open: bool, permit_epoch: u64) {
         let p = self.packed.load(Ordering::Acquire);
-        if permit_epoch != (p >> 2) {
+        if permit_epoch != (p >> EPOCH_SHIFT) {
             // Stale outcome from a prior epoch — skip accounting and metrics.
             return;
         }
-        if !was_half_open
-            && (p & TAG_MASK) == TAG_CLOSED
-            && self.consecutive_failures.load(Ordering::Acquire) == 0
-        {
+        if !was_half_open && (p & (HAS_FAILURES_BIT | TAG_MASK)) == TAG_CLOSED {
             #[cfg(feature = "metrics")]
             crate::metrics::circuit_outcome("success");
             return;
@@ -307,17 +298,19 @@ impl BreakerInner {
             CircuitState::Closed => {
                 if inner.consecutive_failures != 0 {
                     inner.consecutive_failures = 0;
-                    self.consecutive_failures.store(0, Ordering::Release);
+                    self.packed.store(
+                        pack_state(inner.epoch, false, TAG_CLOSED),
+                        Ordering::Release,
+                    );
                 }
             }
             CircuitState::HalfOpen => {
                 inner.half_open_successes = inner.half_open_successes.saturating_add(1);
                 if inner.half_open_successes >= self.policy.half_open_max_calls {
                     inner.consecutive_failures = 0;
-                    self.consecutive_failures.store(0, Ordering::Release);
                     inner.transition(CircuitState::Closed);
                     self.packed.store(
-                        pack_state(inner.epoch, state_tag(inner.state)),
+                        pack_state(inner.epoch, false, TAG_CLOSED),
                         Ordering::Release,
                     );
                     #[cfg(feature = "tracing")]
@@ -341,7 +334,7 @@ impl BreakerInner {
     }
 
     fn do_record_failure(&self, was_half_open: bool, permit_epoch: u64) {
-        if permit_epoch != (self.packed.load(Ordering::Acquire) >> 2) {
+        if permit_epoch != (self.packed.load(Ordering::Acquire) >> EPOCH_SHIFT) {
             return;
         }
 
@@ -362,14 +355,12 @@ impl BreakerInner {
         match inner.state {
             CircuitState::Closed => {
                 inner.consecutive_failures = inner.consecutive_failures.saturating_add(1);
-                self.consecutive_failures
-                    .store(inner.consecutive_failures, Ordering::Release);
                 if inner.consecutive_failures >= self.policy.failure_threshold {
                     let until = open_deadline(self.policy.reset_timeout);
                     inner.transition(CircuitState::Open { until });
                     self.sync_open_deadline(until);
                     self.packed
-                        .store(pack_state(inner.epoch, TAG_OPEN), Ordering::Release);
+                        .store(pack_state(inner.epoch, false, TAG_OPEN), Ordering::Release);
                     #[cfg(feature = "tracing")]
                     info!(
                         failure_threshold = self.policy.failure_threshold,
@@ -378,6 +369,9 @@ impl BreakerInner {
                     );
                     #[cfg(feature = "metrics")]
                     crate::metrics::circuit_transition("closed_to_open");
+                } else if inner.consecutive_failures == 1 {
+                    self.packed
+                        .store(pack_state(inner.epoch, true, TAG_CLOSED), Ordering::Release);
                 }
             }
             CircuitState::HalfOpen => {
@@ -387,7 +381,7 @@ impl BreakerInner {
                 inner.transition(CircuitState::Open { until });
                 self.sync_open_deadline(until);
                 self.packed
-                    .store(pack_state(inner.epoch, TAG_OPEN), Ordering::Release);
+                    .store(pack_state(inner.epoch, false, TAG_OPEN), Ordering::Release);
                 #[cfg(feature = "tracing")]
                 info!(
                     reset_timeout_ms = self.policy.reset_timeout.as_millis() as u64,
@@ -494,8 +488,7 @@ impl CircuitBreaker {
             inner: Arc::new(BreakerInner {
                 policy,
                 created_at: Instant::now(),
-                packed: AtomicU64::new(pack_state(0, TAG_CLOSED)),
-                consecutive_failures: AtomicU32::new(0),
+                packed: AtomicU64::new(pack_state(0, false, TAG_CLOSED)),
                 open_until_nanos: AtomicU64::new(0),
                 state: Mutex::new(Inner::new()),
             }),
@@ -1203,6 +1196,54 @@ mod tests {
             }
         });
         let _ = breaker.state();
+    }
+
+    #[test]
+    fn packed_has_failures_bit_resets_and_filters_stale_epoch() {
+        let breaker = CircuitBreaker::new(CircuitPolicy {
+            failure_threshold: 2,
+            reset_timeout: Duration::from_millis(5),
+            half_open_max_calls: 1,
+        });
+
+        // One failure followed by a success resets the counter via the packed bit.
+        let p = breaker.try_acquire().unwrap();
+        breaker.record_failure(p);
+        let p = breaker.try_acquire().unwrap();
+        breaker.record_success(p);
+        let p = breaker.try_acquire().unwrap();
+        breaker.record_failure(p);
+        assert_eq!(breaker.state(), CircuitState::Closed);
+
+        // Reset back to a clean Closed state before testing stale-epoch filtering.
+        let p = breaker.try_acquire().unwrap();
+        breaker.record_success(p);
+
+        // Hold an epoch-0 permit across Closed -> Open -> HalfOpen -> Closed.
+        let stale = breaker.try_acquire().unwrap();
+        let f1 = breaker.try_acquire().unwrap();
+        let f2 = breaker.try_acquire().unwrap();
+        breaker.record_failure(f1);
+        breaker.record_failure(f2);
+        assert!(matches!(breaker.state(), CircuitState::Open { .. }));
+
+        std::thread::sleep(Duration::from_millis(10));
+        let probe = breaker.try_acquire().unwrap();
+        assert_eq!(breaker.state(), CircuitState::HalfOpen);
+        breaker.record_success(probe);
+        assert_eq!(breaker.state(), CircuitState::Closed);
+
+        // Record 1 failure in the new Closed epoch; the stale epoch-0 success must not reset it.
+        let new_fail1 = breaker.try_acquire().unwrap();
+        breaker.record_failure(new_fail1);
+        assert_eq!(breaker.state(), CircuitState::Closed);
+
+        breaker.record_success(stale);
+        assert_eq!(breaker.state(), CircuitState::Closed);
+
+        let new_fail2 = breaker.try_acquire().unwrap();
+        breaker.record_failure(new_fail2);
+        assert!(matches!(breaker.state(), CircuitState::Open { .. }));
     }
 }
 

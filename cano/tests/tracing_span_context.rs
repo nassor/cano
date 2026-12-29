@@ -926,3 +926,52 @@ scenarios! {
     current_thread_resume_user_span, multi_thread_resume_user_span => RESUME_USER_SPAN;
     current_thread_ambient_span, multi_thread_ambient_span => AMBIENT_SPAN;
 }
+
+#[tokio::test]
+async fn single_attempt_and_fast_path_keep_task_attempt_and_run_with_retries_spans() {
+    install_capture();
+
+    struct SpanStepped;
+    #[cano::task::stepped(state = S)]
+    impl SpanStepped {
+        async fn step(
+            &self,
+            _res: &Resources,
+            _cursor: Option<u32>,
+        ) -> Result<StepOutcome<u32, S>, CanoError> {
+            tracing::info!(owner = "stepped-single-attempt", "stepped probe");
+            Ok(StepOutcome::Done(S::Done))
+        }
+    }
+
+    let wf = Workflow::bare()
+        .register(S::Start, SpanStepped)
+        .add_exit_state(S::Done);
+    assert_eq!(wf.orchestrate(S::Start).await.unwrap(), S::Done);
+
+    let cfg = TaskConfig::new();
+    cano::task::run_with_retries(&cfg, || {
+        tracing::info!(owner = "sync-fast-path", "sync probe");
+        async { Ok::<_, CanoError>(()) }
+    })
+    .await
+    .unwrap();
+
+    let captured = events();
+    for owner in ["stepped-single-attempt", "sync-fast-path"] {
+        let matching: Vec<_> = captured
+            .iter()
+            .filter(|e| e.fields.get("owner").map(String::as_str) == Some(owner))
+            .collect();
+        assert_eq!(matching.len(), 1, "expected 1 event for {owner}");
+        let names: Vec<_> = matching[0].scope.iter().map(|s| s.name).collect();
+        assert!(
+            names.contains(&"task_attempt"),
+            "{owner}: missing task_attempt span in {names:?}"
+        );
+        assert!(
+            names.contains(&"run_with_retries"),
+            "{owner}: missing run_with_retries span in {names:?}"
+        );
+    }
+}

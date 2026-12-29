@@ -447,7 +447,7 @@ where
             if !has_checkpoint_store
                 && let Some(exit_idx) = self.exit_states.iter().position(|s| s == &current_state)
             {
-                if need_state_label {
+                if !self.observers.is_empty() {
                     let label = self.exit_labels[exit_idx]
                         .get_or_init(|| Arc::from(format!("{current_state:?}")));
                     notify_observers(&self.observers, |o| o.on_state_enter(label));

@@ -262,7 +262,7 @@ where
     loop {
         let outcome = match retry {
             Some((config, obs)) if matches!(config.retry_mode, RetryMode::None) => {
-                run_single_attempt_observed(config, obs.as_ref(), task.step(res, cursor.take()))
+                run_single_attempt_observed(config, obs.as_ref(), || task.step(res, cursor.take()))
                     .await?
             }
             Some((config, obs)) => {
@@ -794,6 +794,88 @@ mod tests {
             MyState::Done
         );
         assert_eq!(retry_attempts.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn stepped_none_retry_open_breaker_never_invokes_step() {
+        use crate::circuit::{CircuitBreaker, CircuitPolicy};
+        use crate::observer::WorkflowObserver;
+        use crate::workflow::Workflow;
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::time::Duration;
+
+        struct OpenCounter(Arc<AtomicU32>);
+        impl WorkflowObserver for OpenCounter {
+            fn on_circuit_open(&self, _task_id: &str) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        struct SyncCountingStepper {
+            breaker: CircuitBreaker,
+            sync_calls: Arc<AtomicU32>,
+        }
+
+        impl SteppedTask<MyState> for SyncCountingStepper {
+            type Cursor = u32;
+
+            fn config(&self) -> TaskConfig {
+                TaskConfig::new().with_circuit_breaker(self.breaker.clone())
+            }
+
+            fn step<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _res: &'life1 Resources,
+                _cursor: Option<Self::Cursor>,
+            ) -> Pin<
+                Box<
+                    dyn Future<Output = Result<StepOutcome<Self::Cursor, MyState>, CanoError>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: Sync + 'async_trait,
+            {
+                self.sync_calls.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async { Ok(StepOutcome::Done(MyState::Done)) })
+            }
+        }
+
+        impl crate::workflow::Registrable<MyState> for SyncCountingStepper {
+            fn into_entry(self) -> crate::workflow::StateEntry<MyState> {
+                crate::workflow::StateEntry::stepped(self)
+            }
+        }
+
+        let breaker = CircuitBreaker::new(CircuitPolicy {
+            failure_threshold: 1,
+            reset_timeout: Duration::from_secs(60),
+            half_open_max_calls: 1,
+        });
+        let permit = breaker.try_acquire().unwrap();
+        breaker.record_failure(permit);
+
+        let sync_calls = Arc::new(AtomicU32::new(0));
+        let circuit_open_events = Arc::new(AtomicU32::new(0));
+        let wf = Workflow::bare()
+            .register(
+                MyState::Work,
+                SyncCountingStepper {
+                    breaker,
+                    sync_calls: Arc::clone(&sync_calls),
+                },
+            )
+            .add_exit_state(MyState::Done)
+            .with_observer(Arc::new(OpenCounter(Arc::clone(&circuit_open_events))));
+
+        let err = wf.orchestrate(MyState::Work).await.unwrap_err();
+        assert!(matches!(err.inner(), CanoError::CircuitOpen(_)));
+        assert_eq!(sync_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(circuit_open_events.load(Ordering::Relaxed), 1);
     }
 }
 

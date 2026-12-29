@@ -441,62 +441,104 @@ where
     run_with_retries_observed(config, (), run_fn)
 }
 
-/// Single-attempt variant of [`run_with_retries_observed`] taking an owned future so
+/// Single-attempt variant of [`run_with_retries_observed`] taking an `FnOnce` closure so
 /// callers with `RetryMode::None` (such as `SteppedTask`) can move non-`Copy` inputs
-/// into the call without cloning them. Still enforces `attempt_timeout`,
-/// `circuit_breaker`, `obs.on_circuit_open`, `metrics::task_attempt`, and `tracing`.
-pub(crate) async fn run_single_attempt_observed<TState, Fut>(
+/// into the call without cloning them while still short-circuiting before invocation
+/// when the circuit breaker is open. Enforces `attempt_timeout`, `circuit_breaker`,
+/// `obs.on_circuit_open`, `metrics::task_attempt`, and `tracing`.
+#[cfg_attr(
+    feature = "tracing",
+    instrument(
+        name = "run_with_retries",
+        skip(config, obs, run_fn),
+        fields(max_attempts = 1usize)
+    )
+)]
+pub(crate) async fn run_single_attempt_observed<TState, F, Fut>(
     config: &TaskConfig,
     obs: impl RetryHooks,
-    fut: Fut,
+    run_fn: F,
 ) -> Result<TState, CanoError>
 where
     TState: Send + Sync,
+    F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<TState, CanoError>>,
 {
+    #[cfg(feature = "tracing")]
+    info!(
+        max_attempts = 1usize,
+        "Starting task execution with retry logic"
+    );
+
     let breaker = config.circuit_breaker.as_ref();
-    let permit = match breaker {
-        Some(b) => match b.try_acquire_borrowed() {
-            Ok(p) => Some(p),
-            Err(e) => {
-                #[cfg(feature = "tracing")]
-                warn!(error = %e, "Circuit breaker open; short-circuiting task");
-                #[cfg(feature = "metrics")]
-                crate::metrics::circuit_rejection();
-                obs.on_circuit_open();
-                return Err(e);
+    let attempt_future = async move {
+        #[cfg(feature = "tracing")]
+        debug!(attempt = 1usize, "Executing task attempt");
+
+        let permit = match breaker {
+            Some(b) => match b.try_acquire_borrowed() {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    #[cfg(feature = "tracing")]
+                    warn!(error = %e, "Circuit breaker open; short-circuiting task");
+                    #[cfg(feature = "metrics")]
+                    crate::metrics::circuit_rejection();
+                    return Err((e, true));
+                }
+            },
+            None => None,
+        };
+
+        let outcome = match config.attempt_timeout {
+            Some(d) => match crate::rt::timeout(d, run_fn()).await {
+                Ok(inner) => inner,
+                Err(_) => Err(CanoError::timeout("task attempt exceeded attempt_timeout")),
+            },
+            None => run_fn().await,
+        };
+
+        if let (Some(b), Some(p)) = (breaker, permit) {
+            match &outcome {
+                Ok(_) => b.record_success_borrowed(p),
+                Err(_) => b.record_failure_borrowed(p),
             }
-        },
-        None => None,
+        }
+        #[cfg(feature = "metrics")]
+        crate::metrics::task_attempt(outcome.is_ok());
+
+        #[cfg(feature = "tracing")]
+        match &outcome {
+            Ok(_) => info!(attempt = 1usize, "Task execution successful"),
+            Err(e) => error!(
+                error = %e,
+                final_attempt = 1usize,
+                max_attempts = 1usize,
+                "Task execution failed after all retry attempts"
+            ),
+        }
+
+        outcome.map_err(|e| (e, false))
     };
 
     #[cfg(feature = "tracing")]
-    let fut = {
+    let attempt_future = {
         let span = if tracing::enabled!(tracing::Level::INFO) {
             info_span!("task_attempt", attempt = 1usize, max_attempts = 1usize)
         } else {
             tracing::Span::none()
         };
-        fut.instrument(span)
+        attempt_future.instrument(span)
     };
 
-    let outcome = match config.attempt_timeout {
-        Some(d) => match crate::rt::timeout(d, fut).await {
-            Ok(inner) => inner,
-            Err(_) => Err(CanoError::timeout("task attempt exceeded attempt_timeout")),
-        },
-        None => fut.await,
-    };
-
-    if let (Some(b), Some(p)) = (breaker, permit) {
-        match &outcome {
-            Ok(_) => b.record_success_borrowed(p),
-            Err(_) => b.record_failure_borrowed(p),
+    match attempt_future.await {
+        Ok(val) => Ok(val),
+        Err((e, rejected)) => {
+            if rejected {
+                obs.on_circuit_open();
+            }
+            Err(e)
         }
     }
-    #[cfg(feature = "metrics")]
-    crate::metrics::task_attempt(outcome.is_ok());
-    outcome
 }
 
 /// [`run_with_retries`] that also reports `on_retry` / `on_circuit_open` to `obs`.
@@ -526,30 +568,34 @@ where
             max_attempts = 1usize,
             "Starting task execution with retry logic"
         );
-        let run = run_fn();
+        let attempt_future = async move {
+            #[cfg(feature = "tracing")]
+            debug!(attempt = 1usize, "Executing task attempt");
+            let outcome = run_fn().await;
+            #[cfg(feature = "metrics")]
+            crate::metrics::task_attempt(outcome.is_ok());
+            #[cfg(feature = "tracing")]
+            match &outcome {
+                Ok(_) => info!(attempt = 1usize, "Task execution successful"),
+                Err(e) => error!(
+                    error = %e,
+                    final_attempt = 1usize,
+                    max_attempts = 1usize,
+                    "Task execution failed after all retry attempts"
+                ),
+            }
+            outcome
+        };
         #[cfg(feature = "tracing")]
-        let run = {
+        let attempt_future = {
             let span = if tracing::enabled!(tracing::Level::INFO) {
                 info_span!("task_attempt", attempt = 1usize, max_attempts = 1usize)
             } else {
                 tracing::Span::none()
             };
-            run.instrument(span)
+            attempt_future.instrument(span)
         };
-        let outcome = run.await;
-        #[cfg(feature = "metrics")]
-        crate::metrics::task_attempt(outcome.is_ok());
-        #[cfg(feature = "tracing")]
-        match &outcome {
-            Ok(_) => info!(attempt = 1usize, "Task execution successful"),
-            Err(e) => error!(
-                error = %e,
-                final_attempt = 1usize,
-                max_attempts = 1usize,
-                "Task execution failed after all retry attempts"
-            ),
-        }
-        return outcome;
+        return attempt_future.await;
     }
 
     let max_attempts = config.retry_mode.max_attempts();
