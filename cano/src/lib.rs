@@ -347,7 +347,7 @@ pub use store::PostgresStore;
 #[cfg(feature = "store-redb")]
 pub use store::RedbStore;
 pub use task::{RetryMode, Task, TaskConfig};
-pub use workflow::{JoinConfig, JoinStrategy, RunOptions, SplitTasks, Workflow};
+pub use workflow::{JoinConfig, JoinStrategy, RunOptions, SplitTasks, SubWorkflow, Workflow};
 
 #[cfg(feature = "tracing")]
 pub use observer::TracingObserver;
@@ -433,8 +433,8 @@ pub mod prelude {
         RateLimiter, RateLimiterPermit, RateLimiterPolicy, Reservation, Resource, Resources,
         RetryMode, RouterTask, RowKind, RunContext, RunFilter, RunOptions, RunStatus, RunSummary,
         SplitTasks, StepOutcome, SteppedTask, StreamErrorPolicy, StreamTask, StreamWindow,
-        SuspendTask, Task, TaskConfig, Tier, TimerOutcome, TimerTask, WindowPermit, WindowPolicy,
-        WindowSignal, WindowedRateLimiter, Workflow, WorkflowObserver,
+        SubWorkflow, SuspendTask, Task, TaskConfig, Tier, TimerOutcome, TimerTask, WindowPermit,
+        WindowPolicy, WindowSignal, WindowedRateLimiter, Workflow, WorkflowObserver,
     };
 
     #[cfg(feature = "store-redb")]

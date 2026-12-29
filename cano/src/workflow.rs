@@ -92,12 +92,14 @@ use tracing::{Instrument, Span, info_span};
 mod compensation;
 mod execution;
 mod join;
+mod subworkflow;
 #[cfg(all(test, feature = "runtime-tokio"))]
 pub(crate) mod test_support;
 
 pub use execution::StateEntry;
 use execution::{Entry, SplitBranch, StateSlot};
 pub use join::{JoinConfig, JoinStrategy, SplitTasks};
+pub use subworkflow::SubWorkflow;
 
 /// A task that [`Workflow::register`] accepts.
 ///

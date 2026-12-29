@@ -420,6 +420,17 @@ version is <code>cargo run --example workflow_on_request</code>.
 </div>
 <hr class="section-divider">
 
+<h2 id="subworkflows"><a href="#subworkflows" class="anchor-link" aria-hidden="true">#</a>Composing workflows with <code>SubWorkflow</code></h2>
+<p>
+Wrap a child <code>Arc&lt;Workflow&lt;ChildState&gt;&gt;</code> in <code>SubWorkflow::new(child, start, map_exit)</code>
+to register it as a single state or split branch in a parent workflow. It propagates the parent's
+<code>workflow_id</code> as <code>parent_id/name</code>, links a child <code>CancellationToken</code>,
+enforces the tightest remaining timeout budget, and shares parent resources without re-running parent
+<code>setup</code> or <code>teardown</code> hooks. When the child has a checkpoint store and existing
+rows for the namespaced id, it automatically resumes instead of restarting.
+</p>
+<hr class="section-divider">
+
 <h2 id="ad-exchange"><a href="#ad-exchange" class="anchor-link" aria-hidden="true">#</a>Worked example: ad exchange</h2>
 <p>
 <code>cargo run --example workflow_ad_exchange</code> chains several split and join points with mixed strategies.

@@ -428,6 +428,40 @@ impl Resources {
         }
     }
 
+    /// Return a lifecycle-free view containing every resource visible through `self`
+    /// (flattening any `parent` overlay). Used when propagating parent resources into
+    /// a [`SubWorkflow`](crate::SubWorkflow) without re-running parent lifecycle hooks.
+    pub(crate) fn view_without_lifecycle(&self) -> Self {
+        let mut by_type = match &self.parent {
+            Some(parent) => parent.by_type.clone(),
+            None => self.inner.by_type.clone(),
+        };
+        let mut by_name = match &self.parent {
+            Some(parent) => parent.by_name.clone(),
+            None => self.inner.by_name.clone(),
+        };
+        if self.parent.is_some() {
+            by_type.extend(self.inner.by_type.iter().map(|(k, v)| (*k, Arc::clone(v))));
+            by_name.extend(
+                self.inner
+                    .by_name
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Arc::clone(v))),
+            );
+        }
+        Self {
+            inner: Arc::new(ResourcesInner {
+                by_type,
+                by_name,
+                lifecycle: Vec::new(),
+                has_any_setup: false,
+                has_any_teardown: false,
+            }),
+            parent: None,
+            run_context: None,
+        }
+    }
+
     /// Cheap shallow clone attaching a per-run [`RunContext`] without copying resource maps.
     #[inline]
     pub(crate) fn with_run_context(&self, ctx: Arc<RunContext>) -> Self {

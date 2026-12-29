@@ -4,6 +4,10 @@
 
 ### Added
 
+- `SubWorkflow` (`cano::workflow::SubWorkflow`, re-exported at root and prelude) for composing
+  nested `Workflow` instances as standard tasks or split branches with propagated namespaced
+  `workflow_id`, child `CancellationToken`, tightest remaining timeout budget, lifecycle-free
+  resource inheritance, and automatic resume when child checkpoints already exist.
 - Opt-in `CompensatableTask::compensate_config` (defaults to `TaskConfig::new()` with no retries,
   inheriting `config().attempt_timeout` when unset) and durable saga rollback resume via
   `RowKind::CompensationStarted` (index `7`) and `RowKind::Compensated` (index `8`), allowing
