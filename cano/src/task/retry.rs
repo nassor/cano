@@ -350,18 +350,21 @@ impl TaskConfig {
 pub(crate) struct ObserverCtx<'a> {
     pub(crate) observers: &'a [Arc<dyn WorkflowObserver>],
     pub(crate) task_name: &'a str,
+    pub(crate) attempt_counter: Option<&'a std::sync::atomic::AtomicU32>,
 }
 
 impl<'a> ObserverCtx<'a> {
-    /// `None` when there is nobody to notify, so the retry loop skips the fan-out.
+    /// `None` when there is neither an observer to notify nor an attempt counter to update.
     #[inline]
-    pub(crate) fn new(
+    pub(crate) fn from_parts(
         observers: &'a [Arc<dyn WorkflowObserver>],
         task_name: &'a str,
+        attempt_counter: Option<&'a std::sync::atomic::AtomicU32>,
     ) -> Option<Self> {
-        (!observers.is_empty()).then_some(Self {
+        (!observers.is_empty() || attempt_counter.is_some()).then_some(Self {
             observers,
             task_name,
+            attempt_counter,
         })
     }
 }
@@ -371,6 +374,8 @@ impl<'a> ObserverCtx<'a> {
 /// Generic rather than an `Option` argument so the public [`run_with_retries`]
 /// passes `()`, which compiles away: the retry future carries no observer state.
 pub(crate) trait RetryHooks {
+    /// Called immediately before each attempt with its 1-based attempt number.
+    fn on_attempt(&self, _attempt: u32) {}
     /// A failed attempt is about to be retried; `failed_attempts` counts it.
     fn on_retry(&self, failed_attempts: u32);
     /// The circuit breaker refused the call.
@@ -387,15 +392,27 @@ impl RetryHooks for () {
 /// Fans out through the workflow's `notify_observers`, so an observer panic is
 /// isolated like everywhere else.
 impl RetryHooks for Option<&ObserverCtx<'_>> {
+    #[inline]
+    fn on_attempt(&self, attempt: u32) {
+        if let Some(ctx) = self
+            && let Some(counter) = ctx.attempt_counter
+        {
+            counter.store(attempt, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
     fn on_retry(&self, failed_attempts: u32) {
-        if let Some(ctx) = self {
+        if let Some(ctx) = self
+            && !ctx.observers.is_empty()
+        {
             crate::workflow::notify_observers(ctx.observers, |o| {
                 o.on_retry(ctx.task_name, failed_attempts)
             });
         }
     }
     fn on_circuit_open(&self) {
-        if let Some(ctx) = self {
+        if let Some(ctx) = self
+            && !ctx.observers.is_empty()
+        {
             crate::workflow::notify_observers(ctx.observers, |o| o.on_circuit_open(ctx.task_name));
         }
     }
@@ -525,6 +542,7 @@ where
     );
 
     let breaker = config.circuit_breaker.as_ref();
+    obs.on_attempt(1);
     let attempt_future = async move {
         #[cfg(feature = "tracing")]
         debug!(attempt = 1usize, "Executing task attempt");
@@ -623,6 +641,7 @@ where
             "Starting task execution with retry logic"
         );
         let attempt_future = async move {
+            obs.on_attempt(1);
             #[cfg(feature = "tracing")]
             debug!(attempt = 1usize, "Executing task attempt");
             let outcome = run_fn().await;
@@ -671,6 +690,7 @@ where
             // closure cannot move non-Copy captures out). `breaker` is a Copy
             // `Option<&Arc<_>>`, captured directly by the async block.
             let run_fn = &run_fn;
+            obs.on_attempt(u32::try_from(attempt + 1).unwrap_or(u32::MAX));
             let attempt_future = async move {
                 #[cfg(feature = "tracing")]
                 debug!(attempt = attempt + 1, "Executing task attempt");

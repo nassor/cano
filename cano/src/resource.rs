@@ -85,6 +85,7 @@
 //!
 //! `Resources` is **not** `Clone`; share one between several owners by wrapping it in an `Arc`.
 
+use crate::CancellationToken;
 use crate::error::CanoError;
 use crate::hash::FxHashMap;
 use cano_macros::resource;
@@ -97,7 +98,9 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Range;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 /// Zero-sized future returning `Ok(())`, avoiding heap allocations in `Box::pin`
 /// for resources that do not override `setup` or `teardown`.
@@ -303,14 +306,86 @@ struct LifecycleEntry {
     has_teardown: bool,
 }
 
-/// A map of lifecycle-managed resources, keyed by type (and optionally by name).
+/// Per-run execution metadata exposed to tasks through [`Resources::run_context`].
 ///
-/// **Availability:** since `0.10.0` · **wasm-supported**
-///
-/// See the [module documentation](self) for lookups, lifecycle guarantees and
-/// concurrency notes.
+/// Gives tasks read access to the active `workflow_id`, cooperative
+/// [`CancellationToken`], current 1-based retry attempt, and remaining wall-clock
+/// budget from [`Workflow::with_total_timeout`](crate::workflow::Workflow::with_total_timeout).
+#[derive(Debug, Clone)]
+pub struct RunContext {
+    workflow_id: Option<Arc<str>>,
+    token: Option<CancellationToken>,
+    attempt: Arc<AtomicU32>,
+    deadline: Option<Instant>,
+}
+
+impl RunContext {
+    pub(crate) fn new(
+        workflow_id: Option<Arc<str>>,
+        token: Option<CancellationToken>,
+        total_budget: Option<(Instant, Duration)>,
+    ) -> Self {
+        let deadline = total_budget.and_then(|(start, limit)| start.checked_add(limit));
+        Self {
+            workflow_id,
+            token,
+            attempt: Arc::new(AtomicU32::new(1)),
+            deadline,
+        }
+    }
+
+    /// The active workflow id for this run, if one was configured or passed to `resume_from`.
+    #[inline]
+    pub fn workflow_id(&self) -> Option<&str> {
+        self.workflow_id.as_deref()
+    }
+
+    /// The cooperative cancellation token for this run, if started with a token.
+    #[inline]
+    pub fn cancellation_token(&self) -> Option<&CancellationToken> {
+        self.token.as_ref()
+    }
+
+    /// Whether cooperative cancellation has been requested for this run.
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.token
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+    }
+
+    /// The current 1-based attempt number for the executing task.
+    #[inline]
+    pub fn attempt(&self) -> u32 {
+        self.attempt.load(Ordering::Relaxed)
+    }
+
+    /// Remaining wall-clock time before [`Workflow::with_total_timeout`](crate::workflow::Workflow::with_total_timeout)
+    /// expires, or `None` if no total timeout is active.
+    #[inline]
+    pub fn remaining_budget(&self) -> Option<Duration> {
+        self.deadline
+            .map(|d| d.saturating_duration_since(Instant::now()))
+    }
+
+    #[inline]
+    pub(crate) fn attempt_counter(&self) -> &AtomicU32 {
+        &self.attempt
+    }
+
+    /// Clone the run context with an independent attempt counter (used per split branch).
+    pub(crate) fn with_fresh_attempt(&self) -> Self {
+        Self {
+            workflow_id: self.workflow_id.clone(),
+            token: self.token.clone(),
+            attempt: Arc::new(AtomicU32::new(1)),
+            deadline: self.deadline,
+        }
+    }
+}
+
 #[derive(Default)]
-pub struct Resources {
+struct ResourcesInner {
     /// One resource per type; each entry is an `Arc<R>` coerced to `Arc<dyn Any>`.
     by_type: TypeMap,
     /// Named resources; each entry is an `Arc<R>` coerced to `Arc<dyn Any>`.
@@ -322,11 +397,70 @@ pub struct Resources {
     has_any_teardown: bool,
 }
 
+/// A map of lifecycle-managed resources, keyed by type (and optionally by name).
+///
+/// **Availability:** since `0.10.0` · **wasm-supported**
+///
+/// See the [module documentation](self) for lookups, lifecycle guarantees and
+/// concurrency notes.
+#[derive(Default)]
+pub struct Resources {
+    inner: Arc<ResourcesInner>,
+    run_context: Option<Arc<RunContext>>,
+}
+
 impl Resources {
     /// Create a new, empty `Resources` map.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Cheap shallow clone attaching a per-run [`RunContext`] without copying resource maps.
+    #[inline]
+    pub(crate) fn with_run_context(&self, ctx: Arc<RunContext>) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            run_context: Some(ctx),
+        }
+    }
+
+    /// Return the active [`RunContext`] when called from inside a running workflow task.
+    #[inline]
+    pub fn run_context(&self) -> Option<&RunContext> {
+        self.run_context.as_deref()
+    }
+
+    /// Convenience shortcut for `res.run_context().and_then(RunContext::workflow_id)`.
+    #[inline]
+    pub fn workflow_id(&self) -> Option<&str> {
+        self.run_context
+            .as_deref()
+            .and_then(RunContext::workflow_id)
+    }
+
+    /// Convenience shortcut for `res.run_context().and_then(RunContext::cancellation_token)`.
+    #[inline]
+    pub fn cancellation_token(&self) -> Option<&CancellationToken> {
+        self.run_context
+            .as_deref()
+            .and_then(RunContext::cancellation_token)
+    }
+
+    /// Current 1-based retry attempt for the executing task (`1` outside a workflow run).
+    #[inline]
+    pub fn attempt(&self) -> u32 {
+        self.run_context.as_deref().map_or(1, RunContext::attempt)
+    }
+
+    #[inline]
+    pub(crate) fn attempt_counter(&self) -> Option<&AtomicU32> {
+        self.run_context.as_deref().map(RunContext::attempt_counter)
+    }
+
+    fn inner_mut(&mut self) -> &mut ResourcesInner {
+        Arc::get_mut(&mut self.inner)
+            .expect("Resources cannot be mutated while shared across active runs")
     }
 
     /// Insert `resource` as the instance of its type, returning `self` for chaining.
@@ -395,7 +529,8 @@ impl Resources {
     /// resources are not considered).
     #[inline]
     pub fn get<R: Resource>(&self) -> Result<&R, CanoError> {
-        self.by_type
+        self.inner
+            .by_type
             .get(&TypeId::of::<R>())
             .and_then(|any| any.downcast_ref::<R>())
             .ok_or_else(|| {
@@ -414,7 +549,7 @@ impl Resources {
     /// - [`CanoError::ResourceTypeMismatch`] — `name` holds a different type.
     #[inline]
     pub fn get_named<R: Resource>(&self, name: &str) -> Result<&R, CanoError> {
-        let any = self.by_name.get(name).ok_or_else(|| {
+        let any = self.inner.by_name.get(name).ok_or_else(|| {
             CanoError::ResourceNotFound(format!(
                 "no resource named {name:?} (requested type: {})",
                 std::any::type_name::<R>()
@@ -435,7 +570,7 @@ impl Resources {
     /// As [`get`](Self::get).
     #[inline]
     pub fn get_arc<R: Resource>(&self) -> Result<Arc<R>, CanoError> {
-        let any = self.by_type.get(&TypeId::of::<R>()).ok_or_else(|| {
+        let any = self.inner.by_type.get(&TypeId::of::<R>()).ok_or_else(|| {
             CanoError::ResourceNotFound(format!(
                 "no resource of type {}",
                 std::any::type_name::<R>()
@@ -456,7 +591,7 @@ impl Resources {
     /// As [`get_named`](Self::get_named).
     #[inline]
     pub fn get_named_arc<R: Resource>(&self, name: &str) -> Result<Arc<R>, CanoError> {
-        let any = self.by_name.get(name).ok_or_else(|| {
+        let any = self.inner.by_name.get(name).ok_or_else(|| {
             CanoError::ResourceNotFound(format!(
                 "no resource named {name:?} (requested type: {})",
                 std::any::type_name::<R>()
@@ -475,34 +610,35 @@ impl Resources {
         name: Option<Cow<'static, str>>,
         resource: R,
     ) -> Result<(), CanoError> {
+        let inner = self.inner_mut();
         let arc = Arc::new(resource);
         let has_setup = arc.__cano_has_setup();
         let has_teardown = arc.__cano_has_teardown();
         let any: Arc<dyn Any + Send + Sync> = Arc::clone(&arc) as Arc<dyn Any + Send + Sync>;
         let label = match name {
             Some(name) => {
-                if self.by_name.contains_key(&name) {
+                if inner.by_name.contains_key(&name) {
                     return Err(CanoError::resource_duplicate_key(format!(
                         "duplicate resource name {name:?}"
                     )));
                 }
-                self.by_name.insert(name.clone(), any);
+                inner.by_name.insert(name.clone(), any);
                 name
             }
             None => {
                 let type_name = std::any::type_name::<R>();
-                if self.by_type.contains_key(&TypeId::of::<R>()) {
+                if inner.by_type.contains_key(&TypeId::of::<R>()) {
                     return Err(CanoError::resource_duplicate_key(format!(
                         "duplicate resource type {type_name}; use insert_named for a second instance"
                     )));
                 }
-                self.by_type.insert(TypeId::of::<R>(), any);
+                inner.by_type.insert(TypeId::of::<R>(), any);
                 Cow::Borrowed(type_name)
             }
         };
-        self.has_any_setup |= has_setup;
-        self.has_any_teardown |= has_teardown;
-        self.lifecycle.push(LifecycleEntry {
+        inner.has_any_setup |= has_setup;
+        inner.has_any_teardown |= has_teardown;
+        inner.lifecycle.push(LifecycleEntry {
             label,
             resource: arc,
             has_setup,
@@ -524,11 +660,11 @@ impl Resources {
         use futures_util::FutureExt;
         use std::panic::AssertUnwindSafe;
 
-        if !self.has_any_setup {
+        if !self.inner.has_any_setup {
             return Ok(());
         }
 
-        for (idx, entry) in self.lifecycle.iter().enumerate() {
+        for (idx, entry) in self.inner.lifecycle.iter().enumerate() {
             if !entry.has_setup {
                 continue;
             }
@@ -557,12 +693,13 @@ impl Resources {
     /// Errors from individual teardowns are logged (or printed to stderr when the
     /// `tracing` feature is disabled) but never abort the sequence.
     pub async fn teardown_all(&self) {
-        self.teardown_range(0..self.lifecycle.len()).await;
+        self.teardown_range(0..self.inner.lifecycle.len()).await;
     }
 
     /// [`teardown_all`](Self::teardown_all), returning the first teardown error.
     pub(crate) async fn teardown_all_result(&self) -> Result<(), CanoError> {
-        self.teardown_range_result(0..self.lifecycle.len()).await
+        self.teardown_range_result(0..self.inner.lifecycle.len())
+            .await
     }
 
     async fn teardown_range(&self, range: Range<usize>) {
@@ -575,12 +712,12 @@ impl Resources {
         use futures_util::FutureExt;
         use std::panic::AssertUnwindSafe;
 
-        if !self.has_any_teardown {
+        if !self.inner.has_any_teardown {
             return Ok(());
         }
 
         let mut first_error: Option<CanoError> = None;
-        for entry in self.lifecycle[range].iter().rev() {
+        for entry in self.inner.lifecycle[range].iter().rev() {
             if !entry.has_teardown {
                 continue;
             }
@@ -619,8 +756,8 @@ impl Resources {
     ///
     /// Checks run sequentially, so a slow `health` implementation delays the rest.
     pub async fn check_all_health(&self) -> Vec<(Cow<'static, str>, HealthStatus)> {
-        let mut out = Vec::with_capacity(self.lifecycle.len());
-        for entry in &self.lifecycle {
+        let mut out = Vec::with_capacity(self.inner.lifecycle.len());
+        for entry in &self.inner.lifecycle {
             out.push((entry.label.clone(), entry.resource.health().await));
         }
         out
@@ -633,7 +770,7 @@ impl Resources {
     /// resources are registered.
     pub async fn aggregate_health(&self) -> HealthStatus {
         let mut worst = HealthStatus::Healthy;
-        for entry in &self.lifecycle {
+        for entry in &self.inner.lifecycle {
             let status = entry.resource.health().await;
             if status.severity() > worst.severity() {
                 worst = status;
@@ -646,7 +783,7 @@ impl Resources {
 impl fmt::Debug for Resources {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list()
-            .entries(self.lifecycle.iter().map(|entry| &entry.label))
+            .entries(self.inner.lifecycle.iter().map(|entry| &entry.label))
             .finish()
     }
 }

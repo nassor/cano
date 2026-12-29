@@ -4,6 +4,10 @@
 
 ### Added
 
+- `RunContext` exposed via `Resources::run_context()` (with shortcut accessors `workflow_id()`,
+  `cancellation_token()`, and `attempt()`) giving tasks read access to the active run id,
+  cooperative cancellation token, 1-based retry attempt (independent per split branch), and
+  remaining `with_total_timeout` budget.
 - `SplitTasks` builder and `Task<TState>` impls for `Box<dyn Task<TState>>` and
   `Arc<dyn Task<TState>>` so `Workflow::register_split` accepts heterogeneous branches.
 - `Workflow::with_max_transitions` and `CanoError::MaxTransitionsExceeded` to guard against

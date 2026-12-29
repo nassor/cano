@@ -23,7 +23,7 @@ The other seven models
 <a href="../suspend-task/">SuspendTask</a>)
 suit work that has a particular shape; see <a href="#task-family">the task family</a> and
 <a href="#choosing">choosing a processing model</a>. At dispatch a task receives a <code>&amp;Resources</code>;
-<a href="../resources/">Resources</a> explains how to register and retrieve typed dependencies.
+<a href="../resources/">Resources</a> explains how to register and retrieve typed dependencies and read per-run metadata (<code>workflow_id</code>, <code>cancellation_token</code>, <code>attempt</code>, and <code>remaining_budget</code>) via <code>res.run_context()</code>.
 </p>
 
 <div class="callout callout-tip">

@@ -233,11 +233,12 @@ where
     /// (the checkpoint log, if any, is kept so the run can still be resumed).
     pub(super) async fn run_compensations(
         &self,
+        resources: &crate::resource::Resources,
         workflow_id: Option<&str>,
         stack: Vec<CompensationEntry>,
         original: CanoError,
     ) -> Result<TState, CanoError> {
-        self.run_compensations_bounded(workflow_id, stack, original, None)
+        self.run_compensations_bounded(resources, workflow_id, stack, original, None)
             .await
     }
 
@@ -256,6 +257,7 @@ where
     /// compensators.
     pub(super) async fn run_compensations_bounded(
         &self,
+        resources: &crate::resource::Resources,
         workflow_id: Option<&str>,
         mut stack: Vec<CompensationEntry>,
         original: CanoError,
@@ -323,8 +325,7 @@ where
                     // idempotent, so we don't retry it; surfacing the failure beats an
                     // unbounded rollback retry storm.)
                     let attempt_timeout = compensator.config().attempt_timeout;
-                    let compensate_fut =
-                        compensator.compensate(&self.resources, &entry.output_blob);
+                    let compensate_fut = compensator.compensate(resources, &entry.output_blob);
                     let inner =
                         async {
                             match attempt_timeout {
@@ -423,11 +424,12 @@ where
     /// compensate path with the typed output lost.
     pub(super) async fn execute_compensatable_task(
         &self,
+        resources: &crate::resource::Resources,
         task: &dyn ErasedCompensatable<TState>,
         config: &TaskConfig,
         task_name: &str,
     ) -> Result<(TState, Vec<u8>), CanoError> {
-        let obs = ObserverCtx::new(&self.observers, task_name);
+        let obs = ObserverCtx::from_parts(&self.observers, task_name, resources.attempt_counter());
         notify_observers(&self.observers, |o| o.on_task_start(task_name));
 
         #[cfg(feature = "tracing")]
@@ -437,7 +439,6 @@ where
             tracing::Span::none()
         };
 
-        let resources = &*self.resources;
         let run_future = run_with_retries_observed(config, obs.as_ref(), || task.run(resources));
 
         let run = super::catch_panic_to_error(run_future, "Compensatable task");
@@ -1987,8 +1988,10 @@ mod tests {
         let original = CanoError::task_execution("forward boom");
 
         let started = std::time::Instant::now();
+        let res = Resources::new();
         let result = workflow
             .run_compensations_bounded(
+                &res,
                 None,
                 stack,
                 original,
@@ -2148,8 +2151,9 @@ mod tests {
         let original = CanoError::task_execution("forward boom");
         // Deadline already in the past — the very first iteration trips it.
         let already_elapsed = tokio::time::Instant::now() - Duration::from_millis(1);
+        let res = Resources::new();
         let result = workflow
-            .run_compensations_bounded(None, stack, original, Some(already_elapsed))
+            .run_compensations_bounded(&res, None, stack, original, Some(already_elapsed))
             .await;
         let err = result.unwrap_err();
         let errors = match err {

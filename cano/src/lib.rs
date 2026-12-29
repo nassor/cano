@@ -328,7 +328,7 @@ pub use rate_limit::{
     Meter, MeterStatus, MultiPermit, MultiRateLimiter, Permit as RateLimiterPermit, RateLimiter,
     RateLimiterPolicy, Reservation, Tier, WindowPermit, WindowPolicy, WindowedRateLimiter,
 };
-pub use resource::{HealthStatus, Resource, Resources};
+pub use resource::{HealthStatus, Resource, Resources, RunContext};
 pub use saga::CompensatableTask;
 pub use task::batch::BatchTask;
 pub use task::poll::{PollErrorPolicy, PollOutcome, PollTask};
@@ -431,9 +431,9 @@ pub mod prelude {
         CompensatableTask, HealthStatus, JoinConfig, JoinStrategy, Meter, MeterStatus, MultiPermit,
         MultiRateLimiter, PollErrorPolicy, PollOutcome, PollTask, RateLimiter, RateLimiterPermit,
         RateLimiterPolicy, Reservation, Resource, Resources, RetryMode, RouterTask, RowKind,
-        SplitTasks, StepOutcome, SteppedTask, StreamErrorPolicy, StreamTask, StreamWindow,
-        SuspendTask, Task, TaskConfig, Tier, TimerOutcome, TimerTask, WindowPermit, WindowPolicy,
-        WindowSignal, WindowedRateLimiter, Workflow, WorkflowObserver,
+        RunContext, SplitTasks, StepOutcome, SteppedTask, StreamErrorPolicy, StreamTask,
+        StreamWindow, SuspendTask, Task, TaskConfig, Tier, TimerOutcome, TimerTask, WindowPermit,
+        WindowPolicy, WindowSignal, WindowedRateLimiter, Workflow, WorkflowObserver,
     };
 
     #[cfg(feature = "store-redb")]

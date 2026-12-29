@@ -16,6 +16,7 @@ use smallvec::SmallVec;
 
 use crate::checkpoint::CheckpointRow;
 use crate::error::CanoError;
+use crate::resource::{Resources, RunContext};
 use crate::saga::{
     CompensatableAdapter, CompensatableTask, CompensationEntry, ErasedCompensatable,
 };
@@ -384,6 +385,12 @@ where
         let mut current_state = initial_state;
         let mut sequence = start_sequence;
         let mut transitions = prior_transition_count;
+        let run_ctx = Arc::new(RunContext::new(
+            workflow_id.clone(),
+            token.cloned(),
+            total_budget,
+        ));
+        let run_resources = Arc::new(self.resources.with_run_context(Arc::clone(&run_ctx)));
         // Path of states entered so far (one push per loop iteration, including
         // router states and the terminal exit state). Kept inline on the stack
         // for `<= 8` transitions and promoted to a bounded `VecDeque` ring buffer
@@ -425,6 +432,7 @@ where
                 notify_observers(&self.observers, |o| o.on_cancelled(&label));
                 return self
                     .wrap_and_drain(
+                        &run_resources,
                         workflow_id.as_deref(),
                         compensation_stack,
                         &current_state,
@@ -515,6 +523,7 @@ where
                     );
                     return self
                         .wrap_and_drain(
+                            &run_resources,
                             workflow_id.as_deref(),
                             compensation_stack,
                             &current_state,
@@ -534,6 +543,7 @@ where
                 {
                     return self
                         .wrap_and_drain(
+                            &run_resources,
                             workflow_id.as_deref(),
                             compensation_stack,
                             &current_state,
@@ -560,6 +570,7 @@ where
                 ));
                 return self
                     .wrap_and_drain(
+                        &run_resources,
                         workflow_id.as_deref(),
                         compensation_stack,
                         &current_state,
@@ -576,6 +587,7 @@ where
                 let err = CanoError::max_transitions_exceeded(transitions, limit);
                 return self
                     .wrap_and_drain(
+                        &run_resources,
                         workflow_id.as_deref(),
                         compensation_stack,
                         &current_state,
@@ -607,7 +619,7 @@ where
                 Entry::Single {
                     task, config, name, ..
                 } => {
-                    let fut = self.execute_single_task(task.as_ref(), config, name);
+                    let fut = self.execute_single_task(&run_resources, task.as_ref(), config, name);
                     Self::dispatch_with_budget(
                         step_budget,
                         token,
@@ -628,7 +640,13 @@ where
                     names,
                     join_config,
                 } => {
-                    let fut = self.execute_split_join(branches, names, join_config);
+                    let fut = self.execute_split_join(
+                        &run_resources,
+                        &run_ctx,
+                        branches,
+                        names,
+                        join_config,
+                    );
                     // Pre-format branch ids once (instead of per observer) — the
                     // helper invokes `task_failure_fan_out` once per observer, so
                     // formatting inside the closure would re-allocate every time.
@@ -674,7 +692,7 @@ where
                     // The cost is at most one task duration of total-budget drift; the
                     // alternative — losing track of a committed side effect — is worse.
                     let comp_result = self
-                        .execute_compensatable_task(task.as_ref(), config, name)
+                        .execute_compensatable_task(&run_resources, task.as_ref(), config, name)
                         .await;
                     #[cfg(feature = "metrics")]
                     if let Some(label) = _state_label_arc {
@@ -710,6 +728,7 @@ where
                                     });
                                     return self
                                         .wrap_and_drain(
+                                            &run_resources,
                                             workflow_id.as_deref(),
                                             compensation_stack,
                                             &current_state,
@@ -737,6 +756,7 @@ where
                         .as_deref()
                         .and_then(|label| resume_cursors.remove(label));
                     let fut = self.execute_stepped_task(
+                        &run_resources,
                         task.as_ref(),
                         config,
                         name,
@@ -770,6 +790,7 @@ where
                         .as_deref()
                         .and_then(|label| resume_cursors.remove(label));
                     self.execute_stream_task(
+                        &run_resources,
                         task.as_ref(),
                         config,
                         name,
@@ -783,7 +804,11 @@ where
                     .await
                 }
                 Entry::Suspend { task, config, name } => {
-                    let obs = ObserverCtx::new(&self.observers, name);
+                    let obs = ObserverCtx::from_parts(
+                        &self.observers,
+                        name,
+                        run_resources.attempt_counter(),
+                    );
                     let fan = |o: &dyn crate::observer::WorkflowObserver, err: &CanoError| {
                         o.on_task_failure(name, err);
                     };
@@ -791,7 +816,7 @@ where
                         Some(input) => {
                             let fut = self.execute_suspend_call(
                                 name,
-                                task.resume(&self.resources, config, obs, &input),
+                                task.resume(&run_resources, config, obs, &input),
                             );
                             Self::dispatch_with_budget(
                                 step_budget,
@@ -806,7 +831,7 @@ where
                         None => {
                             let fut = self.execute_suspend_call(
                                 name,
-                                task.suspend(&self.resources, config, obs),
+                                task.suspend(&run_resources, config, obs),
                             );
                             match Self::dispatch_with_budget(
                                 step_budget,
@@ -905,6 +930,7 @@ where
                     // wall-clock cap.
                     return self
                         .wrap_and_drain(
+                            &run_resources,
                             workflow_id.as_deref(),
                             compensation_stack,
                             &current_state,
@@ -1033,6 +1059,7 @@ where
     #[allow(clippy::too_many_arguments)]
     async fn wrap_and_drain(
         &self,
+        resources: &Resources,
         workflow_id: Option<&str>,
         compensation_stack: Vec<CompensationEntry>,
         current_state: &TState,
@@ -1066,6 +1093,7 @@ where
                 let comp_budget = resolve_compensation_deadline(limit, self.compensation_timeout);
                 let comp_deadline = super::deadline_after(comp_budget);
                 self.run_compensations_bounded(
+                    resources,
                     workflow_id,
                     compensation_stack,
                     wrapped,
@@ -1074,7 +1102,7 @@ where
                 .await
             }
             None => {
-                self.run_compensations(workflow_id, compensation_stack, wrapped)
+                self.run_compensations(resources, workflow_id, compensation_stack, wrapped)
                     .await
             }
         }
@@ -1105,11 +1133,12 @@ where
 
     async fn execute_single_task(
         &self,
+        resources: &Resources,
         task: &dyn Task<TState>,
         config: &TaskConfig,
         task_name: &str,
     ) -> Result<TState, CanoError> {
-        let obs = ObserverCtx::new(&self.observers, task_name);
+        let obs = ObserverCtx::from_parts(&self.observers, task_name, resources.attempt_counter());
         notify_observers(&self.observers, |o| o.on_task_start(task_name));
 
         #[cfg(feature = "tracing")]
@@ -1123,7 +1152,6 @@ where
         // `CanoError::TaskExecution` instead of unwinding through the workflow loop.
         // Split branches apply the same pattern inside each spawned task so their
         // index and panic payload are preserved.
-        let resources = &*self.resources;
         let run_future = run_with_retries_observed(config, obs.as_ref(), || task.run(resources));
         let run = super::catch_panic_to_error(run_future, "Single task");
         // Attach with `Instrument`, never `Span::enter()`: a guard held across `.await` stays
@@ -1196,6 +1224,7 @@ where
     #[allow(clippy::too_many_arguments)]
     async fn execute_stepped_task(
         &self,
+        resources: &Resources,
         task: &dyn ErasedSteppedTask<TState>,
         config: &TaskConfig,
         task_name: &str,
@@ -1204,12 +1233,12 @@ where
         sequence: &mut u64,
         resume_cursor: Option<Vec<u8>>,
     ) -> Result<TState, CanoError> {
-        let obs = ObserverCtx::new(&self.observers, task_name);
+        let obs = ObserverCtx::from_parts(&self.observers, task_name, resources.attempt_counter());
         notify_observers(&self.observers, |o| o.on_task_start(task_name));
 
         let mut sink = self.cursor_sink(workflow_id, state_label, task_name, sequence);
         let run = task.drive(
-            &self.resources,
+            resources,
             config,
             obs,
             resume_cursor,
@@ -1267,6 +1296,7 @@ where
     #[allow(clippy::too_many_arguments)]
     async fn execute_stream_task(
         &self,
+        resources: &Resources,
         task: &dyn ErasedStreamTask<TState>,
         config: &TaskConfig,
         task_name: &str,
@@ -1343,7 +1373,7 @@ where
         // stays `Send`.
         let was_cancelled = AtomicBool::new(false);
         let stream_body = async {
-            let open = task.open_session(&self.resources, resume_cursor, config.attempt_timeout);
+            let open = task.open_session(resources, resume_cursor, config.attempt_timeout);
             let mut session = match effective_token {
                 Some(effective) => tokio::select! {
                     biased;
@@ -1360,7 +1390,7 @@ where
                 // becomes a `CanoError` instead of unwinding past the FSM and skipping
                 // resource teardown — same discipline as the other drivers.
                 let step = super::catch_panic_to_error(
-                    session.next_window(&self.resources, effective_token, persist),
+                    session.next_window(resources, effective_token, persist),
                     "Stream task",
                 )
                 .await?;
@@ -1470,11 +1500,12 @@ where
 
     async fn execute_split_join(
         &self,
+        resources: &Arc<Resources>,
+        run_ctx: &Arc<RunContext>,
         branches: &Arc<[SplitBranch<TState>]>,
         names: &[Cow<'static, str>],
         join_config: &JoinConfig<TState>,
     ) -> Result<TState, CanoError> {
-        let resources = Arc::clone(&self.resources);
         let total_tasks = branches.len();
 
         #[cfg(feature = "tracing")]
@@ -1518,7 +1549,8 @@ where
             }
             let branches = Arc::clone(branches);
             let branch_observers = observers.clone();
-            let resources_clone = Arc::clone(&resources);
+            let branch_resources =
+                Arc::new(resources.with_run_context(Arc::new(run_ctx.with_fresh_attempt())));
             let bulkhead_clone = bulkhead.clone();
 
             #[cfg(feature = "tracing")]
@@ -1552,11 +1584,12 @@ where
                         None => None,
                     };
 
-                    let obs = branch_observers
-                        .as_deref()
-                        .zip(task_id.as_deref())
-                        .and_then(|(observers, name)| ObserverCtx::new(observers, name));
-                    let resources = &*resources_clone;
+                    let obs = ObserverCtx::from_parts(
+                        branch_observers.as_deref().unwrap_or(&[]),
+                        task_id.as_deref().unwrap_or(""),
+                        branch_resources.attempt_counter(),
+                    );
+                    let resources = &*branch_resources;
                     let slot = &branches[idx];
                     let result = run_with_retries_observed(&slot.config, obs.as_ref(), || {
                         slot.task.run(resources)
@@ -3131,8 +3164,10 @@ mod wrap_and_drain_tests {
     async fn empty_stack_unbounded_returns_wrapped_original() {
         // No compensators to run, no total budget → just the wrapped error.
         let w = bare_workflow();
+        let res = Resources::new();
         let err = w
             .wrap_and_drain(
+                &res,
                 None,
                 Vec::new(),
                 &TestState::Start,
@@ -3163,12 +3198,14 @@ mod wrap_and_drain_tests {
         // matters — the helper short-circuits via `run_compensations_bounded`'s
         // empty-stack guard and surfaces the wrapped original.
         let w = bare_workflow();
+        let res = Resources::new();
         let total_budget = Some((
             std::time::Instant::now(),
             std::time::Duration::from_millis(50),
         ));
         let err = w
             .wrap_and_drain(
+                &res,
                 None,
                 Vec::new(),
                 &TestState::Start,
@@ -3187,6 +3224,7 @@ mod wrap_and_drain_tests {
         // that is *already* WithStateContext flows through unchanged. This
         // matters when an inner workflow's error surfaces from a task.
         let w = bare_workflow();
+        let res = Resources::new();
         let already = CanoError::with_state_context(
             "InnerState",
             3,
@@ -3195,6 +3233,7 @@ mod wrap_and_drain_tests {
         );
         let err = w
             .wrap_and_drain(
+                &res,
                 None,
                 Vec::new(),
                 &TestState::Start,
@@ -3220,12 +3259,14 @@ mod wrap_and_drain_tests {
         // constructor wraps `errors[0]` so downstream code matching on the
         // first error still sees WithStateContext.
         let w = bare_workflow();
+        let res = Resources::new();
         let envelope = CanoError::compensation_failed(vec![
             CanoError::task_execution("original cause"),
             CanoError::task_execution("inline-compensate failure"),
         ]);
         let err = w
             .wrap_and_drain(
+                &res,
                 None,
                 Vec::new(),
                 &TestState::Start,
@@ -3263,12 +3304,14 @@ mod wrap_and_drain_tests {
         // persisted blob — without this, the operator's manual-rollback
         // path loses the data.
         let w = bare_workflow();
+        let res = Resources::new();
         let stack = vec![CompensationEntry {
             task_id: Arc::from("UnknownTask"),
             output_blob: b"forty-two".to_vec(),
         }];
         let err = w
             .wrap_and_drain(
+                &res,
                 None,
                 stack,
                 &TestState::Start,
@@ -4431,6 +4474,155 @@ mod heterogeneous_split_tests {
             wf2.orchestrate(TestState::Start).await.unwrap(),
             TestState::Complete
         );
+        assert_eq!(
+            wf2.orchestrate(TestState::Start).await.unwrap(),
+            TestState::Complete
+        );
         assert!(a2.load(Ordering::SeqCst));
+    }
+}
+
+#[cfg(all(test, feature = "runtime-tokio"))]
+mod run_context_tests {
+    use crate::error::CanoError;
+    use crate::resource::Resources;
+    use crate::task::{Task, TaskConfig};
+    use crate::testing::InMemoryCheckpointStore;
+    use crate::workflow::test_support::TestState;
+    use crate::workflow::{JoinConfig, JoinStrategy, Workflow};
+    use std::sync::Arc;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn task_observes_workflow_id_token_attempt_and_budget() {
+        let seen_attempts = Arc::new(Mutex::new(Vec::new()));
+        let seen_id = Arc::new(Mutex::new(None));
+        let seen_budget = Arc::new(AtomicBool::new(false));
+        let seen_token = Arc::new(AtomicBool::new(false));
+
+        struct Probe {
+            attempts: Arc<Mutex<Vec<u32>>>,
+            id: Arc<Mutex<Option<String>>>,
+            budget: Arc<AtomicBool>,
+            token: Arc<AtomicBool>,
+        }
+        #[crate::task]
+        impl Task<TestState> for Probe {
+            fn config(&self) -> TaskConfig {
+                TaskConfig::new().with_fixed_retry(2, Duration::from_millis(1))
+            }
+            async fn run(&self, res: &Resources) -> Result<TestState, CanoError> {
+                let ctx = res.run_context().expect("RunContext must be present");
+                let a = res.attempt();
+                self.attempts.lock().unwrap().push(a);
+                *self.id.lock().unwrap() = res.workflow_id().map(str::to_owned);
+                self.budget
+                    .store(ctx.remaining_budget().is_some(), Ordering::SeqCst);
+                self.token
+                    .store(res.cancellation_token().is_some(), Ordering::SeqCst);
+                if a < 3 {
+                    Err(CanoError::task_execution("retry"))
+                } else {
+                    Ok(TestState::Complete)
+                }
+            }
+        }
+
+        let token = CancellationToken::new();
+        let store = Arc::new(InMemoryCheckpointStore::new());
+        let wf = Workflow::bare()
+            .with_checkpoint_store(store)
+            .with_workflow_id("ctx-run-42")
+            .with_total_timeout(Duration::from_secs(5))
+            .register(
+                TestState::Start,
+                Probe {
+                    attempts: Arc::clone(&seen_attempts),
+                    id: Arc::clone(&seen_id),
+                    budget: Arc::clone(&seen_budget),
+                    token: Arc::clone(&seen_token),
+                },
+            )
+            .add_exit_state(TestState::Complete);
+
+        assert_eq!(
+            wf.orchestrate_with_token(TestState::Start, &token)
+                .await
+                .unwrap(),
+            TestState::Complete
+        );
+        assert_eq!(*seen_attempts.lock().unwrap(), vec![1, 2, 3]);
+        assert_eq!(seen_id.lock().unwrap().as_deref(), Some("ctx-run-42"));
+        assert!(seen_budget.load(Ordering::SeqCst));
+        assert!(seen_token.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn split_branches_have_independent_attempt_counters() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        struct Branch {
+            id: &'static str,
+            fail_first: bool,
+            seen: Arc<Mutex<bool>>,
+            log: Arc<Mutex<Vec<(&'static str, u32)>>>,
+        }
+        #[crate::task]
+        impl Task<TestState> for Branch {
+            fn config(&self) -> TaskConfig {
+                TaskConfig::new().with_fixed_retry(1, Duration::from_millis(5))
+            }
+            async fn run(&self, res: &Resources) -> Result<TestState, CanoError> {
+                let a = res.attempt();
+                self.log.lock().unwrap().push((self.id, a));
+                let mut failed = self.seen.lock().unwrap();
+                if self.fail_first && !*failed {
+                    *failed = true;
+                    return Err(CanoError::task_execution("retry once"));
+                }
+                Ok(TestState::Complete)
+            }
+        }
+
+        let wf = Workflow::bare()
+            .register_split(
+                TestState::Start,
+                vec![
+                    Branch {
+                        id: "a",
+                        fail_first: true,
+                        seen: Arc::new(Mutex::new(false)),
+                        log: Arc::clone(&log),
+                    },
+                    Branch {
+                        id: "b",
+                        fail_first: false,
+                        seen: Arc::new(Mutex::new(false)),
+                        log: Arc::clone(&log),
+                    },
+                ],
+                JoinConfig::new(JoinStrategy::All, TestState::Complete),
+            )
+            .add_exit_state(TestState::Complete);
+
+        assert_eq!(
+            wf.orchestrate(TestState::Start).await.unwrap(),
+            TestState::Complete
+        );
+        let entries = log.lock().unwrap();
+        let a_attempts: Vec<u32> = entries
+            .iter()
+            .filter(|(id, _)| *id == "a")
+            .map(|(_, a)| *a)
+            .collect();
+        let b_attempts: Vec<u32> = entries
+            .iter()
+            .filter(|(id, _)| *id == "b")
+            .map(|(_, a)| *a)
+            .collect();
+        assert_eq!(a_attempts, vec![1, 2]);
+        assert_eq!(b_attempts, vec![1]);
     }
 }
