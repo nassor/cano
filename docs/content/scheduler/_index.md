@@ -898,6 +898,20 @@ running.wait_idle("batch-b").await;
 running.stop().await?;
 ```
 
+<h2 id="runtime-controls"><a href="#runtime-controls" class="anchor-link" aria-hidden="true">#</a>Additional scheduling and runtime controls</h2>
+<p>
+Beyond <code>every</code>, <code>cron</code> (UTC), and <code>manual</code>, the scheduler supports:
+</p>
+<ul>
+<li><code>cron_tz(id, workflow, start, expr, tz)</code> for cron expressions evaluated in any <code>chrono::TimeZone</code>.</li>
+<li><code>once_at(id, workflow, start, run_at)</code> for one-shot runs scheduled at a UTC <code>DateTime</code>.</li>
+<li><code>trigger_with(id, RunOptions)</code> to supply per-run overlay resources, timeouts, or tokens without touching base resource lifecycles.</li>
+<li><code>pause_flow(id)</code> and <code>resume_flow(id)</code> (reporting <code>Status::Paused</code>).</li>
+<li><code>add_every</code>, <code>add_cron</code>, <code>add_cron_tz</code>, <code>add_manual</code>, <code>add_once_at</code>, and <code>remove_flow</code> to manage flows dynamically on a running scheduler.</li>
+<li><code>cancel_flow_cluster(id)</code> to cancel a local run immediately or stamp a cancel request on a shared lease record so the owning instance cancels on its next renewal.</li>
+</ul>
+<hr class="section-divider">
+
 <div class="callout callout-tip">
 <p>
 The full runnable program is <code>examples/scheduler_mapreduce_books.rs</code>

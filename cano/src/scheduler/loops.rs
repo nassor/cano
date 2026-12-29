@@ -13,8 +13,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::{CanoError, CanoResult};
 
-use super::lease::{Claim, Coordinator, Due, HeldLease, Refusal, Release, plus};
-use super::{FlowRuntime, Status};
+use super::lease::{Claim, Coordinator, Due, HeldLease, KeepAliveEnd, Refusal, Release, plus};
+use super::{FlowRuntime, NextTickFn, Status};
 
 /// The shortest sleep between two dispatch attempts of a store-backed `Every` loop.
 const MIN_POLL: Duration = Duration::from_millis(10);
@@ -36,6 +36,9 @@ impl Refused {
             Refused::Running => CanoError::workflow(format!("Flow '{id}' is already running")),
             Refused::Refusal(Refusal::Tripped) => CanoError::workflow(format!(
                 "Flow '{id}' is tripped — call reset_flow before triggering"
+            )),
+            Refused::Refusal(Refusal::Paused) => CanoError::workflow(format!(
+                "Flow '{id}' is paused — call resume_flow before triggering"
             )),
             Refused::Refusal(Refusal::Elsewhere {
                 owner,
@@ -82,6 +85,10 @@ fn reserve(
         }
         if standalone && matches!(cell.info.status, Status::Tripped { .. }) {
             outcome = Err(Refused::Refusal(Refusal::Tripped));
+            return false;
+        }
+        if standalone && cell.info.status == Status::Paused {
+            outcome = Err(Refused::Refusal(Refusal::Paused));
             return false;
         }
         let token = cancel_runs.child_token();
@@ -353,6 +360,14 @@ enum RunLease {
 /// instance took it over, or the store was unreachable for a whole TTL) cancels the
 /// run, and its outcome is not written: the new owner's record stands.
 pub(super) async fn run_reserved(rt: Arc<FlowRuntime>, reserved: Reserved) {
+    run_reserved_with(rt, reserved, None).await;
+}
+
+pub(super) async fn run_reserved_with(
+    rt: Arc<FlowRuntime>,
+    reserved: Reserved,
+    options: Option<crate::RunOptions>,
+) {
     let Reserved { token, held } = reserved;
     let mut running_guard = RunningGuard {
         rt: &rt,
@@ -365,7 +380,10 @@ pub(super) async fn run_reserved(rt: Arc<FlowRuntime>, reserved: Reserved) {
     #[cfg(feature = "metrics")]
     let started = std::time::Instant::now();
 
-    let run = rt.flow.run(&flow_id, &token);
+    let run = match options {
+        Some(opts) => rt.flow.run_with(&flow_id, &token, opts),
+        None => rt.flow.run(&flow_id, &token),
+    };
     #[cfg(feature = "tracing")]
     let run = tracing::Instrument::instrument(
         run,
@@ -437,11 +455,20 @@ async fn run_with_lease(
     // (saga compensation must complete), it does not abandon it.
     let first = tokio::select! {
         outcome = &mut run => Ok(outcome),
-        record = coord.keep_alive(flow_id, &mut held) => Err(record),
+        end = coord.keep_alive(flow_id, &mut held) => Err(end),
     };
     match first {
         Ok(outcome) => (outcome, RunLease::Held(held)),
-        Err(record) => {
+        Err(KeepAliveEnd::CancelRequested) => {
+            #[cfg(feature = "tracing")]
+            tracing::info!(
+                flow_id,
+                "scheduler cluster cancel requested; cancelling run"
+            );
+            token.cancel();
+            (run.await, RunLease::Held(held))
+        }
+        Err(KeepAliveEnd::Lost(record)) => {
             #[cfg(feature = "tracing")]
             tracing::warn!(
                 flow_id,
@@ -449,7 +476,7 @@ async fn run_with_lease(
                 "scheduler lease lost; cancelling the run"
             );
             token.cancel();
-            (run.await, RunLease::Lost(record))
+            (run.await, RunLease::Lost(record.map(|b| *b)))
         }
     }
 }
@@ -615,6 +642,59 @@ pub(super) async fn cron_loop(
     shutdown: CancellationToken,
     cancel_runs: CancellationToken,
 ) {
+    cron_loop_with(
+        rt,
+        move |after| schedule.after(&after).next(),
+        shutdown,
+        cancel_runs,
+    )
+    .await;
+}
+
+pub(super) async fn cron_tz_loop(
+    rt: Arc<FlowRuntime>,
+    next_tick: NextTickFn,
+    shutdown: CancellationToken,
+    cancel_runs: CancellationToken,
+) {
+    cron_loop_with(rt, move |after| next_tick(after), shutdown, cancel_runs).await;
+}
+
+pub(super) async fn once_at_loop(
+    rt: Arc<FlowRuntime>,
+    run_at: chrono::DateTime<Utc>,
+    shutdown: CancellationToken,
+    cancel_runs: CancellationToken,
+) {
+    loop {
+        if shutdown.is_cancelled() {
+            return;
+        }
+        let now = Utc::now();
+        if now < run_at {
+            let wait = (run_at - now).to_std().unwrap_or(Duration::ZERO);
+            if !sleep_or_shutdown(wait, &shutdown).await {
+                return;
+            }
+            continue;
+        }
+        if rt.cell.borrow().info.status == Status::Paused {
+            if !sleep_or_shutdown(MIN_POLL.max(Duration::from_millis(50)), &shutdown).await {
+                return;
+            }
+            continue;
+        }
+        let _ = dispatch(&rt, &shutdown, &cancel_runs, Due::OnceAt(run_at)).await;
+        return;
+    }
+}
+
+async fn cron_loop_with(
+    rt: Arc<FlowRuntime>,
+    next_after: impl Fn(chrono::DateTime<Utc>) -> Option<chrono::DateTime<Utc>>,
+    shutdown: CancellationToken,
+    cancel_runs: CancellationToken,
+) {
     let mut last_tick: Option<chrono::DateTime<Utc>> = None;
     loop {
         if shutdown.is_cancelled() {
@@ -622,7 +702,7 @@ pub(super) async fn cron_loop(
         }
         let now = Utc::now();
         let after_ref = last_tick.map_or(now, |prev| prev.max(now));
-        let Some(next) = schedule.after(&after_ref).next() else {
+        let Some(next) = next_after(after_ref) else {
             // No future cron firing — exit the loop cleanly.
             break;
         };
@@ -642,6 +722,10 @@ pub(super) async fn cron_loop(
             }
         }
         last_tick = Some(next);
+
+        if rt.cell.borrow().info.status == Status::Paused {
+            continue;
+        }
 
         // A backoff window that reaches past this tick suppresses it.
         if rt.coordinator.is_none() {
@@ -663,7 +747,7 @@ pub(super) async fn cron_loop(
             .coordinator
             .as_ref()
             .map(|c| (c.ttl() / 3).clamp(Duration::from_millis(50), Duration::from_secs(5)));
-        let following = schedule.after(&next).next();
+        let following = next_after(next);
         loop {
             match dispatch(&rt, &shutdown, &cancel_runs, Due::Cron(next)).await {
                 Tick::Stopped => return,

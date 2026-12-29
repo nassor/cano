@@ -13,7 +13,8 @@ use crate::error::{CanoError, CanoResult};
 
 use super::lease::{Coordinator, Due};
 use super::loops::{
-    abandon, acquire, activate, cron_loop, every_loop, reserve_local, run_reserved,
+    abandon, acquire, activate, cron_loop, cron_tz_loop, every_loop, once_at_loop, reserve_local,
+    run_reserved_with,
 };
 use super::{FlowInfo, FlowRuntime, ParsedSchedule, Status};
 
@@ -30,10 +31,15 @@ pub struct RunningScheduler {
     inner: Arc<Inner>,
 }
 
-struct Inner {
+struct FlowRegistry {
     flows: HashMap<Arc<str>, Arc<FlowRuntime>>,
     /// Registration order: `list` order, reverse teardown order.
     order: Vec<Arc<str>>,
+}
+
+struct Inner {
+    registry: parking_lot::RwLock<FlowRegistry>,
+    coordinator: Option<Arc<Coordinator>>,
     /// "Stop dispatching": loops exit at their next check, `trigger` is rejected.
     shutdown: CancellationToken,
     /// Parent of every run token; fired by the cancel phase of `stop`.
@@ -73,33 +79,16 @@ impl RunningScheduler {
         let mut order = Vec::with_capacity(flows.len());
         for (id, mut rt) in flows {
             rt.coordinator.clone_from(&coordinator);
+            rt.stop = shutdown.child_token();
             let rt = Arc::new(rt);
-            match &rt.schedule {
-                ParsedSchedule::Every(interval) => {
-                    tasks.spawn(every_loop(
-                        Arc::clone(&rt),
-                        *interval,
-                        shutdown.clone(),
-                        cancel_runs.clone(),
-                    ));
-                }
-                ParsedSchedule::Cron(schedule) => {
-                    tasks.spawn(cron_loop(
-                        Arc::clone(&rt),
-                        schedule.clone(),
-                        shutdown.clone(),
-                        cancel_runs.clone(),
-                    ));
-                }
-                ParsedSchedule::Manual => {}
-            }
+            spawn_flow_loop(&mut tasks, &rt, cancel_runs.clone());
             map.insert(Arc::clone(&id), rt);
             order.push(id);
         }
         Self {
             inner: Arc::new(Inner {
-                flows: map,
-                order,
+                registry: parking_lot::RwLock::new(FlowRegistry { flows: map, order }),
+                coordinator,
                 shutdown,
                 cancel_runs,
                 tasks: parking_lot::Mutex::new(tasks),
@@ -166,12 +155,12 @@ impl RunningScheduler {
     /// Wait until flow `id` is not [`Status::Running`] and return its info, or `None`
     /// for an unknown id. Returns immediately when the flow is not running.
     pub async fn wait_idle(&self, id: &str) -> Option<FlowInfo> {
-        let rt = self.inner.flows.get(id)?;
+        let rt = self.inner.registry.read().flows.get(id).cloned()?;
         let mut rx = rt.cell.subscribe();
         rx.wait_for(|cell| cell.info.status != Status::Running)
             .await
             .ok()?;
-        Some(flow_info(rt))
+        Some(flow_info(&rt))
     }
 
     /// Start a run of flow `id` now.
@@ -193,6 +182,15 @@ impl RunningScheduler {
     ///   flow is tripped.
     /// - [`CanoError::SchedulerStore`]: the store failed or holds an undecodable record.
     pub async fn trigger(&self, id: &str) -> CanoResult<()> {
+        self.trigger_inner(id, None).await
+    }
+
+    /// Start a run of flow `id` now with per-run [`RunOptions`](crate::RunOptions).
+    pub async fn trigger_with(&self, id: &str, options: crate::RunOptions) -> CanoResult<()> {
+        self.trigger_inner(id, Some(options)).await
+    }
+
+    async fn trigger_inner(&self, id: &str, options: Option<crate::RunOptions>) -> CanoResult<()> {
         let rt = self.runtime(id)?;
         if rt.coordinator.is_none() {
             // Holding the lock across the shutdown check and the spawn is what lets
@@ -202,16 +200,16 @@ impl RunningScheduler {
                 return Err(Self::stopped());
             }
             while tasks.try_join_next().is_some() {}
-            let reserved = reserve_local(rt, &self.inner.cancel_runs)
+            let reserved = reserve_local(&rt, &self.inner.cancel_runs)
                 .map_err(|refused| refused.into_error(id))?;
-            tasks.spawn(run_reserved(Arc::clone(rt), reserved));
+            tasks.spawn(run_reserved_with(Arc::clone(&rt), reserved, options));
             return Ok(());
         }
 
         if self.inner.shutdown.is_cancelled() {
             return Err(Self::stopped());
         }
-        let reserved = acquire(rt, &self.inner.cancel_runs, Due::Trigger, None)
+        let reserved = acquire(&rt, &self.inner.cancel_runs, Due::Trigger, None)
             .await
             .map_err(|refused| refused.into_error(id))?
             .expect("trigger does not pass a shutdown token to acquire");
@@ -221,14 +219,14 @@ impl RunningScheduler {
                 Some(reserved)
             } else {
                 while tasks.try_join_next().is_some() {}
-                activate(rt, &reserved);
-                tasks.spawn(run_reserved(Arc::clone(rt), reserved));
+                activate(&rt, &reserved);
+                tasks.spawn(run_reserved_with(Arc::clone(&rt), reserved, options));
                 None
             }
         };
         if let Some(reserved) = late {
             // `stop` began while the claim was in flight: hand the lease back.
-            abandon(rt, reserved).await;
+            abandon(&rt, reserved).await;
             return Err(Self::stopped());
         }
         Ok(())
@@ -255,6 +253,225 @@ impl RunningScheduler {
         if let Some(token) = &rt.cell.borrow().run_token {
             token.cancel();
         }
+        Ok(())
+    }
+
+    /// Request cancellation of flow `id` across the cluster. Cancels immediately if
+    /// running on this instance; otherwise stamps a cancel request on the shared lease
+    /// record so the remote owner cancels on its next renewal round.
+    ///
+    /// Returns `Ok(true)` if a local run was cancelled or a live remote lease was marked.
+    pub async fn cancel_flow_cluster(&self, id: &str) -> CanoResult<bool> {
+        let rt = self.runtime(id)?;
+        if let Some(token) = rt.cell.borrow().run_token.clone() {
+            token.cancel();
+            return Ok(true);
+        }
+        if let Some(coord) = &rt.coordinator {
+            return coord.request_cancel(id).await;
+        }
+        Ok(false)
+    }
+
+    /// Pause flow `id` so scheduled ticks are skipped until [`resume_flow`](Self::resume_flow).
+    pub async fn pause_flow(&self, id: &str) -> CanoResult<()> {
+        let rt = self.runtime(id)?;
+        if let Some(coord) = &rt.coordinator {
+            let record = coord.set_paused(id, true).await?;
+            rt.cell.send_modify(|cell| coord.mirror(cell, &record));
+            return Ok(());
+        }
+        rt.cell.send_modify(|cell| {
+            if cell.info.status != Status::Running {
+                cell.info.status = Status::Paused;
+            }
+        });
+        Ok(())
+    }
+
+    /// Resume a paused flow `id`.
+    pub async fn resume_flow(&self, id: &str) -> CanoResult<()> {
+        let rt = self.runtime(id)?;
+        if let Some(coord) = &rt.coordinator {
+            let record = coord.set_paused(id, false).await?;
+            rt.cell.send_modify(|cell| coord.mirror(cell, &record));
+            return Ok(());
+        }
+        rt.cell.send_modify(|cell| {
+            if cell.info.status == Status::Paused {
+                cell.info.status = Status::Idle;
+            }
+        });
+        Ok(())
+    }
+
+    /// Dynamically register and start an interval flow on the running scheduler.
+    pub async fn add_every<TState>(
+        &self,
+        id: &str,
+        workflow: crate::workflow::Workflow<TState>,
+        initial_state: TState,
+        interval: Duration,
+    ) -> CanoResult<()>
+    where
+        TState: Clone + std::fmt::Debug + std::hash::Hash + Eq + Send + Sync + 'static,
+    {
+        if interval.is_zero() {
+            return Err(CanoError::configuration(format!(
+                "Flow '{id}': every() interval must be non-zero"
+            )));
+        }
+        self.add_flow(id, workflow, initial_state, ParsedSchedule::Every(interval))
+            .await
+    }
+
+    /// Dynamically register and start a cron flow (UTC) on the running scheduler.
+    pub async fn add_cron<TState>(
+        &self,
+        id: &str,
+        workflow: crate::workflow::Workflow<TState>,
+        initial_state: TState,
+        expr: &str,
+    ) -> CanoResult<()>
+    where
+        TState: Clone + std::fmt::Debug + std::hash::Hash + Eq + Send + Sync + 'static,
+    {
+        use std::str::FromStr;
+        let parsed = cron::Schedule::from_str(expr)
+            .map_err(|e| CanoError::configuration(format!("Invalid cron expression: {e}")))?;
+        self.add_flow(
+            id,
+            workflow,
+            initial_state,
+            ParsedSchedule::Cron(Box::new(parsed)),
+        )
+        .await
+    }
+
+    /// Dynamically register and start a timezone-aware cron flow on the running scheduler.
+    pub async fn add_cron_tz<TState, Tz>(
+        &self,
+        id: &str,
+        workflow: crate::workflow::Workflow<TState>,
+        initial_state: TState,
+        expr: &str,
+        tz: Tz,
+    ) -> CanoResult<()>
+    where
+        TState: Clone + std::fmt::Debug + std::hash::Hash + Eq + Send + Sync + 'static,
+        Tz: chrono::TimeZone + Send + Sync + 'static,
+    {
+        let schedule = super::builder::parse_cron_tz(expr, tz)?;
+        self.add_flow(id, workflow, initial_state, schedule).await
+    }
+
+    /// Dynamically register a manual-trigger flow on the running scheduler.
+    pub async fn add_manual<TState>(
+        &self,
+        id: &str,
+        workflow: crate::workflow::Workflow<TState>,
+        initial_state: TState,
+    ) -> CanoResult<()>
+    where
+        TState: Clone + std::fmt::Debug + std::hash::Hash + Eq + Send + Sync + 'static,
+    {
+        self.add_flow(id, workflow, initial_state, ParsedSchedule::Manual)
+            .await
+    }
+
+    /// Dynamically register a one-shot flow scheduled for `run_at` (UTC).
+    pub async fn add_once_at<TState>(
+        &self,
+        id: &str,
+        workflow: crate::workflow::Workflow<TState>,
+        initial_state: TState,
+        run_at: chrono::DateTime<chrono::Utc>,
+    ) -> CanoResult<()>
+    where
+        TState: Clone + std::fmt::Debug + std::hash::Hash + Eq + Send + Sync + 'static,
+    {
+        self.add_flow(id, workflow, initial_state, ParsedSchedule::OnceAt(run_at))
+            .await
+    }
+
+    /// Remove flow `id`, cancel its loop and any active run token, and tear down its resources.
+    pub async fn remove_flow(&self, id: &str) -> CanoResult<()> {
+        let rt = {
+            let mut reg = self.inner.registry.write();
+            let rt = reg.flows.remove(id).ok_or_else(|| {
+                CanoError::workflow(format!("No workflow registered with id '{id}'"))
+            })?;
+            reg.order.retain(|existing| &**existing != id);
+            rt
+        };
+        rt.stop.cancel();
+        if let Some(token) = rt.cell.borrow().run_token.clone() {
+            token.cancel();
+        }
+        if !rt.torn_down.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            rt.flow.teardown().await;
+        }
+        Ok(())
+    }
+
+    async fn add_flow<TState>(
+        &self,
+        id: &str,
+        workflow: crate::workflow::Workflow<TState>,
+        initial_state: TState,
+        schedule: ParsedSchedule,
+    ) -> CanoResult<()>
+    where
+        TState: Clone + std::fmt::Debug + std::hash::Hash + Eq + Send + Sync + 'static,
+    {
+        if self.inner.shutdown.is_cancelled() {
+            return Err(Self::stopped());
+        }
+        let id_arc: Arc<str> = Arc::from(id);
+        let mut rt = super::builder::build_flow_runtime(&id_arc, workflow, initial_state, schedule);
+        rt.flow.validate()?;
+        if self.inner.registry.read().flows.contains_key(id) {
+            return Err(CanoError::configuration(format!(
+                "Flow '{id}' already exists"
+            )));
+        }
+        rt.flow.setup().await?;
+        rt.coordinator.clone_from(&self.inner.coordinator);
+        rt.stop = self.inner.shutdown.child_token();
+        if let Some(coord) = &rt.coordinator
+            && let Some(record) = coord.snapshot(id).await
+        {
+            rt.cell.send_modify(|cell| coord.mirror(cell, &record));
+        }
+        let rt = Arc::new(rt);
+        let mut tasks = self.inner.tasks.lock();
+        if self.inner.shutdown.is_cancelled() {
+            drop(tasks);
+            if !rt.torn_down.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                rt.flow.teardown().await;
+            }
+            return Err(Self::stopped());
+        }
+        let duplicate = {
+            let mut reg = self.inner.registry.write();
+            if reg.flows.contains_key(id) {
+                true
+            } else {
+                reg.flows.insert(Arc::clone(&id_arc), Arc::clone(&rt));
+                reg.order.push(id_arc);
+                false
+            }
+        };
+        if duplicate {
+            drop(tasks);
+            if !rt.torn_down.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                rt.flow.teardown().await;
+            }
+            return Err(CanoError::configuration(format!(
+                "Flow '{id}' already exists"
+            )));
+        }
+        spawn_flow_loop(&mut tasks, &rt, self.inner.cancel_runs.clone());
         Ok(())
     }
 
@@ -300,22 +517,30 @@ impl RunningScheduler {
     /// [`Status::RunningElsewhere`]); once an observed remote lease expires, the status
     /// falls back to the mirrored non-lease state.
     pub fn status(&self, id: &str) -> Option<FlowInfo> {
-        self.inner.flows.get(id).map(|rt| flow_info(rt))
+        self.inner
+            .registry
+            .read()
+            .flows
+            .get(id)
+            .map(|rt| flow_info(rt))
     }
 
     /// Snapshot of every flow, in registration order.
     pub fn list(&self) -> Vec<FlowInfo> {
-        self.inner
-            .order
+        let reg = self.inner.registry.read();
+        reg.order
             .iter()
-            .map(|id| flow_info(&self.inner.flows[id]))
+            .filter_map(|id| reg.flows.get(id).map(|rt| flow_info(rt)))
             .collect()
     }
 
-    fn runtime(&self, id: &str) -> CanoResult<&Arc<FlowRuntime>> {
+    fn runtime(&self, id: &str) -> CanoResult<Arc<FlowRuntime>> {
         self.inner
+            .registry
+            .read()
             .flows
             .get(id)
+            .cloned()
             .ok_or_else(|| CanoError::workflow(format!("No workflow registered with id '{id}'")))
     }
 
@@ -340,6 +565,44 @@ fn flow_info(rt: &FlowRuntime) -> FlowInfo {
     info
 }
 
+fn spawn_flow_loop(tasks: &mut JoinSet<()>, rt: &Arc<FlowRuntime>, cancel_runs: CancellationToken) {
+    match &rt.schedule {
+        ParsedSchedule::Every(interval) => {
+            tasks.spawn(every_loop(
+                Arc::clone(rt),
+                *interval,
+                rt.stop.clone(),
+                cancel_runs,
+            ));
+        }
+        ParsedSchedule::Cron(schedule) => {
+            tasks.spawn(cron_loop(
+                Arc::clone(rt),
+                schedule.clone(),
+                rt.stop.clone(),
+                cancel_runs,
+            ));
+        }
+        ParsedSchedule::CronTz(next_tick) => {
+            tasks.spawn(cron_tz_loop(
+                Arc::clone(rt),
+                Arc::clone(next_tick),
+                rt.stop.clone(),
+                cancel_runs,
+            ));
+        }
+        ParsedSchedule::OnceAt(run_at) => {
+            tasks.spawn(once_at_loop(
+                Arc::clone(rt),
+                *run_at,
+                rt.stop.clone(),
+                cancel_runs,
+            ));
+        }
+        ParsedSchedule::Manual => {}
+    }
+}
+
 /// Drain → cancel → abort → teardown. See [`RunningScheduler::stop`].
 async fn shutdown_sequence(inner: &Inner) -> CanoResult<()> {
     async fn join_all(tasks: &mut JoinSet<()>) {
@@ -362,10 +625,18 @@ async fn shutdown_sequence(inner: &Inner) -> CanoResult<()> {
         }
     }
 
-    let mut aborted: Vec<&str> = Vec::new();
-    for id in &inner.order {
+    let snapshot: Vec<(Arc<str>, Arc<FlowRuntime>)> = {
+        let reg = inner.registry.read();
+        reg.order
+            .iter()
+            .filter_map(|id| reg.flows.get(id).map(|rt| (Arc::clone(id), Arc::clone(rt))))
+            .collect()
+    };
+
+    let mut aborted: Vec<String> = Vec::new();
+    for (id, rt) in &snapshot {
         let mut was_aborted = false;
-        inner.flows[id].cell.send_if_modified(|cell| {
+        rt.cell.send_if_modified(|cell| {
             let running = cell.info.status == Status::Running;
             was_aborted = running || cell.aborted;
             if !running && !cell.claiming {
@@ -378,7 +649,7 @@ async fn shutdown_sequence(inner: &Inner) -> CanoResult<()> {
             true
         });
         if was_aborted {
-            aborted.push(id);
+            aborted.push(id.to_string());
         }
     }
     let result = if aborted.is_empty() {
@@ -391,8 +662,7 @@ async fn shutdown_sequence(inner: &Inner) -> CanoResult<()> {
         )))
     };
 
-    for id in inner.order.iter().rev() {
-        let rt = &inner.flows[id];
+    for (_, rt) in snapshot.iter().rev() {
         if !rt.torn_down.swap(true, std::sync::atomic::Ordering::AcqRel) {
             rt.flow.teardown().await;
         }
@@ -402,8 +672,9 @@ async fn shutdown_sequence(inner: &Inner) -> CanoResult<()> {
 
 impl std::fmt::Debug for RunningScheduler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let order = self.inner.registry.read().order.clone();
         f.debug_struct("RunningScheduler")
-            .field("flows", &self.inner.order)
+            .field("flows", &order)
             .field("stopping", &self.inner.shutdown.is_cancelled())
             .finish_non_exhaustive()
     }
@@ -2105,5 +2376,158 @@ mod tests {
             after_cancel.status
         );
         running.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cron_tz_once_at_pause_resume_dynamic_and_trigger_with() {
+        // Timezone cron next-tick math (+02:00 offset shifts UTC firing by -2h).
+        let tz = chrono::FixedOffset::east_opt(2 * 3600).unwrap();
+        let ParsedSchedule::CronTz(next_tick) =
+            crate::scheduler::builder::parse_cron_tz("0 0 9 * * *", tz).unwrap()
+        else {
+            panic!("expected CronTz");
+        };
+        let base = chrono::DateTime::parse_from_rfc3339("2026-06-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let expected = chrono::DateTime::parse_from_rfc3339("2026-06-01T07:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert_eq!(next_tick(base), Some(expected));
+
+        // once_at fires exactly once.
+        struct Hit(Arc<AtomicU32>);
+        #[task]
+        impl Task<TestState> for Hit {
+            async fn run(&self) -> Result<TestState, CanoError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(TestState::Complete)
+            }
+        }
+        let once_hits = Arc::new(AtomicU32::new(0));
+        let once_wf = Workflow::bare()
+            .register(TestState::Start, Hit(Arc::clone(&once_hits)))
+            .add_exit_state(TestState::Complete);
+        let run_at = chrono::Utc::now() + chrono::Duration::milliseconds(30);
+        let running = Scheduler::new()
+            .once_at("one", once_wf, TestState::Start, run_at)
+            .start()
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(once_hits.load(Ordering::SeqCst), 1);
+
+        // Dynamic add_manual + trigger_with overlay resource + pause/resume + remove_flow.
+        #[derive(crate::Resource)]
+        struct Param(u32);
+        let seen = Arc::new(AtomicU32::new(0));
+        struct ReadParam(Arc<AtomicU32>);
+        #[task]
+        impl Task<TestState> for ReadParam {
+            async fn run(&self, res: &crate::resource::Resources) -> Result<TestState, CanoError> {
+                self.0.store(res.get::<Param>()?.0, Ordering::SeqCst);
+                Ok(TestState::Complete)
+            }
+        }
+        let dyn_wf = Workflow::bare()
+            .register(TestState::Start, ReadParam(Arc::clone(&seen)))
+            .add_exit_state(TestState::Complete);
+        running
+            .add_manual("dyn", dyn_wf, TestState::Start)
+            .await
+            .unwrap();
+        running.pause_flow("dyn").await.unwrap();
+        assert_eq!(running.status("dyn").unwrap().status, Status::Paused);
+        assert!(running.trigger("dyn").await.is_err());
+
+        running.resume_flow("dyn").await.unwrap();
+        let opts = crate::RunOptions::new()
+            .with_resources(crate::resource::Resources::new().insert(Param(42)));
+        running.trigger_with("dyn", opts).await.unwrap();
+        running.wait_idle("dyn").await.unwrap();
+        assert_eq!(seen.load(Ordering::SeqCst), 42);
+
+        running.remove_flow("dyn").await.unwrap();
+        assert!(running.status("dyn").is_none());
+        running.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cluster_cancel_stops_remote_instance_run() {
+        let store = Arc::new(crate::testing::InMemorySchedulerStore::new());
+        let started = Arc::new(tokio::sync::Notify::new());
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        struct HangCancel {
+            started: Arc<tokio::sync::Notify>,
+            cancelled: Arc<std::sync::atomic::AtomicBool>,
+        }
+        struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        #[task]
+        impl Task<TestState> for HangCancel {
+            async fn run(&self, res: &crate::resource::Resources) -> Result<TestState, CanoError> {
+                let _guard = DropFlag(Arc::clone(&self.cancelled));
+                self.started.notify_one();
+                if let Some(tok) = res.cancellation_token() {
+                    tokio::select! {
+                        _ = tok.cancelled() => Err(CanoError::cancelled()),
+                        _ = tokio::time::sleep(Duration::from_secs(10)) => Ok(TestState::Complete),
+                    }
+                } else {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    Ok(TestState::Complete)
+                }
+            }
+        }
+        let wf_a = Workflow::bare()
+            .register(
+                TestState::Start,
+                HangCancel {
+                    started: Arc::clone(&started),
+                    cancelled: Arc::clone(&cancelled),
+                },
+            )
+            .add_exit_state(TestState::Complete);
+        struct NoopOk;
+        #[task]
+        impl Task<TestState> for NoopOk {
+            async fn run(&self) -> Result<TestState, CanoError> {
+                Ok(TestState::Complete)
+            }
+        }
+        let wf_b = Workflow::bare()
+            .register(TestState::Start, NoopOk)
+            .add_exit_state(TestState::Complete);
+
+        let a = Scheduler::new()
+            .with_store(store.clone())
+            .with_instance_id("a")
+            .with_lease_ttl(Duration::from_millis(120))
+            .manual("job", wf_a, TestState::Start)
+            .start()
+            .await
+            .unwrap();
+        let b = Scheduler::new()
+            .with_store(store)
+            .with_instance_id("b")
+            .with_lease_ttl(Duration::from_millis(120))
+            .manual("job", wf_b, TestState::Start)
+            .start()
+            .await
+            .unwrap();
+
+        a.trigger("job").await.unwrap();
+        started.notified().await;
+        assert!(b.cancel_flow_cluster("job").await.unwrap());
+        let info = a.wait_idle("job").await.unwrap();
+        assert!(cancelled.load(Ordering::SeqCst));
+        assert_eq!(info.status, Status::Idle);
+
+        a.stop().await.unwrap();
+        b.stop().await.unwrap();
     }
 }

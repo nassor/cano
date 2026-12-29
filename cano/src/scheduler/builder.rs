@@ -4,6 +4,7 @@
 use std::str::FromStr;
 use std::sync::Arc;
 
+use chrono::{DateTime, TimeZone, Utc};
 use cron::Schedule as CronSchedule;
 use tokio::time::Duration;
 
@@ -137,6 +138,39 @@ impl Scheduler {
                 "Invalid cron expression: {e}"
             ))),
         }
+    }
+
+    /// Run `workflow` from `initial_state` on a cron schedule evaluated in timezone `tz`.
+    pub fn cron_tz<TState, Tz>(
+        self,
+        id: &str,
+        workflow: Workflow<TState>,
+        initial_state: TState,
+        expr: &str,
+        tz: Tz,
+    ) -> Self
+    where
+        TState: Clone + std::fmt::Debug + std::hash::Hash + Eq + Send + Sync + 'static,
+        Tz: TimeZone + Send + Sync + 'static,
+    {
+        match parse_cron_tz(expr, tz) {
+            Ok(schedule) => self.add(id, workflow, initial_state, schedule),
+            Err(e) => self.fail(e),
+        }
+    }
+
+    /// Run `workflow` from `initial_state` once at or after `run_at` (UTC).
+    pub fn once_at<TState>(
+        self,
+        id: &str,
+        workflow: Workflow<TState>,
+        initial_state: TState,
+        run_at: DateTime<Utc>,
+    ) -> Self
+    where
+        TState: Clone + std::fmt::Debug + std::hash::Hash + Eq + Send + Sync + 'static,
+    {
+        self.add(id, workflow, initial_state, ParsedSchedule::OnceAt(run_at))
     }
 
     /// Register `workflow` to run only on [`RunningScheduler::trigger`].
@@ -312,34 +346,64 @@ impl Scheduler {
             )));
         }
         let id: Arc<str> = Arc::from(id);
-        let cell = FlowCell {
-            info: FlowInfo {
-                id: Arc::clone(&id),
-                status: Status::Idle,
-                run_count: 0,
-                last_run: None,
-                failure_streak: 0,
-                next_eligible: None,
-            },
-            run_token: None,
-            last_error: None,
-            mirrored: None,
-            claiming: false,
-            aborted: false,
-        };
-        let runtime = FlowRuntime {
-            flow: Arc::new(WorkflowFlow {
-                workflow,
-                initial_state,
-            }),
-            schedule,
-            policy: BackoffPolicy::default(),
-            cell: tokio::sync::watch::Sender::new(cell),
-            coordinator: None,
-            torn_down: std::sync::atomic::AtomicBool::new(false),
-        };
+        let runtime = build_flow_runtime(&id, workflow, initial_state, schedule);
         self.flows.push((id, runtime));
         self
+    }
+}
+
+pub(super) fn parse_cron_tz<Tz>(expr: &str, tz: Tz) -> CanoResult<ParsedSchedule>
+where
+    Tz: TimeZone + Send + Sync + 'static,
+{
+    let parsed = CronSchedule::from_str(expr)
+        .map_err(|e| CanoError::configuration(format!("Invalid cron expression: {e}")))?;
+    Ok(ParsedSchedule::CronTz(Arc::new(
+        move |after_utc: DateTime<Utc>| {
+            let after_tz = after_utc.with_timezone(&tz);
+            parsed
+                .after(&after_tz)
+                .next()
+                .map(|dt| dt.with_timezone(&Utc))
+        },
+    )))
+}
+
+pub(super) fn build_flow_runtime<TState>(
+    id: &Arc<str>,
+    workflow: Workflow<TState>,
+    initial_state: TState,
+    schedule: ParsedSchedule,
+) -> FlowRuntime
+where
+    TState: Clone + std::fmt::Debug + std::hash::Hash + Eq + Send + Sync + 'static,
+{
+    let cell = FlowCell {
+        info: FlowInfo {
+            id: Arc::clone(id),
+            status: Status::Idle,
+            run_count: 0,
+            last_run: None,
+            failure_streak: 0,
+            next_eligible: None,
+        },
+        run_token: None,
+        last_error: None,
+        mirrored: None,
+        claiming: false,
+        aborted: false,
+    };
+    FlowRuntime {
+        flow: Arc::new(WorkflowFlow {
+            workflow,
+            initial_state,
+        }),
+        schedule,
+        policy: BackoffPolicy::default(),
+        cell: tokio::sync::watch::Sender::new(cell),
+        stop: tokio_util::sync::CancellationToken::new(),
+        coordinator: None,
+        torn_down: std::sync::atomic::AtomicBool::new(false),
     }
 }
 

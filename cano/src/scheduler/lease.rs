@@ -92,6 +92,7 @@ pub(super) enum FlowState {
     Completed,
     Backoff,
     Tripped,
+    Paused,
 }
 
 /// The right of one instance to run a flow until `expires_at`.
@@ -154,6 +155,10 @@ pub(super) struct FlowRecord {
     pub(super) last_error: Option<String>,
     pub(super) state: FlowState,
     pub(super) lease: Option<Lease>,
+    /// When set to the active lease's id, the lease holder cancels its in-flight run
+    /// on the next renewal round (`RunningScheduler::cancel_flow_cluster`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) cancel_requested_lease_id: Option<u64>,
     /// Writer, session, write time and per-coordinator counter: two writes never have
     /// equal bytes, even within one clock tick or across processes sharing an instance
     /// id, so a store retrying an ambiguous swap can tell its own write from a rival's.
@@ -186,6 +191,7 @@ impl FlowRecord {
         match self.state {
             FlowState::Idle => Status::Idle,
             FlowState::Completed => Status::Completed,
+            FlowState::Paused => Status::Paused,
             FlowState::Backoff => Status::Backoff {
                 until: self.next_eligible.unwrap_or(self.written_at),
                 streak: self.failure_streak,
@@ -244,6 +250,7 @@ impl FlowRecord {
             Err(e) => self.fail(policy, e.to_string(), now),
         }
         self.lease = None;
+        self.cancel_requested_lease_id = None;
     }
 }
 
@@ -263,6 +270,8 @@ pub(super) enum Due {
     Every(Duration),
     /// This cron firing has not been claimed yet and no backoff window is open.
     Cron(DateTime<Utc>),
+    /// One-shot job due at or after `run_at` if it has not yet run for that instant.
+    OnceAt(DateTime<Utc>),
     /// A manual trigger: always due, ignores backoff.
     Trigger,
 }
@@ -280,6 +289,11 @@ impl Due {
             Due::Cron(tick) => {
                 !record.in_backoff(now) && record.last_tick.is_none_or(|last| last < tick)
             }
+            Due::OnceAt(run_at) => {
+                !record.in_backoff(now)
+                    && now >= run_at
+                    && record.last_run.is_none_or(|last| last < run_at)
+            }
         }
     }
 }
@@ -293,6 +307,7 @@ pub(super) enum Refusal {
         lease_expires: DateTime<Utc>,
     },
     Tripped,
+    Paused,
     NotDue,
 }
 
@@ -357,7 +372,13 @@ enum AbortAttempt {
 
 enum Renew {
     Held,
+    CancelRequested,
     Lost(Option<Box<FlowRecord>>),
+}
+
+pub(super) enum KeepAliveEnd {
+    Lost(Option<Box<FlowRecord>>),
+    CancelRequested,
 }
 
 /// One scheduler instance's view of the shared store.
@@ -670,6 +691,8 @@ impl Coordinator {
 
             let refusal = if record.state == FlowState::Tripped {
                 Some(Refusal::Tripped)
+            } else if record.state == FlowState::Paused && !matches!(due, Due::Trigger) {
+                Some(Refusal::Paused)
             } else if !due.is_due(&record, now) {
                 Some(Refusal::NotDue)
             } else {
@@ -818,17 +841,15 @@ impl Coordinator {
     /// runs alongside the flow and is dropped when the flow ends, so every await point
     /// keeps `held` consistent with what the store acknowledged or will be re-synchronised
     /// by the next conflict.
-    pub(super) async fn keep_alive(
-        &self,
-        flow_id: &str,
-        held: &mut HeldLease,
-    ) -> Option<FlowRecord> {
+    pub(super) async fn keep_alive(&self, flow_id: &str, held: &mut HeldLease) -> KeepAliveEnd {
         let period = (self.ttl / 3).max(Duration::from_millis(1));
         loop {
             // Never sleep past the expiry: a lease that ran out is reported at once.
             tokio::time::sleep(period.min(held.remaining(Utc::now()))).await;
-            if let Renew::Lost(record) = self.renew(flow_id, held).await {
-                return record.map(|b| *b);
+            match self.renew(flow_id, held).await {
+                Renew::Held => {}
+                Renew::CancelRequested => return KeepAliveEnd::CancelRequested,
+                Renew::Lost(record) => return KeepAliveEnd::Lost(record),
             }
         }
     }
@@ -891,8 +912,12 @@ impl Coordinator {
                         .as_ref()
                         .is_some_and(|lease| self.matches_lease(lease, held.id)) =>
                 {
+                    let cancel_req = record.cancel_requested_lease_id == Some(held.id);
                     held.version = version;
                     held.record = record;
+                    if cancel_req {
+                        return Renew::CancelRequested;
+                    }
                 }
                 Ok(Ok(other)) => return Renew::Lost(other.map(|(_, record)| Box::new(record))),
                 Ok(Err(error)) => {
@@ -1099,6 +1124,72 @@ impl Coordinator {
         .unwrap_or_else(|_| {
             Err(CanoError::scheduler_store(format!(
                 "flow '{flow_id}': reset timed out after {:?}",
+                self.ttl
+            )))
+        })
+    }
+
+    /// Ask the current lease holder (possibly another instance) to cancel its in-flight run.
+    /// Returns `Ok(true)` if a live lease was marked for cancellation, `Ok(false)` if idle.
+    pub(super) async fn request_cancel(&self, flow_id: &str) -> Result<bool, CanoError> {
+        let deadline = crate::workflow::deadline_after(self.ttl);
+        tokio::time::timeout_at(deadline, async {
+            for _ in 0..CAS_ATTEMPTS {
+                let Some((version, mut record)) = self.load(flow_id).await? else {
+                    return Ok(false);
+                };
+                let now = Utc::now();
+                let Some(lease) = record.lease.as_ref().filter(|l| l.expires_at > now) else {
+                    return Ok(false);
+                };
+                record.cancel_requested_lease_id = Some(lease.id);
+                if self
+                    .swap(flow_id, Some(version), &mut record)
+                    .await?
+                    .is_some()
+                {
+                    return Ok(true);
+                }
+            }
+            Err(contended(flow_id, "request_cancel"))
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(CanoError::scheduler_store(format!(
+                "flow '{flow_id}': request_cancel timed out after {:?}",
+                self.ttl
+            )))
+        })
+    }
+
+    /// Persist `Paused` (or clear it back to `Idle`) in the shared record.
+    pub(super) async fn set_paused(
+        &self,
+        flow_id: &str,
+        paused: bool,
+    ) -> Result<FlowRecord, CanoError> {
+        let deadline = crate::workflow::deadline_after(self.ttl);
+        tokio::time::timeout_at(deadline, async {
+            for _ in 0..CAS_ATTEMPTS {
+                let (version, mut record) = match self.load(flow_id).await? {
+                    Some((v, r)) => (Some(v), r),
+                    None => (None, FlowRecord::default()),
+                };
+                if paused {
+                    record.state = FlowState::Paused;
+                } else if record.state == FlowState::Paused {
+                    record.state = FlowState::Idle;
+                }
+                if self.swap(flow_id, version, &mut record).await?.is_some() {
+                    return Ok(record);
+                }
+            }
+            Err(contended(flow_id, "set_paused"))
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(CanoError::scheduler_store(format!(
+                "flow '{flow_id}': set_paused timed out after {:?}",
                 self.ttl
             )))
         })

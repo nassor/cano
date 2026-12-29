@@ -1298,6 +1298,70 @@ where
         run.await
     }
 
+    /// Like [`run_once`](Self::run_once), applying per-run [`RunOptions`] overlays
+    /// without repeating base resource `setup`/`teardown` (owned by the scheduler).
+    #[cfg(feature = "scheduler")]
+    pub(crate) async fn run_once_with(
+        &self,
+        initial_state: TState,
+        fallback_workflow_id: &str,
+        token: Option<&CancellationToken>,
+        options: RunOptions,
+    ) -> Result<TState, CanoError> {
+        let RunOptions {
+            workflow_id: wf_id_override,
+            resources: overlay,
+            token: opt_token,
+            total_timeout,
+            ..
+        } = options;
+        let effective_token = opt_token.as_ref().or(token);
+        if overlay.is_none() && total_timeout.is_none() && wf_id_override.is_none() {
+            return self
+                .run_once(initial_state, fallback_workflow_id, effective_token)
+                .await;
+        }
+        self.validate_cached()?;
+        self.validate_initial_state(&initial_state)?;
+        let wf_id = wf_id_override
+            .or_else(|| self.workflow_id.clone())
+            .or_else(|| {
+                self.checkpoint_store
+                    .as_ref()
+                    .map(|_| Arc::from(fallback_workflow_id))
+            });
+        match overlay {
+            Some(per_run) => {
+                let effective = Resources::overlay(&self.resources, per_run);
+                effective.setup_all().await?;
+                let outcome = self
+                    .run_workflow_with_opts(
+                        &effective,
+                        initial_state,
+                        wf_id,
+                        effective_token,
+                        total_timeout,
+                    )
+                    .await;
+                let td = effective.teardown_all_result().await;
+                match (outcome, td) {
+                    (Err(e), _) | (Ok(_), Err(e)) => Err(e),
+                    (Ok(s), Ok(())) => Ok(s),
+                }
+            }
+            None => {
+                self.run_workflow_with_opts(
+                    &self.resources,
+                    initial_state,
+                    wf_id,
+                    effective_token,
+                    total_timeout,
+                )
+                .await
+            }
+        }
+    }
+
     /// `validate()`, computed once and cached: the workflow shape is immutable post-build.
     #[inline]
     pub(crate) fn validate_cached(&self) -> Result<(), CanoError> {

@@ -246,6 +246,9 @@ the record and writes only if the lease there is still its own.
 <dt>Store outage <small>the store errors or times out</small></dt>
 <dd>Every store call is bounded by the TTL, and a store implementation that panics fails the call instead of the scheduler. A failed claim skips the tick and the scheduler stays up (with the <code>tracing</code> feature the error is logged). An <code>every</code> loop then retries after <code>min(interval, ttl / 3)</code>; a <code>cron</code> loop retries a due firing every <code>ttl / 3</code>, clamped to 50 ms to 5 s, until the next firing. A renewal that fails while the lease has time left keeps the run going and is tried again a third of the TTL later; a run that cannot renew for a whole TTL is cancelled as a lost lease. A release that keeps failing is retried a few times, then left to expire and counted as one failure, unless the same instance claims the flow again before the lease expires. A stored <code>last_error</code> holds at most 4 KiB, cut on a UTF-8 character boundary.</dd>
 
+<dt>Cluster cancellation and pause <small><code>cancel_flow_cluster</code>, <code>pause_flow</code>, <code>resume_flow</code></small></dt>
+<dd><code>cancel_flow_cluster</code> records a cancel request against the active lease id; the owning instance observes it on its next renewal round, cancels the run token, and releases the lease cleanly. <code>pause_flow</code> and <code>resume_flow</code> transition the shared record to and from <code>Paused</code>.</dd>
+
 <dt>Shutdown abort <small><code>stop()</code> aborts a run after the cancel timeout</small></dt>
 <dd>The aborted run leaves its lease to expire and is counted as one failure, the same as a crash. A run that finishes during the drain or cancel phase writes its outcome as usual.</dd>
 </dl>

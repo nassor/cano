@@ -4,6 +4,10 @@
 
 ### Added
 
+- Scheduler enhancements (`scheduler` feature): timezone-aware `cron_tz`, one-shot `once_at`,
+  `Status::Paused` / `pause_flow` / `resume_flow`, `trigger_with(id, RunOptions)`, cluster-wide
+  `cancel_flow_cluster`, and dynamic `add_every` / `add_cron` / `add_cron_tz` / `add_manual` /
+  `add_once_at` / `remove_flow` on `RunningScheduler`.
 - `SubWorkflow` (`cano::workflow::SubWorkflow`, re-exported at root and prelude) for composing
   nested `Workflow` instances as standard tasks or split branches with propagated namespaced
   `workflow_id`, child `CancellationToken`, tightest remaining timeout budget, lifecycle-free
