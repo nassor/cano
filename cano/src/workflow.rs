@@ -565,9 +565,12 @@ where
     /// Register multiple tasks that execute in parallel with a join configuration.
     ///
     /// `tasks` accepts any [`IntoIterator`] (a `Vec`, an array, a `(0..n).map(…)` chain,
-    /// etc.); the tasks are collected eagerly at registration time. Every task model's
-    /// macro emits a [`Task`] impl, so stepped, stream and other model tasks run their
-    /// in-memory loops here (no cursor persistence).
+    /// etc.); the tasks are collected eagerly at registration time. To mix different task
+    /// types or task models in one split, pass a [`SplitTasks`] builder (or a collection of
+    /// `Box<dyn Task<TState>>` / `Arc<dyn Task<TState>>`). Every task model's macro except
+    /// `SuspendTask` and `CompensatableTask` emits a [`Task`] impl (and [`SubWorkflow`]
+    /// implements [`Task`]), so stepped, stream and other model tasks run their in-memory
+    /// loops here (no cursor persistence).
     pub fn register_split<T>(
         mut self,
         state: TState,

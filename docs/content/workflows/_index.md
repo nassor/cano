@@ -316,7 +316,26 @@ let workflow = Workflow::new(Resources::new().insert(board))
 </div>
 
 <p>
-The <a href="../split-join/">Split and join</a> guide covers the join strategies, the
+To mix different task types or task models in the same split, pass a <code>SplitTasks</code>
+builder (or a <code>Vec&lt;Box&lt;dyn Task&lt;State&gt;&gt;&gt;</code> /
+<code>Vec&lt;Arc&lt;dyn Task&lt;State&gt;&gt;&gt;</code>):
+</p>
+
+```rust
+let branches = SplitTasks::new()
+    .with(FetchProfile)
+    .with(CheckCredit { min_score: 680 })
+    .with(PollFraudSignals);
+
+let workflow = Workflow::new(Resources::new().insert(board))
+    .register_split(State::Fanout, branches, join_config)
+    .register(State::Aggregate, Aggregator)
+    .add_exit_state(State::Complete);
+```
+
+<p>
+The <a href="../split-join/">Split and join</a> guide covers
+<a href="../split-join/#heterogeneous-tasks">heterogeneous splits</a>, the join strategies, the
 <a href="../split-join/#bulkhead">bulkhead</a>, and the parallel-processing patterns: queue consumer, dynamic
 task generation, resource-limited fan-out and scheduled batches.
 </p>

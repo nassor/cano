@@ -16,19 +16,57 @@ use crate::task::Task;
 ///
 /// Accepts different concrete [`Task`] types (including `PollTask`, `TimerTask`,
 /// `BatchTask`, `RouterTask`, `SteppedTask`, and `StreamTask` via their companion
-/// `Task` impls) without needing a manual enum wrapper. Each branch preserves its
-/// own [`Task::config`] and [`Task::name`].
+/// `Task` impls, plus [`SubWorkflow`](crate::SubWorkflow)) without needing a manual
+/// enum wrapper. Each branch preserves its own [`Task::config`] and [`Task::name`].
 ///
 /// # Example
 ///
-/// ```rust,ignore
+/// ```rust
+/// use cano::prelude::*;
+///
+/// #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// enum State { Fanout, Join, Done }
+///
+/// struct FetchProfile;
+/// #[task(state = State)]
+/// impl FetchProfile {
+///     async fn run(&self, res: &Resources) -> Result<State, CanoError> {
+///         res.get::<Blackboard>()?.put("profile", true);
+///         Ok(State::Join)
+///     }
+/// }
+///
+/// struct CheckCredit;
+/// #[task(state = State)]
+/// impl CheckCredit {
+///     async fn run(&self, res: &Resources) -> Result<State, CanoError> {
+///         res.get::<Blackboard>()?.put("credit", true);
+///         Ok(State::Join)
+///     }
+/// }
+///
+/// struct JoinTask;
+/// #[task(state = State)]
+/// impl JoinTask {
+///     async fn run(&self, res: &Resources) -> Result<State, CanoError> {
+///         let board = res.get::<Blackboard>()?;
+///         assert!(board.get::<bool>("profile")? && board.get::<bool>("credit")?);
+///         Ok(State::Done)
+///     }
+/// }
+///
+/// # #[tokio::main]
+/// # async fn main() -> Result<(), CanoError> {
 /// let branches = SplitTasks::new()
 ///     .with(FetchProfile)
-///     .with(FetchCreditScore)
-///     .with(PollFraudSignals);
-/// let wf = Workflow::new(res)
+///     .with(CheckCredit);
+/// let wf = Workflow::new(Resources::new().insert(Blackboard::new()))
 ///     .register_split(State::Fanout, branches, JoinConfig::new(JoinStrategy::All, State::Join))
+///     .register(State::Join, JoinTask)
 ///     .add_exit_state(State::Done);
+/// assert_eq!(wf.orchestrate(State::Fanout).await?, State::Done);
+/// # Ok(())
+/// # }
 /// ```
 pub struct SplitTasks<TState>(Vec<Box<dyn Task<TState>>>)
 where
