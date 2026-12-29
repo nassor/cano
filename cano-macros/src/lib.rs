@@ -130,6 +130,47 @@ pub fn task(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// self-documenting at impl sites.
 #[proc_macro_attribute]
 pub fn resource(attr: TokenStream, item: TokenStream) -> TokenStream {
+    if !attr.is_empty() {
+        return async_rewrite::rewrite(attr, item, "resource");
+    }
+    if let Ok(mut impl_block) = syn::parse::<syn::ItemImpl>(item.clone()) {
+        let is_resource_impl = impl_block
+            .trait_
+            .as_ref()
+            .and_then(|(path, _)| path.segments.last())
+            .is_some_and(|seg| seg.ident == "Resource");
+        let has_macro_item = impl_block
+            .items
+            .iter()
+            .any(|it| matches!(it, syn::ImplItem::Macro(_)));
+        if is_resource_impl && !has_macro_item {
+            let has_fn = |name: &str| {
+                impl_block
+                    .items
+                    .iter()
+                    .any(|it| matches!(it, syn::ImplItem::Fn(f) if f.sig.ident == name))
+            };
+            let add_setup = !has_fn("setup") && !has_fn("__cano_has_setup");
+            let add_teardown = !has_fn("teardown") && !has_fn("__cano_has_teardown");
+            if add_setup {
+                impl_block.items.push(syn::parse_quote! {
+                    fn __cano_has_setup(&self) -> bool {
+                        false
+                    }
+                });
+            }
+            if add_teardown {
+                impl_block.items.push(syn::parse_quote! {
+                    fn __cano_has_teardown(&self) -> bool {
+                        false
+                    }
+                });
+            }
+        }
+        return async_rewrite::rewrite_impl(impl_block)
+            .unwrap_or_else(syn::Error::into_compile_error)
+            .into();
+    }
     async_rewrite::rewrite(attr, item, "resource")
 }
 

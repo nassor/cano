@@ -53,10 +53,22 @@ fn encode_into(row: CheckpointRow, mut out: Vec<u8>) -> Result<Vec<u8>, CanoErro
     Ok(out)
 }
 
+/// Estimate encoded payload size to avoid repeated reallocations in `postcard::to_io`.
+#[inline]
+fn estimated_row_cap(prefix_len: usize, row: &CheckpointRow) -> usize {
+    prefix_len
+        + row.state.len()
+        + row.task_id.len()
+        + row.output_blob.as_ref().map_or(0, Vec::len)
+        + 16
+}
+
 /// Encode `row` as `ROW_TAG_V1 ++ postcard(StoredRow)`.
 #[cfg_attr(not(feature = "store-redb"), allow(dead_code))]
 pub(super) fn encode(row: CheckpointRow) -> Result<Vec<u8>, CanoError> {
-    encode_into(row, ROW_TAG_V1.to_vec())
+    let mut out = Vec::with_capacity(estimated_row_cap(ROW_TAG_V1.len(), &row));
+    out.extend_from_slice(&ROW_TAG_V1);
+    encode_into(row, out)
 }
 
 /// Encode `row` as `ROW_TAG_V2 ++ write_id.to_le_bytes() ++ postcard(StoredRow)`.
@@ -65,7 +77,10 @@ pub(super) fn encode_with_write_id(
     row: CheckpointRow,
     write_id: u128,
 ) -> Result<Vec<u8>, CanoError> {
-    let mut out = Vec::with_capacity(ROW_TAG_V2.len() + std::mem::size_of::<u128>() + 64);
+    let mut out = Vec::with_capacity(estimated_row_cap(
+        ROW_TAG_V2.len() + std::mem::size_of::<u128>(),
+        &row,
+    ));
     out.extend_from_slice(&ROW_TAG_V2);
     out.extend_from_slice(&write_id.to_le_bytes());
     encode_into(row, out)

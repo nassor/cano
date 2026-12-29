@@ -345,44 +345,57 @@ where
     S: Clone + fmt::Debug + Send + Sync + 'static,
 {
     use futures_util::StreamExt as _;
-    use std::sync::Arc;
 
     // Wrap the load→process→finish body in an inner async block so that a `load`
     // failure (early `?` return) still reaches the `batch_run` metric emit below.
     let result: Result<S, CanoError> = async {
-        let items: Arc<Vec<B::Item>> = Arc::new(b.load(res).await?);
+        let items: Vec<B::Item> = b.load(res).await?;
 
         let retry_mode = b.item_retry();
         let conc = b.concurrency().max(1);
         let n = items.len();
 
-        // Use index-based iteration so each closure captures only an `Arc` clone and
-        // an index — no lifetime tied to the local `items` Vec (which would cause
-        // "FnOnce not general enough" errors with `buffer_unordered`).
-        let mut indexed: Vec<(usize, Result<B::ItemOutput, CanoError>)> =
-            futures_util::stream::iter(0..n)
-                .map(|i| {
-                    let items_ref = Arc::clone(&items);
-                    let mode = retry_mode.clone();
-                    async move {
-                        let result = run_item_with_retry(b, &items_ref[i], &mode).await;
-                        (i, result)
-                    }
+        let outputs: Vec<Result<B::ItemOutput, CanoError>> = if conc == 1 {
+            // Default sequential path: zero Arc, zero FuturesUnordered, zero sorting.
+            let mut outputs = Vec::with_capacity(n);
+            #[cfg(feature = "metrics")]
+            let mut ok_count = 0usize;
+            for item in &items {
+                let r = run_item_with_retry(b, item, &retry_mode).await;
+                #[cfg(feature = "metrics")]
+                if r.is_ok() {
+                    ok_count += 1;
+                }
+                outputs.push(r);
+            }
+            #[cfg(feature = "metrics")]
+            crate::metrics::batch_items(ok_count, n - ok_count);
+            outputs
+        } else {
+            let items_ref = items.as_slice();
+            let retry_ref = &retry_mode;
+            let mut indexed: Vec<(usize, Result<B::ItemOutput, CanoError>)> = Vec::with_capacity(n);
+            #[cfg(feature = "metrics")]
+            let mut ok_count = 0usize;
+            let mut stream = futures_util::stream::iter(0..n)
+                .map(|i| async move {
+                    let result = run_item_with_retry(b, &items_ref[i], retry_ref).await;
+                    (i, result)
                 })
-                .buffer_unordered(conc)
-                .collect()
-                .await;
-
-        // Restore input order — `buffer_unordered` may settle items out of order.
-        indexed.sort_unstable_by_key(|(i, _)| *i);
-        let outputs: Vec<Result<B::ItemOutput, CanoError>> =
-            indexed.into_iter().map(|(_, r)| r).collect();
-
-        #[cfg(feature = "metrics")]
-        crate::metrics::batch_items(
-            outputs.iter().filter(|r| r.is_ok()).count(),
-            outputs.iter().filter(|r| r.is_err()).count(),
-        );
+                .buffer_unordered(conc);
+            while let Some((i, r)) = stream.next().await {
+                #[cfg(feature = "metrics")]
+                if r.is_ok() {
+                    ok_count += 1;
+                }
+                indexed.push((i, r));
+            }
+            // Restore input order — `buffer_unordered` may settle items out of order.
+            indexed.sort_unstable_by_key(|(i, _)| *i);
+            #[cfg(feature = "metrics")]
+            crate::metrics::batch_items(ok_count, n - ok_count);
+            indexed.into_iter().map(|(_, r)| r).collect()
+        };
 
         b.finish(res, outputs).await
     }
@@ -412,6 +425,9 @@ where
     B: BatchTask<S> + ?Sized,
     S: Clone + fmt::Debug + Send + Sync + 'static,
 {
+    if matches!(retry_mode, RetryMode::None) {
+        return b.process_item(item).await;
+    }
     use crate::task::retry::{RetryStep, run_retry_loop};
     run_retry_loop(
         retry_mode,

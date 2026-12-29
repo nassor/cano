@@ -86,14 +86,44 @@
 //! `Resources` is **not** `Clone`; share one between several owners by wrapping it in an `Arc`.
 
 use crate::error::CanoError;
+use crate::hash::FxHashMap;
 use cano_macros::resource;
 use std::any::{Any, TypeId};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
+use std::future::Future;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Range;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+
+/// Zero-sized future returning `Ok(())`, avoiding heap allocations in `Box::pin`
+/// for resources that do not override `setup` or `teardown`.
+struct ReadyOk;
+
+impl Future for ReadyOk {
+    type Output = Result<(), CanoError>;
+
+    #[inline]
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// Zero-sized future returning `HealthStatus::Healthy`, avoiding heap allocations
+/// in `Box::pin` for resources that do not override `health`.
+struct ReadyHealthy;
+
+impl Future for ReadyHealthy {
+    type Output = HealthStatus;
+
+    #[inline]
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Poll::Ready(HealthStatus::Healthy)
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Health status
@@ -180,16 +210,28 @@ pub trait Resource: Send + Sync + 'static {
     /// configuration, or perform any other one-time initialization.
     ///
     /// The default implementation does nothing and returns `Ok(())`.
-    async fn setup(&self) -> Result<(), CanoError> {
-        Ok(())
+    fn setup<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> Pin<Box<dyn Future<Output = Result<(), CanoError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: Sync + 'async_trait,
+    {
+        Box::pin(ReadyOk)
     }
 
     /// Called once after the workflow finishes (or after a failed setup rollback).
     /// Use it to close connections, flush buffers, or release OS resources.
     ///
     /// The default implementation does nothing and returns `Ok(())`.
-    async fn teardown(&self) -> Result<(), CanoError> {
-        Ok(())
+    fn teardown<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> Pin<Box<dyn Future<Output = Result<(), CanoError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: Sync + 'async_trait,
+    {
+        Box::pin(ReadyOk)
     }
 
     /// Report the current health of this resource.
@@ -197,8 +239,28 @@ pub trait Resource: Send + Sync + 'static {
     /// Invoked only by [`Resources::check_all_health`] and
     /// [`Resources::aggregate_health`] — never automatically during workflow
     /// execution. The default implementation returns [`HealthStatus::Healthy`].
-    async fn health(&self) -> HealthStatus {
-        HealthStatus::Healthy
+    fn health<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> Pin<Box<dyn Future<Output = HealthStatus> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: Sync + 'async_trait,
+    {
+        Box::pin(ReadyHealthy)
+    }
+
+    /// Internal fast-path hint emitted by `#[derive(Resource)]` and `#[resource]`.
+    /// Defaults to `true` so hand-written `impl Resource` blocks always run `setup`.
+    #[doc(hidden)]
+    fn __cano_has_setup(&self) -> bool {
+        true
+    }
+
+    /// Internal fast-path hint emitted by `#[derive(Resource)]` and `#[resource]`.
+    /// Defaults to `true` so hand-written `impl Resource` blocks always run `teardown`.
+    #[doc(hidden)]
+    fn __cano_has_teardown(&self) -> bool {
+        true
     }
 }
 
@@ -232,7 +294,14 @@ impl Hasher for TypeIdHasher {
     }
 }
 
-type TypeMap = HashMap<TypeId, Box<dyn Any + Send + Sync>, BuildHasherDefault<TypeIdHasher>>;
+type TypeMap = HashMap<TypeId, Arc<dyn Any + Send + Sync>, BuildHasherDefault<TypeIdHasher>>;
+
+struct LifecycleEntry {
+    label: Cow<'static, str>,
+    resource: Arc<dyn Resource>,
+    has_setup: bool,
+    has_teardown: bool,
+}
 
 /// A map of lifecycle-managed resources, keyed by type (and optionally by name).
 ///
@@ -242,13 +311,15 @@ type TypeMap = HashMap<TypeId, Box<dyn Any + Send + Sync>, BuildHasherDefault<Ty
 /// concurrency notes.
 #[derive(Default)]
 pub struct Resources {
-    /// One resource per type; each box holds an `Arc<R>`.
+    /// One resource per type; each entry is an `Arc<R>` coerced to `Arc<dyn Any>`.
     by_type: TypeMap,
-    /// Named resources; each box holds an `Arc<R>`.
-    by_name: HashMap<Cow<'static, str>, Box<dyn Any + Send + Sync>>,
+    /// Named resources; each entry is an `Arc<R>` coerced to `Arc<dyn Any>`.
+    by_name: FxHashMap<Cow<'static, str>, Arc<dyn Any + Send + Sync>>,
     /// Insertion order for FIFO setup / LIFO teardown, labelled with the name (or the type
     /// name for unnamed resources) for health reports.
-    lifecycle: Vec<(Cow<'static, str>, Arc<dyn Resource>)>,
+    lifecycle: Vec<LifecycleEntry>,
+    has_any_setup: bool,
+    has_any_teardown: bool,
 }
 
 impl Resources {
@@ -322,8 +393,17 @@ impl Resources {
     ///
     /// [`CanoError::ResourceNotFound`] when no resource of type `R` was inserted (named
     /// resources are not considered).
+    #[inline]
     pub fn get<R: Resource>(&self) -> Result<&R, CanoError> {
-        self.slot::<R>(None).map(|arc| &**arc)
+        self.by_type
+            .get(&TypeId::of::<R>())
+            .and_then(|any| any.downcast_ref::<R>())
+            .ok_or_else(|| {
+                CanoError::ResourceNotFound(format!(
+                    "no resource of type {}",
+                    std::any::type_name::<R>()
+                ))
+            })
     }
 
     /// Borrow the resource named `name`.
@@ -332,8 +412,20 @@ impl Resources {
     ///
     /// - [`CanoError::ResourceNotFound`] — nothing is named `name`.
     /// - [`CanoError::ResourceTypeMismatch`] — `name` holds a different type.
+    #[inline]
     pub fn get_named<R: Resource>(&self, name: &str) -> Result<&R, CanoError> {
-        self.slot::<R>(Some(name)).map(|arc| &**arc)
+        let any = self.by_name.get(name).ok_or_else(|| {
+            CanoError::ResourceNotFound(format!(
+                "no resource named {name:?} (requested type: {})",
+                std::any::type_name::<R>()
+            ))
+        })?;
+        any.downcast_ref::<R>().ok_or_else(|| {
+            CanoError::ResourceTypeMismatch(format!(
+                "resource {name:?} is not a {}",
+                std::any::type_name::<R>()
+            ))
+        })
     }
 
     /// [`get`](Self::get), returning an owned `Arc<R>`.
@@ -341,8 +433,20 @@ impl Resources {
     /// # Errors
     ///
     /// As [`get`](Self::get).
+    #[inline]
     pub fn get_arc<R: Resource>(&self) -> Result<Arc<R>, CanoError> {
-        self.slot::<R>(None).map(Arc::clone)
+        let any = self.by_type.get(&TypeId::of::<R>()).ok_or_else(|| {
+            CanoError::ResourceNotFound(format!(
+                "no resource of type {}",
+                std::any::type_name::<R>()
+            ))
+        })?;
+        Arc::clone(any).downcast::<R>().map_err(|_| {
+            CanoError::ResourceNotFound(format!(
+                "no resource of type {}",
+                std::any::type_name::<R>()
+            ))
+        })
     }
 
     /// [`get_named`](Self::get_named), returning an owned `Arc<R>`.
@@ -350,8 +454,20 @@ impl Resources {
     /// # Errors
     ///
     /// As [`get_named`](Self::get_named).
+    #[inline]
     pub fn get_named_arc<R: Resource>(&self, name: &str) -> Result<Arc<R>, CanoError> {
-        self.slot::<R>(Some(name)).map(Arc::clone)
+        let any = self.by_name.get(name).ok_or_else(|| {
+            CanoError::ResourceNotFound(format!(
+                "no resource named {name:?} (requested type: {})",
+                std::any::type_name::<R>()
+            ))
+        })?;
+        Arc::clone(any).downcast::<R>().map_err(|_| {
+            CanoError::ResourceTypeMismatch(format!(
+                "resource {name:?} is not a {}",
+                std::any::type_name::<R>()
+            ))
+        })
     }
 
     fn put<R: Resource>(
@@ -360,6 +476,9 @@ impl Resources {
         resource: R,
     ) -> Result<(), CanoError> {
         let arc = Arc::new(resource);
+        let has_setup = arc.__cano_has_setup();
+        let has_teardown = arc.__cano_has_teardown();
+        let any: Arc<dyn Any + Send + Sync> = Arc::clone(&arc) as Arc<dyn Any + Send + Sync>;
         let label = match name {
             Some(name) => {
                 if self.by_name.contains_key(&name) {
@@ -367,8 +486,7 @@ impl Resources {
                         "duplicate resource name {name:?}"
                     )));
                 }
-                self.by_name
-                    .insert(name.clone(), Box::new(Arc::clone(&arc)));
+                self.by_name.insert(name.clone(), any);
                 name
             }
             None => {
@@ -378,40 +496,19 @@ impl Resources {
                         "duplicate resource type {type_name}; use insert_named for a second instance"
                     )));
                 }
-                self.by_type
-                    .insert(TypeId::of::<R>(), Box::new(Arc::clone(&arc)));
+                self.by_type.insert(TypeId::of::<R>(), any);
                 Cow::Borrowed(type_name)
             }
         };
-        self.lifecycle.push((label, arc));
+        self.has_any_setup |= has_setup;
+        self.has_any_teardown |= has_teardown;
+        self.lifecycle.push(LifecycleEntry {
+            label,
+            resource: arc,
+            has_setup,
+            has_teardown,
+        });
         Ok(())
-    }
-
-    fn slot<R: Resource>(&self, name: Option<&str>) -> Result<&Arc<R>, CanoError> {
-        let type_name = std::any::type_name::<R>;
-        match name {
-            None => self
-                .by_type
-                .get(&TypeId::of::<R>())
-                .and_then(|boxed| boxed.downcast_ref::<Arc<R>>())
-                .ok_or_else(|| {
-                    CanoError::ResourceNotFound(format!("no resource of type {}", type_name()))
-                }),
-            Some(name) => {
-                let boxed = self.by_name.get(name).ok_or_else(|| {
-                    CanoError::ResourceNotFound(format!(
-                        "no resource named {name:?} (requested type: {})",
-                        type_name()
-                    ))
-                })?;
-                boxed.downcast_ref::<Arc<R>>().ok_or_else(|| {
-                    CanoError::ResourceTypeMismatch(format!(
-                        "resource {name:?} is not a {}",
-                        type_name()
-                    ))
-                })
-            }
-        }
     }
 
     /// Call `setup` on every resource in insertion order.
@@ -427,8 +524,15 @@ impl Resources {
         use futures_util::FutureExt;
         use std::panic::AssertUnwindSafe;
 
-        for (idx, (label, resource)) in self.lifecycle.iter().enumerate() {
-            let outcome = AssertUnwindSafe(async { resource.setup().await })
+        if !self.has_any_setup {
+            return Ok(());
+        }
+
+        for (idx, entry) in self.lifecycle.iter().enumerate() {
+            if !entry.has_setup {
+                continue;
+            }
+            let outcome = AssertUnwindSafe(async { entry.resource.setup().await })
                 .catch_unwind()
                 .await;
             let err = match outcome {
@@ -437,8 +541,8 @@ impl Resources {
                 Err(payload) => {
                     let msg = crate::workflow::panic_payload_message(&*payload);
                     #[cfg(feature = "tracing")]
-                    tracing::error!(resource = %label, panic = %msg, "resource setup panicked");
-                    let _ = label;
+                    tracing::error!(resource = %entry.label, panic = %msg, "resource setup panicked");
+                    let _ = &entry.label;
                     CanoError::generic(format!("resource setup panicked: {msg}"))
                 }
             };
@@ -471,9 +575,16 @@ impl Resources {
         use futures_util::FutureExt;
         use std::panic::AssertUnwindSafe;
 
+        if !self.has_any_teardown {
+            return Ok(());
+        }
+
         let mut first_error: Option<CanoError> = None;
-        for (label, resource) in self.lifecycle[range].iter().rev() {
-            let outcome = AssertUnwindSafe(async { resource.teardown().await })
+        for entry in self.lifecycle[range].iter().rev() {
+            if !entry.has_teardown {
+                continue;
+            }
+            let outcome = AssertUnwindSafe(async { entry.resource.teardown().await })
                 .catch_unwind()
                 .await;
             let maybe_err = match outcome {
@@ -481,7 +592,7 @@ impl Resources {
                 Ok(Err(e)) => Some(e),
                 Err(payload) => {
                     let msg = crate::workflow::panic_payload_message(&*payload);
-                    let _ = label;
+                    let _ = &entry.label;
                     Some(CanoError::generic(format!(
                         "resource teardown panicked: {msg}"
                     )))
@@ -489,7 +600,7 @@ impl Resources {
             };
             if let Some(e) = maybe_err {
                 #[cfg(feature = "tracing")]
-                tracing::error!(resource = %label, "resource teardown failed: {e}");
+                tracing::error!(resource = %entry.label, "resource teardown failed: {e}");
                 #[cfg(not(feature = "tracing"))]
                 eprintln!("cano: resource teardown error: {e}");
                 if first_error.is_none() {
@@ -509,8 +620,8 @@ impl Resources {
     /// Checks run sequentially, so a slow `health` implementation delays the rest.
     pub async fn check_all_health(&self) -> Vec<(Cow<'static, str>, HealthStatus)> {
         let mut out = Vec::with_capacity(self.lifecycle.len());
-        for (label, resource) in &self.lifecycle {
-            out.push((label.clone(), resource.health().await));
+        for entry in &self.lifecycle {
+            out.push((entry.label.clone(), entry.resource.health().await));
         }
         out
     }
@@ -522,8 +633,8 @@ impl Resources {
     /// resources are registered.
     pub async fn aggregate_health(&self) -> HealthStatus {
         let mut worst = HealthStatus::Healthy;
-        for (_, resource) in &self.lifecycle {
-            let status = resource.health().await;
+        for entry in &self.lifecycle {
+            let status = entry.resource.health().await;
             if status.severity() > worst.severity() {
                 worst = status;
             }
@@ -535,7 +646,7 @@ impl Resources {
 impl fmt::Debug for Resources {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list()
-            .entries(self.lifecycle.iter().map(|(label, _)| label))
+            .entries(self.lifecycle.iter().map(|entry| &entry.label))
             .finish()
     }
 }
@@ -969,6 +1080,70 @@ mod tests {
                 "teardown:c".to_string(),
                 "teardown:b".to_string(),
                 "teardown:a".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn mixed_stateless_and_stateful_resources_preserve_fifo_lifo() {
+        let log = log();
+        struct ManualResource(Arc<Mutex<Vec<String>>>);
+        impl Resource for ManualResource {
+            fn setup<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> Pin<Box<dyn Future<Output = Result<(), CanoError>> + Send + 'async_trait>>
+            where
+                'life0: 'async_trait,
+                Self: Sync + 'async_trait,
+            {
+                let log = Arc::clone(&self.0);
+                Box::pin(async move {
+                    log.lock().unwrap().push("setup:manual".to_string());
+                    Ok(())
+                })
+            }
+            fn teardown<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> Pin<Box<dyn Future<Output = Result<(), CanoError>> + Send + 'async_trait>>
+            where
+                'life0: 'async_trait,
+                Self: Sync + 'async_trait,
+            {
+                let log = Arc::clone(&self.0);
+                Box::pin(async move {
+                    log.lock().unwrap().push("teardown:manual".to_string());
+                    Ok(())
+                })
+            }
+        }
+
+        let res = Resources::new()
+            .insert(TypeA)
+            .insert(crate::Blackboard::new())
+            .insert_named("s1", Tracking::new("S1", &log))
+            .insert(ManualResource(Arc::clone(&log)))
+            .insert_named(
+                "fail",
+                Tracking {
+                    fail_setup: true,
+                    ..Tracking::new("FAIL", &log)
+                },
+            );
+
+        assert!(!TypeA.__cano_has_setup());
+        assert!(!TypeA.__cano_has_teardown());
+        assert!(!crate::Blackboard::new().__cano_has_setup());
+        assert!(!crate::Blackboard::new().__cano_has_teardown());
+
+        assert!(res.setup_all().await.is_err());
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                "setup:S1",
+                "setup:manual",
+                "setup:FAIL",
+                "teardown:manual",
+                "teardown:S1",
             ]
         );
     }

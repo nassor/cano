@@ -441,6 +441,106 @@ where
     run_with_retries_observed(config, (), run_fn)
 }
 
+/// Single-attempt variant of [`run_with_retries_observed`] taking an `FnOnce` closure so
+/// callers with `RetryMode::None` (such as `SteppedTask`) can move non-`Copy` inputs
+/// into the call without cloning them while still short-circuiting before invocation
+/// when the circuit breaker is open. Enforces `attempt_timeout`, `circuit_breaker`,
+/// `obs.on_circuit_open`, `metrics::task_attempt`, and `tracing`.
+#[cfg_attr(
+    feature = "tracing",
+    instrument(
+        name = "run_with_retries",
+        skip(config, obs, run_fn),
+        fields(max_attempts = 1usize)
+    )
+)]
+pub(crate) async fn run_single_attempt_observed<TState, F, Fut>(
+    config: &TaskConfig,
+    obs: impl RetryHooks,
+    run_fn: F,
+) -> Result<TState, CanoError>
+where
+    TState: Send + Sync,
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<TState, CanoError>>,
+{
+    #[cfg(feature = "tracing")]
+    info!(
+        max_attempts = 1usize,
+        "Starting task execution with retry logic"
+    );
+
+    let breaker = config.circuit_breaker.as_ref();
+    let attempt_future = async move {
+        #[cfg(feature = "tracing")]
+        debug!(attempt = 1usize, "Executing task attempt");
+
+        let permit = match breaker {
+            Some(b) => match b.try_acquire_borrowed() {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    #[cfg(feature = "tracing")]
+                    warn!(error = %e, "Circuit breaker open; short-circuiting task");
+                    #[cfg(feature = "metrics")]
+                    crate::metrics::circuit_rejection();
+                    return Err((e, true));
+                }
+            },
+            None => None,
+        };
+
+        let outcome = match config.attempt_timeout {
+            Some(d) => match crate::rt::timeout(d, run_fn()).await {
+                Ok(inner) => inner,
+                Err(_) => Err(CanoError::timeout("task attempt exceeded attempt_timeout")),
+            },
+            None => run_fn().await,
+        };
+
+        if let (Some(b), Some(p)) = (breaker, permit) {
+            match &outcome {
+                Ok(_) => b.record_success_borrowed(p),
+                Err(_) => b.record_failure_borrowed(p),
+            }
+        }
+        #[cfg(feature = "metrics")]
+        crate::metrics::task_attempt(outcome.is_ok());
+
+        #[cfg(feature = "tracing")]
+        match &outcome {
+            Ok(_) => info!(attempt = 1usize, "Task execution successful"),
+            Err(e) => error!(
+                error = %e,
+                final_attempt = 1usize,
+                max_attempts = 1usize,
+                "Task execution failed after all retry attempts"
+            ),
+        }
+
+        outcome.map_err(|e| (e, false))
+    };
+
+    #[cfg(feature = "tracing")]
+    let attempt_future = {
+        let span = if tracing::enabled!(tracing::Level::INFO) {
+            info_span!("task_attempt", attempt = 1usize, max_attempts = 1usize)
+        } else {
+            tracing::Span::none()
+        };
+        attempt_future.instrument(span)
+    };
+
+    match attempt_future.await {
+        Ok(val) => Ok(val),
+        Err((e, rejected)) => {
+            if rejected {
+                obs.on_circuit_open();
+            }
+            Err(e)
+        }
+    }
+}
+
 /// [`run_with_retries`] that also reports `on_retry` / `on_circuit_open` to `obs`.
 #[cfg_attr(feature = "tracing", instrument(
     name = "run_with_retries",
@@ -457,6 +557,47 @@ where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = Result<TState, CanoError>>,
 {
+    // Fast path for the default `TaskConfig::new()` (single attempt, no timeout, no breaker):
+    // await the future directly without entering `run_retry_loop` or nesting attempt closures.
+    if matches!(config.retry_mode, RetryMode::None)
+        && config.attempt_timeout.is_none()
+        && config.circuit_breaker.is_none()
+    {
+        #[cfg(feature = "tracing")]
+        info!(
+            max_attempts = 1usize,
+            "Starting task execution with retry logic"
+        );
+        let attempt_future = async move {
+            #[cfg(feature = "tracing")]
+            debug!(attempt = 1usize, "Executing task attempt");
+            let outcome = run_fn().await;
+            #[cfg(feature = "metrics")]
+            crate::metrics::task_attempt(outcome.is_ok());
+            #[cfg(feature = "tracing")]
+            match &outcome {
+                Ok(_) => info!(attempt = 1usize, "Task execution successful"),
+                Err(e) => error!(
+                    error = %e,
+                    final_attempt = 1usize,
+                    max_attempts = 1usize,
+                    "Task execution failed after all retry attempts"
+                ),
+            }
+            outcome
+        };
+        #[cfg(feature = "tracing")]
+        let attempt_future = {
+            let span = if tracing::enabled!(tracing::Level::INFO) {
+                info_span!("task_attempt", attempt = 1usize, max_attempts = 1usize)
+            } else {
+                tracing::Span::none()
+            };
+            attempt_future.instrument(span)
+        };
+        return attempt_future.await;
+    }
+
     let max_attempts = config.retry_mode.max_attempts();
     // Hoisted: the breaker reference is immutable for the lifetime of this call,
     // so re-reading the `Option` every iteration is wasted work on the hot path.
@@ -484,7 +625,7 @@ where
                 // the task and we do not consume a retry attempt — immediate retries
                 // would only add load to a dependency the breaker is already protecting.
                 let permit = match breaker {
-                    Some(b) => match b.try_acquire() {
+                    Some(b) => match b.try_acquire_borrowed() {
                         Ok(p) => Some(p),
                         Err(e) => {
                             #[cfg(feature = "tracing")]
@@ -507,8 +648,8 @@ where
 
                 if let (Some(b), Some(p)) = (breaker, permit) {
                     match &attempt_outcome {
-                        Ok(_) => b.record_success(p),
-                        Err(_) => b.record_failure(p),
+                        Ok(_) => b.record_success_borrowed(p),
+                        Err(_) => b.record_failure_borrowed(p),
                     }
                 }
 
@@ -569,11 +710,14 @@ where
             // entered on this thread while other tasks run here (or exits on the wrong thread after
             // a migration), corrupting every trace on the runtime.
             #[cfg(feature = "tracing")]
-            let attempt_future = attempt_future.instrument(info_span!(
-                "task_attempt",
-                attempt = attempt + 1,
-                max_attempts
-            ));
+            let attempt_future = {
+                let span = if tracing::enabled!(tracing::Level::INFO) {
+                    info_span!("task_attempt", attempt = attempt + 1, max_attempts)
+                } else {
+                    tracing::Span::none()
+                };
+                attempt_future.instrument(span)
+            };
             attempt_future
         },
         |failed_attempts| obs.on_retry(failed_attempts),
