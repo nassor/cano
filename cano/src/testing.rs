@@ -458,6 +458,22 @@ impl CheckpointStore for InMemoryCheckpointStore {
         }
         Ok(results)
     }
+
+    async fn prune_older_than(&self, cutoff_ms: u64) -> Result<u64, CanoError> {
+        let mut runs = self.inner.lock();
+        let doomed: Vec<String> = runs
+            .iter()
+            .filter_map(|(id, rows)| {
+                let summary = RunSummary::from_rows(id.clone(), rows)?;
+                (summary.updated_at_ms < cutoff_ms).then_some(id.clone())
+            })
+            .collect();
+        let count = doomed.len() as u64;
+        for id in doomed {
+            runs.remove(&id);
+        }
+        Ok(count)
+    }
 }
 
 /// A [`Task`] that panics on its first `n` attempts, then transitions to a
@@ -1007,6 +1023,64 @@ pub async fn assert_checkpoint_store_contract(store: &dyn CheckpointStore, names
     assert_eq!(limited.len(), 1);
     for wf in [&list_a, &list_b, &list_c] {
         must("list_runs cleanup", "clear", store.clear(wf)).await;
+    }
+
+    // 13. CheckpointRow metadata round-trips through append/load_run, and prune_older_than
+    //     removes only runs whose latest timestamp is strictly older than cutoff_ms.
+    let meta_id = id("meta");
+    let old_id = id("prune/old");
+    let new_id = id("prune/new");
+    for wf in [&meta_id, &old_id, &new_id] {
+        must("metadata/prune setup", "clear", store.clear(wf)).await;
+    }
+    let meta_row = CheckpointRow::new(0, "Meta", "t")
+        .with_created_at_ms(1_000)
+        .with_metadata("trace_id", "t-123")
+        .with_metadata("tenant", "acme");
+    must(
+        "metadata",
+        "append",
+        store.append(&meta_id, meta_row.clone()),
+    )
+    .await;
+    let loaded_meta = must("metadata", "load_run", store.load_run(&meta_id)).await;
+    assert_eq!(loaded_meta.len(), 1);
+    assert_eq!(loaded_meta[0].metadata, meta_row.metadata);
+
+    must(
+        "prune",
+        "append old",
+        store.append(
+            &old_id,
+            CheckpointRow::new(0, "Old", "t").with_created_at_ms(1_000),
+        ),
+    )
+    .await;
+    must(
+        "prune",
+        "append new",
+        store.append(
+            &new_id,
+            CheckpointRow::new(0, "New", "t").with_created_at_ms(5_000),
+        ),
+    )
+    .await;
+    if let Ok(pruned) = store.prune_older_than(2_000).await {
+        assert!(pruned >= 1, "prune_older_than must prune old runs");
+        assert!(
+            must("prune", "load old", store.load_run(&old_id))
+                .await
+                .is_empty()
+        );
+        assert_eq!(
+            must("prune", "load new", store.load_run(&new_id))
+                .await
+                .len(),
+            1
+        );
+    }
+    for wf in [&meta_id, &old_id, &new_id] {
+        must("metadata/prune cleanup", "clear", store.clear(wf)).await;
     }
 
     for workflow_id in &ids {

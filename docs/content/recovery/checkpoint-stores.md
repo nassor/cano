@@ -273,6 +273,7 @@ CREATE TABLE IF NOT EXISTS "cano_checkpoints" (
     task_id          text        NOT NULL,
     output_blob      bytea,
     write_id         bytea,
+    metadata         bytea,
     PRIMARY KEY (workflow_id, sequence)
 );
 ```
@@ -280,11 +281,16 @@ CREATE TABLE IF NOT EXISTS "cano_checkpoints" (
 <p>
 The primary key is the only index. It rejects a duplicate sequence, and <code>load_run</code> and
 <code>clear</code> each read one range of it, so no statement the store runs scans the whole table.
-<code>output_blob</code> holds the row's bytes exactly as written, and <code>write_id</code> stores a
-per-append 16-byte token so retried appends after a lost ACK match only their own write.
+<code>output_blob</code> holds the row's bytes exactly as written, <code>write_id</code> stores a
+per-append 16-byte token so retried appends after a lost ACK match only their own write, and
+<code>metadata</code> stores optional JSON key-value metadata.
 <code>kind</code> stores <code>StateEntry</code> as 0, <code>CompensationCompletion</code> as 1,
-<code>StepCursor</code> as 2, <code>Suspended</code> as 3 and <code>ResumeInput</code> as 4.
-<code>created_at</code> is for operators and is not indexed.
+<code>StepCursor</code> as 2, <code>Suspended</code> as 3, <code>ResumeInput</code> as 4,
+<code>StateSnapshot</code> as 5, <code>TimerDeadline</code> as 6,
+<code>CompensationStarted</code> as 7 and <code>Compensated</code> as 8.
+<code>created_at</code> is for operators and is not indexed. All built-in stores also implement
+optional <code>prune_older_than(cutoff_ms)</code> to delete runs whose latest timestamp is older
+than the cutoff.
 </p>
 <hr class="section-divider">
 

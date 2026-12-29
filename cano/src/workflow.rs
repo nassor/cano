@@ -232,6 +232,7 @@ pub struct RunOptions {
     pub(crate) token: Option<CancellationToken>,
     pub(crate) total_timeout: Option<Duration>,
     pub(crate) base_lifecycle: Option<bool>,
+    pub(crate) metadata: std::collections::BTreeMap<String, String>,
 }
 
 impl RunOptions {
@@ -276,6 +277,13 @@ impl RunOptions {
     /// and `true` otherwise.
     pub fn with_base_lifecycle(mut self, run: bool) -> Self {
         self.base_lifecycle = Some(run);
+        self
+    }
+
+    /// Attach a metadata key-value pair for this run (merged on top of
+    /// [`Workflow::with_checkpoint_metadata`]).
+    pub fn with_metadata(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.metadata.insert(key.into(), value.into());
         self
     }
 }
@@ -336,6 +344,11 @@ where
     /// [`resume_from`](Self::resume_from) replays a run. Defaults to `0`; set via
     /// [`with_workflow_version`](Self::with_workflow_version).
     workflow_version: u32,
+    /// Metadata stamped onto every [`CheckpointRow`] and exposed via [`RunContext::metadata`].
+    checkpoint_metadata: std::collections::BTreeMap<String, String>,
+    /// When `true`, completed runs keep their checkpoint rows instead of clearing them,
+    /// so `inspect_run` / `list_runs` report `RunStatus::Completed`.
+    retain_completed_checkpoints: bool,
     /// Optional tracing span
     #[cfg(feature = "tracing")]
     tracing_span: Option<Span>,
@@ -361,6 +374,8 @@ where
             checkpoint_store: None,
             workflow_id: None,
             workflow_version: 0,
+            checkpoint_metadata: std::collections::BTreeMap::new(),
+            retain_completed_checkpoints: false,
             #[cfg(feature = "tracing")]
             tracing_span: None,
         }
@@ -759,6 +774,29 @@ where
         self
     }
 
+    /// Attach a metadata key-value pair stamped onto every appended
+    /// [`CheckpointRow`](crate::checkpoint::CheckpointRow) and exposed inside tasks
+    /// via [`RunContext::metadata`](crate::RunContext::metadata).
+    pub fn with_checkpoint_metadata(
+        mut self,
+        key: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Self {
+        self.checkpoint_metadata.insert(key.into(), value.into());
+        self
+    }
+
+    /// Retain checkpoint rows after normal completion instead of clearing them.
+    ///
+    /// When enabled, [`inspect_run`](Self::inspect_run) and [`list_runs`](Self::list_runs)
+    /// report completed runs as [`RunStatus::Completed`](crate::checkpoint::RunStatus::Completed).
+    /// Pair with [`CheckpointStore::prune_older_than`](crate::checkpoint::CheckpointStore::prune_older_than)
+    /// for retention cleanup.
+    pub fn with_retain_completed_checkpoints(mut self, retain: bool) -> Self {
+        self.retain_completed_checkpoints = retain;
+        self
+    }
+
     /// Inspect the persisted checkpoint summary for `workflow_id`.
     ///
     /// Returns `Ok(None)` when no rows exist for `workflow_id`. Runs whose latest
@@ -1047,6 +1085,7 @@ where
             token,
             total_timeout,
             base_lifecycle,
+            metadata,
         } = options;
         let run_base = base_lifecycle.unwrap_or(overlay.is_none());
         let wf_id = workflow_id.or_else(|| self.workflow_id.clone());
@@ -1065,6 +1104,21 @@ where
             self.validate_cached()?;
             self.validate_initial_state(&initial_state)?;
 
+            let with_meta = |base: &Resources| {
+                if metadata.is_empty() {
+                    None
+                } else {
+                    Some(base.with_run_context(Arc::new(
+                        crate::resource::RunContext::with_metadata(
+                            None,
+                            None,
+                            None,
+                            metadata.clone(),
+                        ),
+                    )))
+                }
+            };
+
             match overlay {
                 Some(per_run) => {
                     let effective = Resources::overlay(&self.resources, per_run);
@@ -1074,9 +1128,11 @@ where
                     let setup_res = effective.setup_all().await;
                     let result = match setup_res {
                         Ok(()) => {
+                            let meta_view = with_meta(&effective);
+                            let run_res = meta_view.as_ref().unwrap_or(&effective);
                             let r = self
                                 .run_workflow_with_opts(
-                                    &effective,
+                                    run_res,
                                     initial_state,
                                     wf_id,
                                     token.as_ref(),
@@ -1102,10 +1158,12 @@ where
                     }
                 }
                 None => {
+                    let meta_view = with_meta(&self.resources);
+                    let run_res = meta_view.as_ref().unwrap_or(&self.resources);
                     if run_base {
                         self.with_lifecycle(|| {
                             self.run_workflow_with_opts(
-                                &self.resources,
+                                run_res,
                                 initial_state,
                                 wf_id,
                                 token.as_ref(),
@@ -1115,7 +1173,7 @@ where
                         .await
                     } else {
                         self.run_workflow_with_opts(
-                            &self.resources,
+                            run_res,
                             initial_state,
                             wf_id,
                             token.as_ref(),
@@ -1495,6 +1553,8 @@ where
             checkpoint_store: self.checkpoint_store.clone(),
             workflow_id: self.workflow_id.clone(),
             workflow_version: self.workflow_version,
+            checkpoint_metadata: self.checkpoint_metadata.clone(),
+            retain_completed_checkpoints: self.retain_completed_checkpoints,
             #[cfg(feature = "tracing")]
             tracing_span: self.tracing_span.clone(),
         }

@@ -263,6 +263,15 @@ impl PostgresStore {
         let write_id_slice: &[u8] = write_id;
         let prior_sent = sent.swap(true, std::sync::atomic::Ordering::Relaxed);
         let created_at_ms = i64::try_from(row.created_at_ms).unwrap_or(i64::MAX);
+        let metadata_bytes: Option<Vec<u8>> = if row.metadata.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_vec(&row.metadata).map_err(|e| {
+                Failure::fatal(CanoError::checkpoint_store(format!(
+                    "postgres append: encode metadata: {e}"
+                )))
+            })?)
+        };
         let inserted = client
             .execute(
                 &insert,
@@ -276,6 +285,7 @@ impl PostgresStore {
                     &row.output_blob.as_deref(),
                     &write_id_slice,
                     &created_at_ms,
+                    &metadata_bytes.as_deref(),
                 ],
             )
             .await
@@ -489,6 +499,38 @@ impl CheckpointStore for PostgresStore {
             )
         })
         .await
+    }
+
+    async fn prune_older_than(&self, cutoff_ms: u64) -> Result<u64, CanoError> {
+        retry::run(&self.retry, |_| {
+            retry::bounded(
+                "postgres prune_older_than",
+                self.operation_timeout,
+                self.prune_once(cutoff_ms),
+            )
+        })
+        .await
+    }
+}
+
+impl PostgresStore {
+    async fn prune_once(&self, cutoff_ms: u64) -> Result<u64, Failure> {
+        let client = Checkout::get(&self.pool, "prune_older_than").await?;
+        let cutoff = i64::try_from(cutoff_ms).unwrap_or(i64::MAX);
+        let result = async {
+            let stmt = client.prepare_cached(&self.sql.prune_older_than).await?;
+            client.query_one(&stmt, &[&cutoff]).await
+        }
+        .await
+        .map_err(|e| statement_failure("prune_older_than", &e));
+        client.finish(&result);
+        let row = result?;
+        let count: i64 = row.try_get(0).map_err(|e| {
+            Failure::fatal(CanoError::checkpoint_store(format!(
+                "postgres prune_older_than: {e}"
+            )))
+        })?;
+        Ok(u64::try_from(count).unwrap_or(0))
     }
 }
 
@@ -972,9 +1014,11 @@ fn create_table_sql(table: &str) -> String {
     task_id          text        NOT NULL,
     output_blob      bytea,
     write_id         bytea,
+    metadata         bytea,
     PRIMARY KEY (workflow_id, sequence)
 );
-ALTER TABLE {table} ADD COLUMN IF NOT EXISTS write_id bytea;"
+ALTER TABLE {table} ADD COLUMN IF NOT EXISTS write_id bytea;
+ALTER TABLE {table} ADD COLUMN IF NOT EXISTS metadata bytea;"
     )
 }
 
@@ -999,18 +1043,19 @@ struct Statements {
     select_row: String,
     delete: String,
     list_runs: String,
+    prune_older_than: String,
 }
 
 impl Statements {
     fn new(table: String) -> Self {
         Self {
             insert: format!(
-                "INSERT INTO {table} (workflow_id, sequence, state, task_id, kind, workflow_version, output_blob, write_id, created_at) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CASE WHEN $9::bigint > 0 THEN to_timestamp($9::bigint / 1000.0) ELSE now() END) \
+                "INSERT INTO {table} (workflow_id, sequence, state, task_id, kind, workflow_version, output_blob, write_id, created_at, metadata) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CASE WHEN $9::bigint > 0 THEN to_timestamp($9::bigint / 1000.0) ELSE now() END, $10) \
                  ON CONFLICT (workflow_id, sequence) DO NOTHING"
             ),
             select_run: format!(
-                "SELECT sequence, state, task_id, kind, workflow_version, output_blob, (EXTRACT(EPOCH FROM created_at) * 1000)::bigint \
+                "SELECT sequence, state, task_id, kind, workflow_version, output_blob, (EXTRACT(EPOCH FROM created_at) * 1000)::bigint, metadata \
                  FROM {table} WHERE workflow_id = $1 ORDER BY sequence"
             ),
             select_row: format!(
@@ -1033,6 +1078,18 @@ impl Statements {
                  FROM agg JOIN {table} t \
                    ON t.workflow_id = agg.workflow_id AND t.sequence = agg.last_seq \
                  ORDER BY t.workflow_id"
+            ),
+            prune_older_than: format!(
+                "WITH doomed AS ( \
+                    SELECT workflow_id FROM {table} \
+                    GROUP BY workflow_id \
+                    HAVING (EXTRACT(EPOCH FROM MAX(created_at)) * 1000)::bigint < $1::bigint \
+                 ), deleted AS ( \
+                    DELETE FROM {table} USING doomed \
+                    WHERE {table}.workflow_id = doomed.workflow_id \
+                    RETURNING {table}.workflow_id \
+                 ) \
+                 SELECT COUNT(DISTINCT workflow_id)::bigint FROM deleted"
             ),
             table,
         }
@@ -1240,6 +1297,13 @@ fn decode_row(workflow_id: &str, stored: &tokio_postgres::Row) -> Result<Checkpo
         .ok()
         .and_then(|ms| u64::try_from(ms).ok())
         .unwrap_or(0);
+    let metadata_blob: Option<&[u8]> = stored.try_get(7).ok().flatten();
+    let metadata = match metadata_blob {
+        Some(bytes) if !bytes.is_empty() => {
+            serde_json::from_slice(bytes).map_err(|e| invalid(&e))?
+        }
+        _ => std::collections::BTreeMap::new(),
+    };
     Ok(CheckpointRow {
         sequence,
         state,
@@ -1248,6 +1312,7 @@ fn decode_row(workflow_id: &str, stored: &tokio_postgres::Row) -> Result<Checkpo
         kind,
         workflow_version,
         created_at_ms,
+        metadata,
     })
 }
 

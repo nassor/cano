@@ -44,10 +44,16 @@ pub(crate) const CHECKPOINT_STORE: StoreTraitSpec = StoreTraitSpec {
             "clear(&self, workflow_id: &str) -> Result<(), CanoError>",
         ),
     ],
-    optional: &[(
-        "list_runs",
-        "list_runs(&self, filter: &RunFilter) -> Result<Vec<RunSummary>, CanoError>",
-    )],
+    optional: &[
+        (
+            "list_runs",
+            "list_runs(&self, filter: &RunFilter) -> Result<Vec<RunSummary>, CanoError>",
+        ),
+        (
+            "prune_older_than",
+            "prune_older_than(&self, cutoff_ms: u64) -> Result<u64, CanoError>",
+        ),
+    ],
 };
 
 pub(crate) const SCHEDULER_STORE: StoreTraitSpec = StoreTraitSpec {

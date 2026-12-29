@@ -66,6 +66,22 @@ impl MemStore {
         }
         Ok(results)
     }
+
+    async fn prune_older_than(&self, cutoff_ms: u64) -> Result<u64, CanoError> {
+        let mut runs = self.0.lock();
+        let doomed: Vec<String> = runs
+            .iter()
+            .filter_map(|(id, rows)| {
+                let summary = RunSummary::from_rows(id.clone(), rows)?;
+                (summary.updated_at_ms < cutoff_ms).then_some(id.clone())
+            })
+            .collect();
+        let count = doomed.len() as u64;
+        for id in doomed {
+            runs.remove(&id);
+        }
+        Ok(count)
+    }
 }
 
 impl MemStore {

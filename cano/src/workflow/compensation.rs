@@ -912,6 +912,7 @@ where
             token,
             total_timeout,
             base_lifecycle,
+            metadata,
             ..
         } = options;
         let run_base = base_lifecycle.unwrap_or(overlay.is_none());
@@ -941,9 +942,20 @@ where
                     }
                     let result = match effective.setup_all().await {
                         Ok(()) => {
+                            let meta_view = (!metadata.is_empty()).then(|| {
+                                effective.with_run_context(Arc::new(
+                                    crate::resource::RunContext::with_metadata(
+                                        None,
+                                        None,
+                                        None,
+                                        metadata.clone(),
+                                    ),
+                                ))
+                            });
+                            let run_res = meta_view.as_ref().unwrap_or(&effective);
                             let r = self
                                 .execute_resume_inner_with(
-                                    &effective,
+                                    run_res,
                                     workflow_id,
                                     store,
                                     None,
@@ -970,10 +982,21 @@ where
                     }
                 }
                 None => {
+                    let meta_view = (!metadata.is_empty()).then(|| {
+                        self.resources.with_run_context(Arc::new(
+                            crate::resource::RunContext::with_metadata(
+                                None,
+                                None,
+                                None,
+                                metadata.clone(),
+                            ),
+                        ))
+                    });
+                    let run_res = meta_view.as_ref().unwrap_or(&self.resources);
                     if run_base {
                         self.with_lifecycle(|| {
                             self.execute_resume_inner_with(
-                                &self.resources,
+                                run_res,
                                 workflow_id,
                                 store,
                                 None,
@@ -984,7 +1007,7 @@ where
                         .await
                     } else {
                         self.execute_resume_inner_with(
-                            &self.resources,
+                            run_res,
                             workflow_id,
                             store,
                             None,
@@ -1154,7 +1177,9 @@ where
                 let label = format!("{resume_state:?}");
                 notify_observers(&self.observers, |o| o.on_state_enter(&label));
             }
-            self.clear_checkpoint_log(Some(&workflow_id)).await;
+            if !self.retain_completed_checkpoints {
+                self.clear_checkpoint_log(Some(&workflow_id)).await;
+            }
             let result = Ok(resume_state);
             self.record_run_outcome(&result, started);
             return result;

@@ -97,6 +97,23 @@ impl MapStore {
         }
         Ok(results)
     }
+
+    /// Delete every stored run whose latest timestamp is strictly older than `cutoff_ms`.
+    async fn prune_older_than(&self, cutoff_ms: u64) -> Result<u64, CanoError> {
+        let mut map = self.0.lock().expect("MapStore mutex poisoned");
+        let doomed: Vec<String> = map
+            .iter()
+            .filter_map(|(id, rows)| {
+                let summary = RunSummary::from_rows(id.clone(), rows)?;
+                (summary.updated_at_ms < cutoff_ms).then_some(id.clone())
+            })
+            .collect();
+        let count = doomed.len() as u64;
+        for id in doomed {
+            map.remove(&id);
+        }
+        Ok(count)
+    }
 }
 
 // ---------------------------------------------------------------------------

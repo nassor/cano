@@ -81,6 +81,8 @@
 //! # }
 //! ```
 
+use std::collections::BTreeMap;
+
 use crate::error::CanoError;
 use cano_macros::checkpoint_store;
 
@@ -146,6 +148,10 @@ pub struct CheckpointRow {
     /// Defaults to `0` when decoding older rows that predate this field.
     #[serde(default)]
     pub created_at_ms: u64,
+    /// Arbitrary string key-value metadata propagated from workflow/run configuration
+    /// (for example trace IDs, tenant IDs, or correlation tags).
+    #[serde(default)]
+    pub metadata: BTreeMap<String, String>,
 }
 
 impl CheckpointRow {
@@ -159,6 +165,7 @@ impl CheckpointRow {
             kind: RowKind::StateEntry,
             workflow_version: 0,
             created_at_ms: crate::rt::unix_millis_now(),
+            metadata: BTreeMap::new(),
         }
     }
 
@@ -265,6 +272,18 @@ impl CheckpointRow {
     /// Override the row's Unix epoch timestamp in milliseconds.
     pub fn with_created_at_ms(mut self, created_at_ms: u64) -> Self {
         self.created_at_ms = created_at_ms;
+        self
+    }
+
+    /// Attach a metadata key-value pair to this row.
+    pub fn with_metadata(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.metadata.insert(key.into(), value.into());
+        self
+    }
+
+    /// Merge all entries from `metadata` into this row's metadata map.
+    pub fn with_metadata_map(mut self, metadata: BTreeMap<String, String>) -> Self {
+        self.metadata.extend(metadata);
         self
     }
 }
@@ -469,6 +488,17 @@ pub trait CheckpointStore: Send + Sync + 'static {
     async fn list_runs(&self, _filter: &RunFilter) -> Result<Vec<RunSummary>, CanoError> {
         Err(CanoError::checkpoint_store(
             "list_runs is not implemented by this CheckpointStore",
+        ))
+    }
+
+    /// Delete every stored run whose latest row timestamp is strictly older than
+    /// `cutoff_ms` (Unix epoch milliseconds). Returns the number of pruned runs.
+    ///
+    /// Backends that do not override this method return a `CanoError::CheckpointStore`
+    /// explaining that `prune_older_than` is unsupported.
+    async fn prune_older_than(&self, _cutoff_ms: u64) -> Result<u64, CanoError> {
+        Err(CanoError::checkpoint_store(
+            "prune_older_than is not implemented by this CheckpointStore",
         ))
     }
 }

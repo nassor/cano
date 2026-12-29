@@ -317,13 +317,15 @@ pub struct RunContext {
     token: Option<CancellationToken>,
     attempt: Arc<AtomicU32>,
     deadline: Option<Instant>,
+    metadata: std::collections::BTreeMap<String, String>,
 }
 
 impl RunContext {
-    pub(crate) fn new(
+    pub(crate) fn with_metadata(
         workflow_id: Option<Arc<str>>,
         token: Option<CancellationToken>,
         total_budget: Option<(Instant, Duration)>,
+        metadata: std::collections::BTreeMap<String, String>,
     ) -> Self {
         let deadline = total_budget.and_then(|(start, limit)| start.checked_add(limit));
         Self {
@@ -331,6 +333,7 @@ impl RunContext {
             token,
             attempt: Arc::new(AtomicU32::new(1)),
             deadline,
+            metadata,
         }
     }
 
@@ -368,6 +371,12 @@ impl RunContext {
             .map(|d| d.saturating_duration_since(Instant::now()))
     }
 
+    /// Arbitrary metadata propagated from the workflow and [`RunOptions`](crate::RunOptions).
+    #[inline]
+    pub fn metadata(&self) -> &std::collections::BTreeMap<String, String> {
+        &self.metadata
+    }
+
     #[inline]
     pub(crate) fn attempt_counter(&self) -> &AtomicU32 {
         &self.attempt
@@ -380,6 +389,7 @@ impl RunContext {
             token: self.token.clone(),
             attempt: Arc::new(AtomicU32::new(1)),
             deadline: self.deadline,
+            metadata: self.metadata.clone(),
         }
     }
 }
@@ -498,6 +508,12 @@ impl Resources {
     #[inline]
     pub fn attempt(&self) -> u32 {
         self.run_context.as_deref().map_or(1, RunContext::attempt)
+    }
+
+    /// Convenience shortcut for `res.run_context().map(RunContext::metadata)`.
+    #[inline]
+    pub fn metadata(&self) -> Option<&std::collections::BTreeMap<String, String>> {
+        self.run_context.as_deref().map(RunContext::metadata)
     }
 
     #[inline]

@@ -4,6 +4,14 @@
 
 ### Added
 
+- **Breaking:** `CheckpointRow` now includes `metadata: BTreeMap<String, String>`
+  (with `with_metadata` / `with_metadata_map` builders; `store::codec` writes `ROW_TAG_V5`/`V6`
+  while decoding legacy untagged and `V1`..`V4` rows; `PostgresStore` adds a nullable `metadata`
+  column). Propagated via `Workflow::with_checkpoint_metadata`, `RunOptions::with_metadata`, and
+  `RunContext::metadata()` / `Resources::metadata()`. Added
+  `Workflow::with_retain_completed_checkpoints(bool)` and optional
+  `CheckpointStore::prune_older_than(cutoff_ms)` (implemented across `RedbStore`, `PostgresStore`,
+  `NatsStore`, and `InMemoryCheckpointStore`).
 - Scheduler enhancements (`scheduler` feature): timezone-aware `cron_tz`, one-shot `once_at`,
   `Status::Paused` / `pause_flow` / `resume_flow`, `trigger_with(id, RunOptions)`, cluster-wide
   `cancel_flow_cluster`, and dynamic `add_every` / `add_cron` / `add_cron_tz` / `add_manual` /

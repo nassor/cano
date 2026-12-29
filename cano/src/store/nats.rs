@@ -718,6 +718,18 @@ impl CheckpointStore for NatsStore {
         })
         .await
     }
+
+    async fn prune_older_than(&self, cutoff_ms: u64) -> Result<u64, CanoError> {
+        let summaries = self
+            .list_runs(&RunFilter::new().with_older_than_ms(cutoff_ms))
+            .await?;
+        let mut pruned = 0u64;
+        for summary in summaries {
+            self.clear(&summary.workflow_id).await?;
+            pruned += 1;
+        }
+        Ok(pruned)
+    }
 }
 
 #[cfg(feature = "scheduler")]

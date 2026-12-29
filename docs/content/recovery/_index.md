@@ -206,7 +206,10 @@ on the next tick or failover.
 Resource <code>setup</code> and <code>teardown</code> wrap the resumed run as they do in
 <code>orchestrate</code>: setup, rehydration and run, then teardown. The run's own error wins, and a
 teardown error is returned only when the run succeeded. If the last recorded row is an exit state,
-the run had already finished and <code>resume_from</code> returns that state immediately.
+the run had already finished and <code>resume_from</code> returns that state immediately. Call
+<code>Workflow::with_retain_completed_checkpoints(true)</code> to keep completed runs in the store
+(so <code>inspect_run</code> and <code>list_runs</code> report <code>RunStatus::Completed</code>),
+and clean them up later with <code>CheckpointStore::prune_older_than(cutoff_ms)</code>.
 </p>
 
 ```rust

@@ -406,10 +406,15 @@ where
         let mut current_state = initial_state;
         let mut sequence = start_sequence;
         let mut transitions = prior_transition_count;
-        let run_ctx = Arc::new(RunContext::new(
+        let mut effective_metadata = self.checkpoint_metadata.clone();
+        if let Some(extra) = resources.metadata() {
+            effective_metadata.extend(extra.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        let run_ctx = Arc::new(RunContext::with_metadata(
             workflow_id.clone(),
             token.cloned(),
             total_budget,
+            effective_metadata,
         ));
         let run_resources = Arc::new(resources.with_run_context(Arc::clone(&run_ctx)));
         // Path of states entered so far (one push per loop iteration, including
@@ -558,8 +563,11 @@ where
                 };
                 // `state_label` is always `Some` here (checkpoint_store ⇒ label computed).
                 let label = state_label.as_deref().unwrap_or_default();
-                let row = CheckpointRow::new(sequence, label, entry.map_or("", Entry::task_id))
+                let mut row = CheckpointRow::new(sequence, label, entry.map_or("", Entry::task_id))
                     .with_workflow_version(self.workflow_version);
+                if !run_ctx.metadata().is_empty() {
+                    row = row.with_metadata_map(run_ctx.metadata().clone());
+                }
                 if let Err(err) = self
                     .append_row(wf_id, &mut sequence, row, "checkpoint")
                     .await
@@ -579,11 +587,13 @@ where
                 }
             }
 
-            // Reached an exit state — the run succeeded. Clear the log (best-effort) and return.
+            // Reached an exit state — the run succeeded. Clear the log unless retained.
             if has_checkpoint_store && self.exit_states.contains(&current_state) {
                 #[cfg(feature = "tracing")]
                 info!(final_state = ?current_state, "Workflow completed successfully");
-                self.clear_checkpoint_log(workflow_id.as_deref()).await;
+                if !self.retain_completed_checkpoints {
+                    self.clear_checkpoint_log(workflow_id.as_deref()).await;
+                }
                 return Ok(current_state);
             }
 
@@ -1327,6 +1337,12 @@ where
         let Some(store) = &self.checkpoint_store else {
             return Ok(());
         };
+        let mut row = row;
+        if !self.checkpoint_metadata.is_empty() {
+            for (k, v) in &self.checkpoint_metadata {
+                row.metadata.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
         let result = store.append(workflow_id, row).await;
         #[cfg(feature = "metrics")]
         crate::metrics::checkpoint_append(result.is_ok());
@@ -5301,5 +5317,76 @@ mod durable_timer_and_suspend_deadline_tests {
         assert_eq!(err.category(), "timeout");
         assert_eq!(compensated.load(Ordering::SeqCst), 1);
         assert!(store.load_run("expired-saga").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn checkpoint_metadata_retain_completed_and_prune_older_than() {
+        let store = Arc::new(InMemoryCheckpointStore::new());
+        let seen_meta = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
+
+        struct CaptureMeta(Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>);
+        #[crate::task]
+        impl crate::task::Task<TestState> for CaptureMeta {
+            async fn run(&self, res: &Resources) -> Result<TestState, CanoError> {
+                if let Some(m) = res.metadata() {
+                    *self.0.lock().unwrap() = m.clone();
+                }
+                Ok(TestState::Complete)
+            }
+        }
+
+        let wf = Workflow::bare()
+            .register(TestState::Start, CaptureMeta(Arc::clone(&seen_meta)))
+            .add_exit_state(TestState::Complete)
+            .with_checkpoint_store(store.clone())
+            .with_checkpoint_metadata("service", "billing")
+            .with_checkpoint_metadata("env", "prod")
+            .with_retain_completed_checkpoints(true);
+
+        let opts = crate::RunOptions::new()
+            .with_workflow_id("retained-run")
+            .with_metadata("env", "staging")
+            .with_metadata("trace_id", "tr-42");
+
+        assert_eq!(
+            wf.orchestrate_with(TestState::Start, opts).await.unwrap(),
+            TestState::Complete
+        );
+
+        let captured = seen_meta.lock().unwrap().clone();
+        assert_eq!(captured.get("service").map(String::as_str), Some("billing"));
+        assert_eq!(captured.get("env").map(String::as_str), Some("staging"));
+        assert_eq!(captured.get("trace_id").map(String::as_str), Some("tr-42"));
+
+        let summary = wf.inspect_run("retained-run").await.unwrap().unwrap();
+        assert_eq!(summary.status, crate::checkpoint::RunStatus::Completed);
+
+        let rows = store.load_run("retained-run").await.unwrap();
+        assert!(!rows.is_empty());
+        assert_eq!(
+            rows[0].metadata.get("service").map(String::as_str),
+            Some("billing")
+        );
+        assert_eq!(
+            rows[0].metadata.get("env").map(String::as_str),
+            Some("staging")
+        );
+        assert_eq!(
+            rows[0].metadata.get("trace_id").map(String::as_str),
+            Some("tr-42")
+        );
+
+        // Seed an older completed run and prune it without affecting the newer retained run.
+        store
+            .append(
+                "old-run",
+                CheckpointRow::new(0, "Complete", "").with_created_at_ms(1_000),
+            )
+            .await
+            .unwrap();
+        let pruned = store.prune_older_than(10_000).await.unwrap();
+        assert_eq!(pruned, 1);
+        assert!(store.load_run("old-run").await.unwrap().is_empty());
+        assert!(!store.load_run("retained-run").await.unwrap().is_empty());
     }
 }

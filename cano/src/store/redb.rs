@@ -140,6 +140,7 @@ fn stored_to_row(
         kind,
         workflow_version,
         created_at_ms: 0,
+        metadata: std::collections::BTreeMap::new(),
     }
 }
 
@@ -567,6 +568,40 @@ impl CheckpointStore for RedbStore {
         })
         .await
         .map_err(|e| CanoError::CheckpointStore(format!("checkpoint list_runs task panicked: {e}")))?
+    }
+
+    async fn prune_older_than(&self, cutoff_ms: u64) -> Result<u64, CanoError> {
+        let summaries = self
+            .list_runs(&RunFilter::new().with_older_than_ms(cutoff_ms))
+            .await?;
+        if summaries.is_empty() {
+            return Ok(0);
+        }
+        let ids: Vec<String> = summaries.into_iter().map(|s| s.workflow_id).collect();
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || -> Result<u64, CanoError> {
+            let tx = db.begin_write().map_err(redb_err)?;
+            let mut pruned = 0u64;
+            {
+                let mut table = tx.open_table(CHECKPOINTS).map_err(redb_err)?;
+                for wf_id in &ids {
+                    let mut removed = false;
+                    table
+                        .retain_in(workflow_range(wf_id), |_, _| {
+                            removed = true;
+                            false
+                        })
+                        .map_err(redb_err)?;
+                    if removed {
+                        pruned += 1;
+                    }
+                }
+            }
+            tx.commit().map_err(redb_err)?;
+            Ok(pruned)
+        })
+        .await
+        .map_err(|e| CanoError::CheckpointStore(format!("checkpoint prune task panicked: {e}")))?
     }
 }
 
