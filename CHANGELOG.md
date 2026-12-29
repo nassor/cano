@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added
+
+- `CanoError::Permanent(Box<CanoError>)`, `CanoError::permanent`, `CanoError::is_permanent`, and
+  `CanoError::retry_after` for classifying non-retryable errors and inspecting rate-limit delays.
+- `TaskConfig::with_retry_if` predicate and `TaskConfig::with_respect_retry_after` (defaults to
+  `true`) on task retry loops; `BatchTask` per-item retries also short-circuit on
+  `CanoError::Permanent` and honor `retry_after`.
+
 ### Changed
 
 - **Performance (no API changes):**

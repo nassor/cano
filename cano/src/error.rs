@@ -341,6 +341,13 @@ pub enum CanoError {
         output_blob: Vec<u8>,
     },
 
+    /// A non-retryable failure wrapped to short-circuit task and batch retry loops.
+    ///
+    /// Constructed via [`CanoError::permanent`], which avoids double-wrapping an
+    /// existing `Permanent` error. Retry loops return this error immediately on
+    /// the first attempt without sleeping or wrapping in [`CanoError::RetryExhausted`].
+    Permanent(Box<CanoError>),
+
     /// A task failure annotated with the FSM state, attempt number, and
     /// transition path that produced it.
     ///
@@ -516,6 +523,33 @@ impl CanoError {
         }
     }
 
+    /// Wrap `source` as a permanent, non-retryable error.
+    ///
+    /// If `source` is already [`CanoError::Permanent`], it is returned unchanged
+    /// so permanent errors never double-wrap.
+    pub fn permanent(source: CanoError) -> Self {
+        match source {
+            CanoError::Permanent(_) => source,
+            other => CanoError::Permanent(Box::new(other)),
+        }
+    }
+
+    /// Whether this error is marked permanent ([`CanoError::Permanent`], possibly
+    /// wrapped in [`CanoError::WithStateContext`]).
+    pub fn is_permanent(&self) -> bool {
+        matches!(self.inner(), CanoError::Permanent(_))
+    }
+
+    /// Return the suggested retry delay when this error is
+    /// [`CanoError::RateLimited`] (possibly wrapped in
+    /// [`CanoError::WithStateContext`]).
+    pub fn retry_after(&self) -> Option<std::time::Duration> {
+        match self.inner() {
+            CanoError::RateLimited { retry_after, .. } => Some(*retry_after),
+            _ => None,
+        }
+    }
+
     /// Annotate a task failure with the FSM state, attempt number, and
     /// transition path that produced it.
     ///
@@ -587,6 +621,7 @@ impl CanoError {
             CanoError::OrphanedCompensation { .. } => {
                 "compensation entry has no registered compensator"
             }
+            CanoError::Permanent(source) => source.message(),
             CanoError::WithStateContext { source, .. } => source.message(),
         }
     }
@@ -600,6 +635,7 @@ impl CanoError {
     pub fn category(&self) -> &'static str {
         match self {
             CanoError::WithStateContext { source, .. } => source.category(),
+            CanoError::Permanent(source) => source.category(),
             other => other.outer_category(),
         }
     }
@@ -671,6 +707,7 @@ impl CanoError {
             CanoError::ResourceDuplicateKey(_) => "resource_duplicate_key",
             CanoError::WorkflowVersionMismatch { .. } => "workflow_version_mismatch",
             CanoError::OrphanedCompensation { .. } => "orphaned_compensation",
+            CanoError::Permanent(_) => "permanent",
             CanoError::WithStateContext { .. } => "with_state_context",
         }
     }
@@ -729,6 +766,7 @@ impl std::fmt::Display for CanoError {
                 "No compensator registered for task {task_id:?} — output_blob ({} bytes) was kept for manual recovery",
                 output_blob.len()
             ),
+            CanoError::Permanent(source) => write!(f, "Permanent error: {source}"),
             CanoError::WithStateContext {
                 state,
                 attempt,
@@ -753,7 +791,8 @@ impl std::error::Error for CanoError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             CanoError::WithStateContext { source, .. }
-            | CanoError::RetryExhausted { source, .. } => {
+            | CanoError::RetryExhausted { source, .. }
+            | CanoError::Permanent(source) => {
                 Some(source.as_ref() as &(dyn std::error::Error + 'static))
             }
             _ => None,
@@ -1277,5 +1316,39 @@ mod tests {
         // Distinct from same-category string variant.
         let attempt_timeout = CanoError::timeout("workflow total timeout exceeded");
         assert_ne!(a, attempt_timeout);
+    }
+
+    #[test]
+    fn test_permanent_error_helpers_and_no_double_wrap() {
+        use std::error::Error;
+        let inner = CanoError::task_execution("bad request");
+        let perm = CanoError::permanent(inner.clone());
+        assert!(perm.is_permanent());
+        assert_eq!(perm.outer_category(), "permanent");
+        assert_eq!(perm.category(), "task_execution");
+        assert_eq!(perm.message(), "bad request");
+        assert!(perm.to_string().contains("Permanent error:"));
+        assert!(perm.source().is_some());
+
+        // No double-wrapping.
+        let perm2 = CanoError::permanent(perm.clone());
+        assert_eq!(perm, perm2);
+
+        // Unwraps WithStateContext.
+        let wrapped = CanoError::with_state_context("Fetch", 1, vec!["Fetch".into()], perm.clone());
+        assert!(wrapped.is_permanent());
+        assert_eq!(wrapped.category(), "task_execution");
+    }
+
+    #[test]
+    fn test_retry_after_helper() {
+        use std::time::Duration;
+        let rl = CanoError::rate_limited("api", Duration::from_millis(250));
+        assert_eq!(rl.retry_after(), Some(Duration::from_millis(250)));
+
+        let wrapped = CanoError::with_state_context("Call", 1, vec!["Call".into()], rl);
+        assert_eq!(wrapped.retry_after(), Some(Duration::from_millis(250)));
+
+        assert_eq!(CanoError::task_execution("boom").retry_after(), None);
     }
 }

@@ -434,7 +434,14 @@ where
         |_attempt: usize| async move {
             match b.process_item(item).await {
                 Ok(output) => RetryStep::Done(Ok(output)),
-                Err(e) => RetryStep::Retry(e),
+                Err(e) if e.is_permanent() => RetryStep::Done(Err(e)),
+                Err(e) => {
+                    let delay_override = e.retry_after();
+                    RetryStep::Retry {
+                        error: e,
+                        delay_override,
+                    }
+                }
             }
         },
         |_| {},
@@ -987,5 +994,56 @@ mod metrics_tests {
             None,
             "batch_items must not be emitted when load fails"
         );
+    }
+}
+
+#[cfg(all(test, feature = "runtime-tokio"))]
+mod error_classification_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    enum St {
+        Done,
+    }
+
+    struct PermItemBatch(Arc<AtomicUsize>);
+
+    #[crate::task::batch]
+    impl BatchTask<St> for PermItemBatch {
+        type Item = u32;
+        type ItemOutput = u32;
+
+        fn item_retry(&self) -> RetryMode {
+            RetryMode::fixed(3, Duration::from_millis(50))
+        }
+
+        async fn load(&self, _res: &Resources) -> Result<Vec<Self::Item>, CanoError> {
+            Ok(vec![1])
+        }
+
+        async fn process_item(&self, _item: &Self::Item) -> Result<Self::ItemOutput, CanoError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(CanoError::permanent(CanoError::task_execution("bad item")))
+        }
+
+        async fn finish(
+            &self,
+            _res: &Resources,
+            outputs: Vec<Result<Self::ItemOutput, CanoError>>,
+        ) -> Result<St, CanoError> {
+            assert!(outputs[0].as_ref().unwrap_err().is_permanent());
+            Ok(St::Done)
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_item_permanent_error_short_circuits_retries() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let res = run_batch(&PermItemBatch(Arc::clone(&calls)), &Resources::new()).await;
+        assert_eq!(res.unwrap(), St::Done);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

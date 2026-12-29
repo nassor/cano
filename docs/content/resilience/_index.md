@@ -57,7 +57,11 @@ whose <code>retry_mode</code> drives the retry loop. The default is no retries:
 </p>
 <p>
 When every attempt fails, the loop returns <code>CanoError::RetryExhausted</code> wrapping the last
-error. A task with a single attempt returns its raw error.
+error. A task with a single attempt returns its raw error. Errors wrapped with
+<code>CanoError::permanent</code> or rejected by <code>TaskConfig::with_retry_if</code> stop
+immediately without sleeping or wrapping in <code>RetryExhausted</code>. Retrying a
+<code>CanoError::RateLimited</code> sleeps for its <code>retry_after</code> duration when
+<code>respect_retry_after</code> is enabled (the default).
 </p>
 
 ```rust
