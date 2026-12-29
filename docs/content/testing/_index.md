@@ -441,6 +441,25 @@ Three additional helpers cover fault injection and stubbing without custom boile
 <code>RecordingObserver</code> also exports recorded state transitions with <code>to_mermaid()</code> and <code>to_dot()</code>.
 </p>
 
+```rust
+use cano::testing::{FailNTimesTask, FailingCheckpointStore, RecordingObserver, StubTask};
+use std::sync::Arc;
+
+let store = Arc::new(FailingCheckpointStore::new());
+store.fail_after_appends(2, "disk full");
+
+let observer = Arc::new(RecordingObserver::new());
+let workflow = Workflow::bare()
+    .register(S::Start, FailNTimesTask::new(1, S::Check))
+    .register(S::Check, StubTask::ok(S::Done))
+    .add_exit_state(S::Done)
+    .with_observer(observer.clone())
+    .with_checkpoint_store(store);
+
+let mermaid = observer.to_mermaid();
+let dot = observer.to_dot();
+```
+
 <h2 id="assert-compensation"><a href="#assert-compensation" class="anchor-link" aria-hidden="true">#</a>assert_compensation_ran</h2>
 <div class="meta-tags">
 <span class="meta-tag">since 0.15.0</span>

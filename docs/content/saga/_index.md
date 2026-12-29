@@ -71,6 +71,11 @@ impl ReserveInventory {
     // Output must be Serialize + DeserializeOwned; persisted when a CheckpointStore is attached.
     type Output = Reservation;
 
+    fn compensate_config(&self) -> TaskConfig {
+        // Opt into retries for compensate() (defaults to TaskConfig::new(), no retries).
+        TaskConfig::new().with_exponential_retry(3)
+    }
+
     async fn run(&self, _res: &Resources) -> Result<(Step, Reservation), CanoError> {
         // Commit the reservation right before returning Ok so failures never leak.
         Ok((Step::Ship, Reservation { sku: "WIDGET-7".into(), qty: 3 }))
@@ -103,7 +108,8 @@ override <code>name()</code> on one of them. <code>Output</code> can be <code>()
 task needs no data to undo itself. With a checkpoint store attached, the drain appends
 <code>RowKind::CompensationStarted</code> before starting rollback and
 <code>RowKind::Compensated</code> after each clean compensation, so <code>resume_from</code>
-finishes only the remaining uncompensated entries and <code>RunSummary</code> reports
+finishes only the remaining uncompensated entries (returning the original error message as
+<code>CanoError::Workflow</code> once rollback drains cleanly) and <code>RunSummary</code> reports
 <code>RunStatus::Compensating</code> while rollback is unfinished.
 </p>
 

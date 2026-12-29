@@ -200,13 +200,18 @@ on the next tick or failover.
 <li><code>StateEntry</code> rows drive the state replay. The engine takes the highest-sequence row, maps its label back to a state and re-enters the FSM loop there, continuing the same sequence.</li>
 <li><code>CompensationCompletion</code> rows rebuild the <a href="../saga/">compensation stack</a> in sequence order, so a failure after the resume point can still roll back work an earlier process did. If the last row is itself a completion row, it is skipped: that state re-runs and pushes its entry again, and keeping both would compensate it twice.</li>
 <li><code>StepCursor</code> rows feed a resumed <a href="../stepped-task/">SteppedTask</a> or <a href="../stream-task/">StreamTask</a>. The latest cursor for the resumed state goes to the first <code>step</code> call, or to <code>open</code> for a stream, instead of <code>None</code>.</li>
+<li><code>StateSnapshot</code> rows restore the latest JSON snapshot of a <a href="../blackboard/"><code>DurableBlackboard</code></a> before the resumed state runs.</li>
+<li><code>TimerDeadline</code> rows let a resumed <a href="../timer-task/"><code>TimerTask</code></a> skip <code>wait()</code> and sleep only the remaining wall-clock time (or fire immediately if the deadline already passed).</li>
+<li><code>CompensationStarted</code> and <code>Compensated</code> rows track durable saga rollback progress, so <code>resume_from</code> finishes only the remaining uncompensated entries and returns the original error message as <code>CanoError::Workflow</code> when rollback drains cleanly.</li>
 <li>A last row of <code>Suspended</code> marks a parked run. <code>resume_from</code> returns the parked state and runs nothing, and <code>resume_with</code> records the input and continues. A last row of <code>ResumeInput</code> means <code>resume</code> did not finish, so <code>resume_from</code> delivers the stored input again. Neither kind changes the <a href="../saga/">compensation stack</a> rebuild.</li>
 </ul>
 <p>
 Resource <code>setup</code> and <code>teardown</code> wrap the resumed run as they do in
 <code>orchestrate</code>: setup, rehydration and run, then teardown. The run's own error wins, and a
 teardown error is returned only when the run succeeded. If the last recorded row is an exit state,
-the run had already finished and <code>resume_from</code> returns that state immediately. Call
+the run had already finished and <code>resume_from</code> returns that state immediately. Attach
+shared tags to every appended row with <code>Workflow::with_checkpoint_metadata</code> (and
+per-run overrides with <code>RunOptions::with_metadata</code>). Call
 <code>Workflow::with_retain_completed_checkpoints(true)</code> to keep completed runs in the store
 (so <code>inspect_run</code> and <code>list_runs</code> report <code>RunStatus::Completed</code>),
 and clean them up later with <code>CheckpointStore::prune_older_than(cutoff_ms)</code>.

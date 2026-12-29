@@ -29,10 +29,16 @@
 //!   state and no store.
 //! - `suspend` and `resume` are at-least-once and must be idempotent: a crash inside either
 //!   re-runs it on the next resume.
-//! - Data needed after the pause lives in a durable store the application owns.
-//!   [`Resources`] are not checkpointed.
-//! - There is no built-in deadline. Deliver one as an ordinary input, for example a
-//!   `Decision::Expired` variant sent by a sweeper job.
+//! - Data needed after the pause lives in a durable store the application owns, or in a
+//!   [`DurableBlackboard`](crate::DurableBlackboard) snapshotted into the checkpoint store.
+//!   Other [`Resources`] are not checkpointed.
+//! - Override [`SuspendTask::deadline`] and [`SuspendTask::on_timeout`] to persist an
+//!   expiration timestamp on the [`RowKind::Suspended`](crate::checkpoint::RowKind::Suspended)
+//!   row and handle expiry through
+//!   [`Workflow::resume_expired`](crate::workflow::Workflow::resume_expired) or
+//!   [`Workflow::sweep_expired`](crate::workflow::Workflow::sweep_expired). External expiry
+//!   inputs delivered through [`Workflow::resume_with`](crate::workflow::Workflow::resume_with)
+//!   remain supported.
 //! - A suspend task has no companion `Task` impl, so it cannot be a
 //!   [`register_split`](crate::workflow::Workflow::register_split) branch.
 //!

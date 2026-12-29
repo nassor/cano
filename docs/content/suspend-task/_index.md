@@ -149,11 +149,20 @@ async fn resume(&self, res: &Resources, input: Self::Input) -> Result<TState, Ca
 <dd>The engine runs <code>suspend</code> next.</dd>
 
 <dt><code>Suspended</code> <small>written after <code>suspend</code> returns <code>Ok</code></small></dt>
-<dd>The run is parked. <code>orchestrate</code> returns <code>Ok(Review)</code>, the log stays and the compensation stack is not drained.</dd>
+<dd>The run is parked. <code>orchestrate</code> returns <code>Ok(Review)</code>, the log stays and the compensation stack is not drained. When <code>deadline()</code> returns <code>Some(duration)</code>, the row stores the expiration epoch timestamp in <code>output_blob</code> via <code>CheckpointRow::suspended_until</code>.</dd>
 
 <dt><code>ResumeInput</code> <small>written by <code>resume_with</code></small></dt>
 <dd>The input, encoded with <code>serde_json</code>. The state is re-entered without a second <code>StateEntry</code> row, <code>resume</code> runs, and the next state's <code>StateEntry</code> row follows.</dd>
 </dl>
+
+<p>
+Two optional methods configure automatic expiration:
+<code>fn deadline(&amp;self, res: &amp;Resources) -&gt; Option&lt;Duration&gt;</code> (default
+<code>None</code>) sets how long the run waits before becoming eligible to expire, and
+<code>async fn on_timeout(&amp;self, res: &amp;Resources) -&gt; Result&lt;TState, CanoError&gt;</code>
+(default returning <code>CanoError::Timeout</code>) chooses the next state when
+<code>Workflow::resume_expired</code> or <code>Workflow::sweep_expired</code> runs.
+</p>
 
 <p>
 <code>fn config(&amp;self) -&gt; TaskConfig</code> defaults to <code>TaskConfig::new()</code>: one
@@ -320,43 +329,60 @@ Notifications need a dedupe key, and state changes need upserts or conditional w
 
 <p>
 <a href="../resources/">Resources</a> are not checkpointed. Data that <code>resume</code> or a later
-state needs after the pause belongs in a durable store that your application owns, such as a database
-row keyed by the workflow id. The checkpoint log holds only the position of the run and the input
-that was delivered.
+state needs after the pause belongs in a durable store that your application owns (such as a database
+row keyed by the workflow id) or in a <a href="../blackboard/#durable-blackboard"><code>DurableBlackboard</code></a>
+snapshotted into the checkpoint store. Otherwise the checkpoint log holds only the position of the
+run, the optional expiration deadline, and the input that was delivered.
 </p>
 
 <!-- Section: deadlines -->
 <hr class="section-divider">
-<h2 id="deadlines"><a href="#deadlines" class="anchor-link" aria-hidden="true">#</a>Deadlines are inputs</h2>
+<h2 id="deadlines"><a href="#deadlines" class="anchor-link" aria-hidden="true">#</a>Deadlines and expiration</h2>
 <p>
-A suspend task has no built-in timeout. To expire a review, add a variant to the input type and let a
-sweeper job deliver it with <code>resume_with</code> once the deadline passes.
+Override <code>deadline()</code> and <code>on_timeout()</code> to attach a built-in expiration
+timestamp to the <code>RowKind::Suspended</code> row. Trigger expiration for one run with
+<code>Workflow::resume_expired(workflow_id)</code>, or scan and expire every overdue run in the
+store with <code>Workflow::sweep_expired()</code>. If <code>on_timeout()</code> returns an
+<code>Err</code> (including the default <code>CanoError::Timeout</code>), any completed saga
+compensations drain before returning that error.
 </p>
 
 <div class="code-block">
-<span class="code-block-label"><span class="label-icon">&#9203;</span> An expiry delivered as an ordinary input</span>
+<span class="code-block-label"><span class="label-icon">&#9203;</span> Built-in deadline with <code>sweep_expired</code></span>
 
 ```rust
-#[derive(Debug, Clone, Serialize, Deserialize)]
-enum Decision {
-    Approve,
-    Reject { reason: String },
-    Expired,
+#[task::suspend(state = Step)]
+impl HumanReview {
+    fn deadline(&self, _res: &Resources) -> Option<std::time::Duration> {
+        Some(std::time::Duration::from_secs(24 * 60 * 60))
+    }
+
+    async fn suspend(&self) -> Result<(), CanoError> {
+        Ok(())
+    }
+
+    async fn resume(&self, decision: Decision) -> Result<Step, CanoError> {
+        Ok(match decision {
+            Decision::Approve => Step::Approved,
+            Decision::Reject => Step::Rejected,
+        })
+    }
+
+    async fn on_timeout(&self, _res: &Resources) -> Result<Step, CanoError> {
+        Ok(Step::Rejected)
+    }
 }
 
-// In resume():
-//   Decision::Expired => Ok(Step::Rejected)
-
-// In a sweeper that runs outside the workflow:
-// for id in overdue_review_ids().await? {
-//     let _ = workflow.resume_with(id, &Decision::Expired).await;
-// }
+// Periodically expire overdue parked runs:
+let results = workflow.sweep_expired().await?;
 ```
 </div>
 
 <p>
-If the reviewer answered first, the sweeper's call fails with "is not suspended" or loses the
-concurrent append, and the run keeps the reviewer's decision.
+You can still model expiry as an ordinary input variant (for example <code>Decision::Expired</code>)
+sent through <code>resume_with</code> when you want custom domain payloads. If the reviewer
+answered first, the sweeper loses the concurrent append or sees "is not suspended", and the run
+keeps the reviewer's decision.
 </p>
 
 <!-- Section: rules review -->

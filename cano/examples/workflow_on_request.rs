@@ -7,8 +7,9 @@
 //!
 //! - **Per-request resource isolation**: Each request gets its own `Blackboard`
 //!   and `Resources` so concurrent requests never interfere with each other.
-//! - **Workflow factory function**: The workflow structure is cheap to build —
-//!   tasks are small `Clone` structs wrapped in `Arc` internally.
+//! - **Shared workflow definition**: Build and validate one `Arc<Workflow>` at
+//!   startup, then invoke `orchestrate_with` per request with a
+//!   `RunOptions::with_resources(...)` overlay.
 //! - **Data flow via Resources**: Request data is inserted into `Resources` before
 //!   orchestration; results are read from the blackboard after it completes.
 //!

@@ -16,9 +16,11 @@
 //!   in place. Reconstructing a run is "load every row for this workflow id, in
 //!   sequence order".
 //! - **Pluggable.** Implement [`CheckpointStore`] over any backend (an embedded
-//!   KV store, a database, an HTTP service). The trait is intentionally tiny:
+//!   KV store, a database, an HTTP service). The trait has three required methods:
 //!   [`append`](CheckpointStore::append), [`load_run`](CheckpointStore::load_run),
-//!   [`clear`](CheckpointStore::clear). With the `testing` feature,
+//!   [`clear`](CheckpointStore::clear), plus two optional methods with default
+//!   unsupported errors: [`list_runs`](CheckpointStore::list_runs) and
+//!   [`prune_older_than`](CheckpointStore::prune_older_than). With the `testing` feature,
 //!   `cano::testing::assert_checkpoint_store_contract` checks an implementation against
 //!   the contract below.
 //! - **Built-in backends** are the stores in [`crate::store`], each behind its own feature:

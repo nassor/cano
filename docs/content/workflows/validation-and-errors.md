@@ -223,6 +223,9 @@ its error is the one returned; a <code>teardown</code> error is returned only wh
 <dt><code>CanoError::Timeout</code></dt>
 <dd>The per-attempt timeout from <code>TaskConfig::with_attempt_timeout()</code> elapsed. Raise it or speed up the task, and add a <code>RetryMode</code> if the delay is transient.</dd>
 
+<dt><code>CanoError::Permanent</code></dt>
+<dd>Marks a non-retryable failure (for example an HTTP 400 or invalid input). Stops the retry loop immediately without consuming remaining attempts. For selective retry rules on other errors, use <code>TaskConfig::with_retry_if</code>; to hint the next wait duration, attach a delay with <code>CanoError::retry_after</code>.</dd>
+
 <dt><code>CanoError::RetryExhausted</code></dt>
 <dd>A task configured with retries (<code>with_fixed_retry</code> or <code>with_exponential_retry</code>) failed every attempt. A task with the default config runs once and returns its own error unchanged. Raise the retry count or fix the transient failure.</dd>
 
