@@ -14,11 +14,12 @@ use futures_util::FutureExt;
 
 use crate::checkpoint::{CheckpointRow, RowKind};
 use crate::error::CanoError;
+use crate::resource::Resources;
 use crate::saga::{CompensationEntry, ErasedCompensatable};
 use crate::task::{ObserverCtx, TaskConfig, run_with_retries_observed};
 use tokio_util::sync::CancellationToken;
 
-use super::{Entry, Workflow, notify_observers, panic_payload_message};
+use super::{Entry, RunOptions, Workflow, notify_observers, panic_payload_message};
 
 #[cfg(feature = "tracing")]
 use tracing::{Instrument, debug, info, info_span};
@@ -650,6 +651,110 @@ where
     /// path between `load_run` and `execute_workflow_from` (e.g. unknown
     /// workflow_id, version mismatch, corrupt log) would leak the
     /// freshly-set-up resources.
+    /// Resume a previously checkpointed run using per-run [`RunOptions`].
+    ///
+    /// Note that `options.workflow_id` is ignored in favor of the explicit `workflow_id`
+    /// parameter.
+    pub async fn resume_from_with(
+        &self,
+        workflow_id: impl Into<Arc<str>>,
+        options: RunOptions,
+    ) -> Result<TState, CanoError> {
+        let workflow_id = workflow_id.into();
+        let RunOptions {
+            resources: overlay,
+            token,
+            total_timeout,
+            base_lifecycle,
+            ..
+        } = options;
+        let run_base = base_lifecycle.unwrap_or(overlay.is_none());
+
+        #[cfg(feature = "tracing")]
+        let workflow_span = self.tracing_span.clone().unwrap_or_else(|| {
+            if tracing::enabled!(tracing::Level::INFO) {
+                info_span!("workflow_resume", workflow_id = workflow_id.as_ref())
+            } else {
+                tracing::Span::none()
+            }
+        });
+
+        let run = async move {
+            let store = self.checkpoint_store.clone().ok_or_else(|| {
+                CanoError::configuration(
+                    "resume_from requires a checkpoint store (call with_checkpoint_store)",
+                )
+            })?;
+            self.validate_cached()?;
+
+            match overlay {
+                Some(per_run) => {
+                    let effective = Resources::overlay(&self.resources, per_run);
+                    if run_base {
+                        self.resources.setup_all().await?;
+                    }
+                    let result = match effective.setup_all().await {
+                        Ok(()) => {
+                            let r = self
+                                .execute_resume_inner_with(
+                                    &effective,
+                                    workflow_id,
+                                    store,
+                                    None,
+                                    token.as_ref(),
+                                    total_timeout,
+                                )
+                                .await;
+                            let td = effective.teardown_all_result().await;
+                            match (r, td) {
+                                (Err(e), _) | (Ok(_), Err(e)) => Err(e),
+                                (Ok(s), Ok(())) => Ok(s),
+                            }
+                        }
+                        Err(e) => Err(e),
+                    };
+                    if run_base {
+                        let base_td = self.resources.teardown_all_result().await;
+                        match (result, base_td) {
+                            (Err(e), _) | (Ok(_), Err(e)) => Err(e),
+                            (Ok(s), Ok(())) => Ok(s),
+                        }
+                    } else {
+                        result
+                    }
+                }
+                None => {
+                    if run_base {
+                        self.with_lifecycle(|| {
+                            self.execute_resume_inner_with(
+                                &self.resources,
+                                workflow_id,
+                                store,
+                                None,
+                                token.as_ref(),
+                                total_timeout,
+                            )
+                        })
+                        .await
+                    } else {
+                        self.execute_resume_inner_with(
+                            &self.resources,
+                            workflow_id,
+                            store,
+                            None,
+                            token.as_ref(),
+                            total_timeout,
+                        )
+                        .await
+                    }
+                }
+            }
+        };
+        #[cfg(feature = "tracing")]
+        let run = run.instrument(workflow_span);
+        run.await
+    }
+
     async fn execute_resume_inner(
         &self,
         workflow_id: Arc<str>,
@@ -657,18 +762,32 @@ where
         input: Option<Vec<u8>>,
         token: Option<&CancellationToken>,
     ) -> Result<TState, CanoError> {
+        self.execute_resume_inner_with(&self.resources, workflow_id, store, input, token, None)
+            .await
+    }
+
+    async fn execute_resume_inner_with(
+        &self,
+        resources: &crate::resource::Resources,
+        workflow_id: Arc<str>,
+        store: Arc<dyn crate::checkpoint::CheckpointStore>,
+        input: Option<Vec<u8>>,
+        token: Option<&CancellationToken>,
+        total_timeout_override: Option<std::time::Duration>,
+    ) -> Result<TState, CanoError> {
         let mut rows = store.load_run(&workflow_id).await.map_err(|e| {
             CanoError::checkpoint_store(format!("load checkpoint run {workflow_id:?}: {e}"))
         })?;
-        // Defense in depth against a backend that forgot to sort: the trait
-        // promises ascending-by-sequence and the rehydration logic below relies
-        // on that, but a custom backend (e.g. a Postgres impl that forgot
-        // `ORDER BY sequence`) can silently violate it. Sorting in the engine
-        // is O(N log N) on an already-sorted log so the overhead for compliant
-        // backends is negligible.
         rows.sort_by_key(|r| r.sequence);
-        self.execute_resume_from_rows(workflow_id, rows, input, token)
-            .await
+        self.execute_resume_from_rows_with(
+            resources,
+            workflow_id,
+            rows,
+            input,
+            token,
+            total_timeout_override,
+        )
+        .await
     }
 
     /// Resume a scheduled workflow directly from preloaded, sequence-sorted
@@ -681,16 +800,18 @@ where
         rows: Vec<CheckpointRow>,
         token: Option<&CancellationToken>,
     ) -> Result<TState, CanoError> {
-        self.execute_resume_from_rows(workflow_id, rows, None, token)
+        self.execute_resume_from_rows_with(&self.resources, workflow_id, rows, None, token, None)
             .await
     }
 
-    async fn execute_resume_from_rows(
+    async fn execute_resume_from_rows_with(
         &self,
+        resources: &crate::resource::Resources,
         workflow_id: Arc<str>,
         rows: Vec<CheckpointRow>,
         input: Option<Vec<u8>>,
         token: Option<&CancellationToken>,
+        total_timeout_override: Option<std::time::Duration>,
     ) -> Result<TState, CanoError> {
         let last = rows.last().ok_or_else(|| {
             CanoError::checkpoint_store(format!(
@@ -834,14 +955,16 @@ where
         // the call here.
         #[cfg(feature = "metrics")]
         let _active = crate::metrics::WorkflowActiveGuard::new();
+        let effective_timeout = total_timeout_override.or(self.total_timeout);
         let started: Option<std::time::Instant> =
-            if cfg!(feature = "metrics") || self.total_timeout.is_some() {
+            if cfg!(feature = "metrics") || effective_timeout.is_some() {
                 Some(std::time::Instant::now())
             } else {
                 None
             };
-        let total_budget = started.and_then(|s| self.resolve_total_budget(s));
+        let total_budget = started.zip(effective_timeout);
         let exec = self.execute_workflow_from(
+            resources,
             resume_state,
             sequence,
             Some(workflow_id),

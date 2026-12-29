@@ -406,6 +406,7 @@ struct ResourcesInner {
 #[derive(Default)]
 pub struct Resources {
     inner: Arc<ResourcesInner>,
+    parent: Option<Arc<ResourcesInner>>,
     run_context: Option<Arc<RunContext>>,
 }
 
@@ -416,11 +417,23 @@ impl Resources {
         Self::default()
     }
 
+    /// Build a layered view where lookups check `overrides` first and fall back to `base`.
+    /// Lifecycle calls (`setup_all` / `teardown_all_result`) apply only to `overrides`.
+    #[inline]
+    pub(crate) fn overlay(base: &Resources, overrides: Resources) -> Self {
+        Self {
+            inner: overrides.inner,
+            parent: Some(Arc::clone(&base.inner)),
+            run_context: overrides.run_context.or_else(|| base.run_context.clone()),
+        }
+    }
+
     /// Cheap shallow clone attaching a per-run [`RunContext`] without copying resource maps.
     #[inline]
     pub(crate) fn with_run_context(&self, ctx: Arc<RunContext>) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
+            parent: self.parent.clone(),
             run_context: Some(ctx),
         }
     }
@@ -529,9 +542,11 @@ impl Resources {
     /// resources are not considered).
     #[inline]
     pub fn get<R: Resource>(&self) -> Result<&R, CanoError> {
+        let type_id = TypeId::of::<R>();
         self.inner
             .by_type
-            .get(&TypeId::of::<R>())
+            .get(&type_id)
+            .or_else(|| self.parent.as_deref().and_then(|p| p.by_type.get(&type_id)))
             .and_then(|any| any.downcast_ref::<R>())
             .ok_or_else(|| {
                 CanoError::ResourceNotFound(format!(
@@ -549,12 +564,17 @@ impl Resources {
     /// - [`CanoError::ResourceTypeMismatch`] — `name` holds a different type.
     #[inline]
     pub fn get_named<R: Resource>(&self, name: &str) -> Result<&R, CanoError> {
-        let any = self.inner.by_name.get(name).ok_or_else(|| {
-            CanoError::ResourceNotFound(format!(
-                "no resource named {name:?} (requested type: {})",
-                std::any::type_name::<R>()
-            ))
-        })?;
+        let any = self
+            .inner
+            .by_name
+            .get(name)
+            .or_else(|| self.parent.as_deref().and_then(|p| p.by_name.get(name)))
+            .ok_or_else(|| {
+                CanoError::ResourceNotFound(format!(
+                    "no resource named {name:?} (requested type: {})",
+                    std::any::type_name::<R>()
+                ))
+            })?;
         any.downcast_ref::<R>().ok_or_else(|| {
             CanoError::ResourceTypeMismatch(format!(
                 "resource {name:?} is not a {}",
@@ -570,12 +590,18 @@ impl Resources {
     /// As [`get`](Self::get).
     #[inline]
     pub fn get_arc<R: Resource>(&self) -> Result<Arc<R>, CanoError> {
-        let any = self.inner.by_type.get(&TypeId::of::<R>()).ok_or_else(|| {
-            CanoError::ResourceNotFound(format!(
-                "no resource of type {}",
-                std::any::type_name::<R>()
-            ))
-        })?;
+        let type_id = TypeId::of::<R>();
+        let any = self
+            .inner
+            .by_type
+            .get(&type_id)
+            .or_else(|| self.parent.as_deref().and_then(|p| p.by_type.get(&type_id)))
+            .ok_or_else(|| {
+                CanoError::ResourceNotFound(format!(
+                    "no resource of type {}",
+                    std::any::type_name::<R>()
+                ))
+            })?;
         Arc::clone(any).downcast::<R>().map_err(|_| {
             CanoError::ResourceNotFound(format!(
                 "no resource of type {}",
@@ -591,12 +617,17 @@ impl Resources {
     /// As [`get_named`](Self::get_named).
     #[inline]
     pub fn get_named_arc<R: Resource>(&self, name: &str) -> Result<Arc<R>, CanoError> {
-        let any = self.inner.by_name.get(name).ok_or_else(|| {
-            CanoError::ResourceNotFound(format!(
-                "no resource named {name:?} (requested type: {})",
-                std::any::type_name::<R>()
-            ))
-        })?;
+        let any = self
+            .inner
+            .by_name
+            .get(name)
+            .or_else(|| self.parent.as_deref().and_then(|p| p.by_name.get(name)))
+            .ok_or_else(|| {
+                CanoError::ResourceNotFound(format!(
+                    "no resource named {name:?} (requested type: {})",
+                    std::any::type_name::<R>()
+                ))
+            })?;
         Arc::clone(any).downcast::<R>().map_err(|_| {
             CanoError::ResourceTypeMismatch(format!(
                 "resource {name:?} is not a {}",

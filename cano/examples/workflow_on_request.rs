@@ -32,11 +32,13 @@
 //! {"original":"Hello World From Cano","word_count":4,"uppercased":"HELLO WORLD FROM CANO"}
 //! ```
 
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::post;
 use axum::{Json, Router};
 use cano::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use std::time::Duration;
 
 // ============================================================================
@@ -130,9 +132,9 @@ impl TransformTask {
 // Workflow factory
 // ============================================================================
 
-/// Build a fresh workflow with its own resources.
-fn build_workflow(resources: Resources) -> Workflow<TextPipelineState> {
-    Workflow::new(resources)
+/// Build and validate the shared workflow once at startup.
+fn build_workflow() -> Workflow<TextPipelineState> {
+    Workflow::bare()
         .register(TextPipelineState::Parse, ParseTask)
         .register(TextPipelineState::Transform, TransformTask)
         .add_exit_state(TextPipelineState::Done)
@@ -144,9 +146,11 @@ fn build_workflow(resources: Resources) -> Workflow<TextPipelineState> {
 // ============================================================================
 
 async fn process_handler(
+    State(workflow): State<Arc<Workflow<TextPipelineState>>>,
     Json(payload): Json<ProcessRequest>,
 ) -> Result<Json<ProcessResponse>, StatusCode> {
-    // Each request gets its own blackboard and resources — full isolation.
+    // Each request gets its own blackboard and resources overlay — full isolation
+    // while reusing the single pre-validated Workflow definition.
     let board = Blackboard::new();
     let resources = Resources::new()
         .insert(board.clone())
@@ -154,11 +158,12 @@ async fn process_handler(
             text: payload.text.clone(),
         });
 
-    let workflow = build_workflow(resources);
-
-    // Run the FSM to completion.
+    // Run the FSM to completion with per-request resources.
     workflow
-        .orchestrate(TextPipelineState::Parse)
+        .orchestrate_with(
+            TextPipelineState::Parse,
+            RunOptions::new().with_resources(resources),
+        )
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
@@ -183,7 +188,13 @@ async fn process_handler(
 
 #[tokio::main]
 async fn main() {
-    let app = Router::new().route("/process", post(process_handler));
+    let workflow = Arc::new(build_workflow());
+    workflow
+        .validate()
+        .expect("workflow definition must be valid");
+    let app = Router::new()
+        .route("/process", post(process_handler))
+        .with_state(workflow);
 
     let listener = tokio::net::TcpListener::bind("0.0.0.0:4001")
         .await

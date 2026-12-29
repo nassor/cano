@@ -347,6 +347,7 @@ where
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn execute_workflow_from(
         &self,
+        resources: &Resources,
         initial_state: TState,
         start_sequence: u64,
         workflow_id: Option<Arc<str>>,
@@ -390,7 +391,7 @@ where
             token.cloned(),
             total_budget,
         ));
-        let run_resources = Arc::new(self.resources.with_run_context(Arc::clone(&run_ctx)));
+        let run_resources = Arc::new(resources.with_run_context(Arc::clone(&run_ctx)));
         // Path of states entered so far (one push per loop iteration, including
         // router states and the terminal exit state). Kept inline on the stack
         // for `<= 8` transitions and promoted to a bounded `VecDeque` ring buffer
@@ -4624,5 +4625,95 @@ mod run_context_tests {
             .collect();
         assert_eq!(a_attempts, vec![1, 2]);
         assert_eq!(b_attempts, vec![1]);
+    }
+}
+
+#[cfg(all(test, feature = "runtime-tokio"))]
+mod run_options_tests {
+    use crate::blackboard::Blackboard;
+    use crate::error::CanoError;
+    use crate::resource::{Resource, Resources};
+    use crate::task::Task;
+    use crate::workflow::test_support::TestState;
+    use crate::workflow::{RunOptions, Workflow};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct SharedConfig {
+        multiplier: usize,
+        setups: AtomicUsize,
+        teardowns: AtomicUsize,
+    }
+    #[crate::resource]
+    impl Resource for SharedConfig {
+        async fn setup(&self) -> Result<(), CanoError> {
+            self.setups.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn teardown(&self) -> Result<(), CanoError> {
+            self.teardowns.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct ReqInput(usize);
+    #[crate::resource]
+    impl Resource for ReqInput {}
+
+    struct Compute;
+    #[crate::task]
+    impl Task<TestState> for Compute {
+        async fn run(&self, res: &Resources) -> Result<TestState, CanoError> {
+            let cfg = res.get::<SharedConfig>()?;
+            let inp = res.get::<ReqInput>()?;
+            let board = res.get::<Blackboard>()?;
+            board.put("out", inp.0 * cfg.multiplier);
+            board.put("wf_id", res.workflow_id().unwrap_or("").to_string());
+            Ok(TestState::Complete)
+        }
+    }
+
+    #[tokio::test]
+    async fn single_workflow_runs_50_concurrent_isolated_overlays() {
+        let base = Resources::new().insert(SharedConfig {
+            multiplier: 10,
+            setups: AtomicUsize::new(0),
+            teardowns: AtomicUsize::new(0),
+        });
+        let wf = Arc::new(
+            Workflow::new(base)
+                .register(TestState::Start, Compute)
+                .add_exit_state(TestState::Complete),
+        );
+        wf.setup_resources().await.unwrap();
+
+        let mut handles = Vec::new();
+        for i in 0..50usize {
+            let wf = Arc::clone(&wf);
+            handles.push(tokio::spawn(async move {
+                let board = Blackboard::new();
+                let overlay = Resources::new().insert(board.clone()).insert(ReqInput(i));
+                let state = wf
+                    .orchestrate_with(
+                        TestState::Start,
+                        RunOptions::new()
+                            .with_workflow_id(format!("req-{i}"))
+                            .with_resources(overlay),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(state, TestState::Complete);
+                assert_eq!(board.get::<usize>("out").unwrap(), i * 10);
+                assert_eq!(board.get::<String>("wf_id").unwrap(), format!("req-{i}"));
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+
+        wf.teardown_resources().await.unwrap();
+        let cfg = wf.resources.get::<SharedConfig>().unwrap();
+        assert_eq!(cfg.setups.load(Ordering::SeqCst), 1);
+        assert_eq!(cfg.teardowns.load(Ordering::SeqCst), 1);
     }
 }

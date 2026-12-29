@@ -4,6 +4,10 @@
 
 ### Added
 
+- `RunOptions`, `Workflow::orchestrate_with`, `Workflow::resume_from_with`,
+  `Workflow::setup_resources`, and `Workflow::teardown_resources` for reusing a single validated
+  `Workflow` across concurrent runs with layered per-run `Resources` overlays. Updated the
+  `workflow_on_request` example to build and share one `Arc<Workflow>`.
 - `RunContext` exposed via `Resources::run_context()` (with shortcut accessors `workflow_id()`,
   `cancellation_token()`, and `attempt()`) giving tasks read access to the active run id,
   cooperative cancellation token, 1-based retry attempt (independent per split branch), and

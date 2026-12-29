@@ -323,9 +323,12 @@ task generation, resource-limited fan-out and scheduled batches.
 
 <h2 id="workflow-on-request"><a href="#workflow-on-request" class="anchor-link" aria-hidden="true">#</a>Workflow per HTTP request</h2>
 <p>
-A common pattern is to run a workflow for every incoming HTTP request and return its results in the response.
-Workflows are cheap to build, so one per request is fine, and a <a href="../split-join/">split</a> inside it gives
-each request its own parallelism.
+A common pattern is to build and validate one <code>Workflow</code> at startup (wrapped in
+<code>Arc</code>) and run it concurrently for every incoming HTTP request with
+<code>orchestrate_with</code> and a per-request <code>RunOptions::with_resources(...)</code>
+overlay. Shared pools stay in the workflow's base resources (manage their lifecycle once with
+<code>setup_resources()</code> and <code>teardown_resources()</code>), while per-request inputs
+and a fresh <code>Blackboard</code> live in the overlay.
 </p>
 
 <div class="callout callout-warning">

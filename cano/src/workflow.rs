@@ -219,6 +219,65 @@ where
     }
 }
 
+/// Per-run overrides passed to [`Workflow::orchestrate_with`] or
+/// [`Workflow::resume_from_with`] so a single built and validated `Workflow`
+/// can execute many concurrent runs with isolated state.
+#[must_use]
+#[derive(Default)]
+pub struct RunOptions {
+    pub(crate) workflow_id: Option<Arc<str>>,
+    pub(crate) resources: Option<Resources>,
+    pub(crate) token: Option<CancellationToken>,
+    pub(crate) total_timeout: Option<Duration>,
+    pub(crate) base_lifecycle: Option<bool>,
+}
+
+impl RunOptions {
+    /// Create empty run options (inherits everything from the `Workflow`).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Override the workflow id for this run.
+    pub fn with_workflow_id(mut self, workflow_id: impl Into<Arc<str>>) -> Self {
+        self.workflow_id = Some(workflow_id.into());
+        self
+    }
+
+    /// Attach per-run overlay resources. Lookups check these first and fall back
+    /// to the workflow's shared base resources without cloning them.
+    ///
+    /// When overlay resources are provided, the workflow's base resource lifecycle
+    /// (`setup_all` / `teardown_all`) is skipped by default so shared pools stay
+    /// alive across concurrent runs; call [`Workflow::setup_resources`] /
+    /// [`Workflow::teardown_resources`] at service startup/shutdown, or override
+    /// with [`with_base_lifecycle`](Self::with_base_lifecycle).
+    pub fn with_resources(mut self, resources: Resources) -> Self {
+        self.resources = Some(resources);
+        self
+    }
+
+    /// Attach a cooperative [`CancellationToken`] for this run.
+    pub fn with_token(mut self, token: CancellationToken) -> Self {
+        self.token = Some(token);
+        self
+    }
+
+    /// Override the workflow's total wall-clock timeout for this run.
+    pub fn with_total_timeout(mut self, timeout: Duration) -> Self {
+        self.total_timeout = Some(timeout);
+        self
+    }
+
+    /// Explicitly control whether base workflow resources run `setup` / `teardown`
+    /// around this call. Defaults to `false` when overlay resources are provided
+    /// and `true` otherwise.
+    pub fn with_base_lifecycle(mut self, run: bool) -> Self {
+        self.base_lifecycle = Some(run);
+        self
+    }
+}
+
 /// State machine workflow orchestration with split/join support.
 ///
 /// **Availability:** since `0.1.0` (Split/Join since `0.7.0`) · **wasm-supported**
@@ -882,6 +941,120 @@ where
         Ok(())
     }
 
+    /// Explicitly run `setup` on the workflow's base resources.
+    ///
+    /// Use at startup when sharing one `Workflow` across concurrent
+    /// [`orchestrate_with`](Self::orchestrate_with) calls carrying per-run overlay
+    /// resources.
+    pub async fn setup_resources(&self) -> Result<(), CanoError> {
+        self.resources.setup_all().await
+    }
+
+    /// Explicitly run `teardown` on the workflow's base resources in reverse order.
+    pub async fn teardown_resources(&self) -> Result<(), CanoError> {
+        self.resources.teardown_all_result().await
+    }
+
+    /// Drive the workflow FSM from `initial_state` using per-run [`RunOptions`].
+    ///
+    /// Lets services build and validate a single `Workflow` (wrapped in `Arc`) once
+    /// at startup and execute concurrent isolated runs with distinct `Blackboard`s,
+    /// `workflow_id`s, cancellation tokens, or timeouts.
+    pub async fn orchestrate_with(
+        &self,
+        initial_state: TState,
+        options: RunOptions,
+    ) -> Result<TState, CanoError> {
+        let RunOptions {
+            workflow_id,
+            resources: overlay,
+            token,
+            total_timeout,
+            base_lifecycle,
+        } = options;
+        let run_base = base_lifecycle.unwrap_or(overlay.is_none());
+        let wf_id = workflow_id.or_else(|| self.workflow_id.clone());
+        let timeout_override = total_timeout;
+
+        #[cfg(feature = "tracing")]
+        let workflow_span = self.tracing_span.clone().unwrap_or_else(|| {
+            if tracing::enabled!(tracing::Level::INFO) {
+                info_span!("workflow_orchestrate", workflow_id = wf_id.as_deref())
+            } else {
+                tracing::Span::none()
+            }
+        });
+
+        let run = async move {
+            self.validate_cached()?;
+            self.validate_initial_state(&initial_state)?;
+
+            match overlay {
+                Some(per_run) => {
+                    let effective = Resources::overlay(&self.resources, per_run);
+                    if run_base {
+                        self.resources.setup_all().await?;
+                    }
+                    let setup_res = effective.setup_all().await;
+                    let result = match setup_res {
+                        Ok(()) => {
+                            let r = self
+                                .run_workflow_with_opts(
+                                    &effective,
+                                    initial_state,
+                                    wf_id,
+                                    token.as_ref(),
+                                    timeout_override,
+                                )
+                                .await;
+                            let td = effective.teardown_all_result().await;
+                            match (r, td) {
+                                (Err(e), _) | (Ok(_), Err(e)) => Err(e),
+                                (Ok(s), Ok(())) => Ok(s),
+                            }
+                        }
+                        Err(e) => Err(e),
+                    };
+                    if run_base {
+                        let base_td = self.resources.teardown_all_result().await;
+                        match (result, base_td) {
+                            (Err(e), _) | (Ok(_), Err(e)) => Err(e),
+                            (Ok(s), Ok(())) => Ok(s),
+                        }
+                    } else {
+                        result
+                    }
+                }
+                None => {
+                    if run_base {
+                        self.with_lifecycle(|| {
+                            self.run_workflow_with_opts(
+                                &self.resources,
+                                initial_state,
+                                wf_id,
+                                token.as_ref(),
+                                timeout_override,
+                            )
+                        })
+                        .await
+                    } else {
+                        self.run_workflow_with_opts(
+                            &self.resources,
+                            initial_state,
+                            wf_id,
+                            token.as_ref(),
+                            timeout_override,
+                        )
+                        .await
+                    }
+                }
+            }
+        };
+        #[cfg(feature = "tracing")]
+        let run = run.instrument(workflow_span);
+        run.await
+    }
+
     /// Drive the workflow FSM from `initial_state` until an exit state is reached.
     ///
     /// Runs lifecycle setup before execution and teardown after, regardless of outcome.
@@ -1073,17 +1246,35 @@ where
         workflow_id: Option<Arc<str>>,
         token: Option<&CancellationToken>,
     ) -> Result<TState, CanoError> {
+        self.run_workflow_with_opts(&self.resources, initial_state, workflow_id, token, None)
+            .await
+    }
+
+    async fn run_workflow_with_opts(
+        &self,
+        resources: &Resources,
+        initial_state: TState,
+        workflow_id: Option<Arc<str>>,
+        token: Option<&CancellationToken>,
+        total_timeout_override: Option<Duration>,
+    ) -> Result<TState, CanoError> {
         #[cfg(feature = "metrics")]
         let _active = crate::metrics::WorkflowActiveGuard::new();
+        let effective_timeout = total_timeout_override.or(self.total_timeout);
         let started: Option<std::time::Instant> =
-            if cfg!(feature = "metrics") || self.total_timeout.is_some() {
+            if cfg!(feature = "metrics") || effective_timeout.is_some() {
                 Some(std::time::Instant::now())
             } else {
                 None
             };
-        let total_budget = started.and_then(|s| self.resolve_total_budget(s));
+        let total_budget = started.and_then(|s| {
+            total_timeout_override
+                .map(|d| (s, d))
+                .or_else(|| self.resolve_total_budget(s))
+        });
         let result = self
             .execute_workflow_from(
+                resources,
                 initial_state,
                 0,
                 workflow_id,
