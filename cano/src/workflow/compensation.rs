@@ -69,6 +69,7 @@ pub(super) fn resolve_compensation_deadline(
 pub(super) struct RehydratedRun<TState> {
     pub(super) compensation_stack: Vec<CompensationEntry>,
     pub(super) resume_cursors: HashMap<String, Vec<u8>>,
+    pub(super) resume_deadlines: HashMap<String, u64>,
     pub(super) prior_transitions: Vec<TState>,
     pub(super) prior_transition_count: usize,
     pub(super) latest_state_snapshot: Option<Vec<u8>>,
@@ -103,6 +104,7 @@ where
 
         let mut compensation_stack: Vec<CompensationEntry> = Vec::new();
         let mut resume_cursors: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut resume_deadlines: HashMap<String, u64> = HashMap::new();
         // Buffer of (sequence, &state_label) for StateEntry rows. We defer
         // the resolve_state call until after the walk so we know the final
         // cutoff and can drop rows whose sequence >= cutoff without a second
@@ -132,6 +134,7 @@ where
                     // repeated crash-resumes of that state) preserve `resume_cursors`.
                     if active_state != Some(r.state.as_str()) {
                         resume_cursors.clear();
+                        resume_deadlines.clear();
                         active_state = Some(r.state.as_str());
                     }
                     if r.state == resume_label {
@@ -165,6 +168,11 @@ where
                 RowKind::StateSnapshot => {
                     if let Some(blob) = r.output_blob.as_ref() {
                         latest_state_snapshot = Some(blob.clone());
+                    }
+                }
+                RowKind::TimerDeadline => {
+                    if let Some(deadline_ms) = r.deadline_ms() {
+                        resume_deadlines.insert(r.state.clone(), deadline_ms);
                     }
                 }
                 RowKind::Suspended | RowKind::ResumeInput => {}
@@ -213,6 +221,7 @@ where
         Self {
             compensation_stack,
             resume_cursors,
+            resume_deadlines,
             prior_transitions: prior_transitions.into(),
             prior_transition_count,
             latest_state_snapshot,
@@ -659,6 +668,170 @@ where
     /// path between `load_run` and `execute_workflow_from` (e.g. unknown
     /// workflow_id, version mismatch, corrupt log) would leak the
     /// freshly-set-up resources.
+    /// If `workflow_id` is parked at a [`SuspendTask`](crate::SuspendTask) whose
+    /// [`deadline`](crate::SuspendTask::deadline) has elapsed, run its
+    /// [`on_timeout`](crate::SuspendTask::on_timeout) handler and continue the FSM.
+    ///
+    /// Returns `Ok(None)` if the run does not exist, is not parked, has no deadline,
+    /// or has not expired yet.
+    pub async fn resume_expired(
+        &self,
+        workflow_id: impl Into<Arc<str>>,
+    ) -> Result<Option<TState>, CanoError> {
+        let workflow_id = workflow_id.into();
+        let store = self.checkpoint_store.clone().ok_or_else(|| {
+            CanoError::configuration(
+                "resume_expired requires a checkpoint store (call with_checkpoint_store)",
+            )
+        })?;
+        self.validate_cached()?;
+        let mut rows = store.load_run(&workflow_id).await.map_err(|e| {
+            CanoError::checkpoint_store(format!("load checkpoint run {workflow_id:?}: {e}"))
+        })?;
+        rows.sort_by_key(|r| r.sequence);
+        let Some(last) = rows.last() else {
+            return Ok(None);
+        };
+        if last.kind != RowKind::Suspended {
+            return Ok(None);
+        }
+        let Some(deadline_ms) = last.deadline_ms() else {
+            return Ok(None);
+        };
+        if deadline_ms > crate::rt::unix_millis_now() {
+            return Ok(None);
+        }
+        if last.workflow_version != self.workflow_version {
+            return Err(CanoError::workflow_version_mismatch(
+                last.workflow_version,
+                self.workflow_version,
+            ));
+        }
+        let resume_state = self.state_from_label(&last.state).ok_or_else(|| {
+            CanoError::workflow(format!(
+                "checkpoint state {:?} is not a registered or exit state of this workflow",
+                last.state
+            ))
+        })?;
+        let (task, config, name) = match self.states.get(&resume_state).map(|s| &s.entry) {
+            Some(Entry::Suspend { task, config, name }) => (task, config, name),
+            _ => {
+                return Err(CanoError::workflow(format!(
+                    "checkpoint state {:?} has a Suspended row but is not registered as a suspend task",
+                    last.state
+                )));
+            }
+        };
+        let mut sequence = last
+            .sequence
+            .checked_add(1)
+            .ok_or_else(|| CanoError::checkpoint_store("checkpoint sequence overflow"))?;
+        let label_index: HashMap<String, TState> = self
+            .all_states()
+            .map(|s| (format!("{s:?}"), s.clone()))
+            .collect();
+        let RehydratedRun {
+            compensation_stack,
+            resume_cursors,
+            resume_deadlines,
+            prior_transitions,
+            prior_transition_count,
+            latest_state_snapshot,
+        } = RehydratedRun::<TState>::from_rows(
+            &rows,
+            &last.state,
+            last.sequence,
+            self.workflow_version,
+            &self.observers,
+            &workflow_id,
+            |label| label_index.get(label).cloned(),
+        );
+
+        self.resources.setup_all().await?;
+        let outcome = async {
+            if let Some(snapshot) = latest_state_snapshot
+                && let Ok(board) = self.resources.get::<crate::blackboard::DurableBlackboard>()
+            {
+                board.restore_snapshot(&snapshot)?;
+            }
+            let obs = ObserverCtx::from_parts(&self.observers, name, None);
+            let next_state = match super::catch_panic_to_error(
+                task.on_timeout(&self.resources, config, obs),
+                "Suspend task on_timeout",
+            )
+            .await
+            {
+                Ok(s) => s,
+                Err(err) => {
+                    return self
+                        .run_compensations(
+                            &self.resources,
+                            Some(&workflow_id),
+                            compensation_stack,
+                            err,
+                        )
+                        .await;
+                }
+            };
+            self.checkpoint_durable_blackboard(
+                &self.resources,
+                &workflow_id,
+                &mut sequence,
+                &last.state,
+                name,
+            )
+            .await?;
+            self.execute_workflow_from(
+                &self.resources,
+                next_state,
+                sequence,
+                Some(workflow_id),
+                compensation_stack,
+                resume_cursors,
+                resume_deadlines,
+                None,
+                prior_transitions,
+                prior_transition_count,
+                None,
+                None,
+            )
+            .await
+        }
+        .await;
+        let td = self.resources.teardown_all_result().await;
+        match (outcome, td) {
+            (Err(e), _) | (Ok(_), Err(e)) => Err(e),
+            (Ok(s), Ok(())) => Ok(Some(s)),
+        }
+    }
+
+    /// Scan the attached checkpoint store for expired suspended runs and drive
+    /// each through [`resume_expired`](Self::resume_expired).
+    pub async fn sweep_expired(
+        &self,
+    ) -> Result<Vec<(String, Result<TState, CanoError>)>, CanoError> {
+        let store = self.checkpoint_store.as_ref().ok_or_else(|| {
+            CanoError::configuration(
+                "sweep_expired requires a checkpoint store (call with_checkpoint_store)",
+            )
+        })?;
+        let now_ms = crate::rt::unix_millis_now();
+        let filter = crate::checkpoint::RunFilter::new()
+            .with_status(crate::checkpoint::RunStatus::Suspended);
+        let summaries = store.list_runs(&filter).await?;
+        let mut results = Vec::new();
+        for summary in summaries {
+            if summary.suspend_deadline_ms.is_some_and(|d| d <= now_ms) {
+                match self.resume_expired(summary.workflow_id.clone()).await {
+                    Ok(Some(state)) => results.push((summary.workflow_id, Ok(state))),
+                    Ok(None) => {}
+                    Err(e) => results.push((summary.workflow_id, Err(e))),
+                }
+            }
+        }
+        Ok(results)
+    }
+
     /// Resume a previously checkpointed run using per-run [`RunOptions`].
     ///
     /// Note that `options.workflow_id` is ignored in favor of the explicit `workflow_id`
@@ -940,6 +1113,7 @@ where
         let RehydratedRun {
             compensation_stack,
             resume_cursors,
+            resume_deadlines,
             prior_transitions,
             prior_transition_count,
             latest_state_snapshot,
@@ -985,6 +1159,7 @@ where
             Some(workflow_id),
             compensation_stack,
             resume_cursors,
+            resume_deadlines,
             resume_input,
             prior_transitions,
             prior_transition_count,

@@ -391,6 +391,14 @@ impl PostgresStore {
             .unwrap_or(usize::MAX);
             let created_at_ms = u64::try_from(r.try_get::<_, i64>(6).unwrap_or(0)).unwrap_or(0);
             let updated_at_ms = u64::try_from(r.try_get::<_, i64>(7).unwrap_or(0)).unwrap_or(0);
+            let last_blob: Option<&[u8]> = r.try_get(8).ok().flatten();
+            let suspend_deadline_ms = if last_kind == RowKind::Suspended {
+                last_blob
+                    .and_then(|b| <[u8; 8]>::try_from(b).ok())
+                    .map(u64::from_le_bytes)
+            } else {
+                None
+            };
             let status = match last_kind {
                 RowKind::Suspended => RunStatus::Suspended,
                 RowKind::ResumeInput => RunStatus::ResumePending,
@@ -406,6 +414,7 @@ impl PostgresStore {
                 updated_at_ms,
                 row_count,
                 status,
+                suspend_deadline_ms,
             };
             if filter.matches(&summary) {
                 out.push(summary);
@@ -1019,7 +1028,7 @@ impl Statements {
                     GROUP BY workflow_id \
                  ) \
                  SELECT t.workflow_id, t.sequence, t.state, t.kind, t.workflow_version, \
-                        agg.row_count, agg.created_at_ms, agg.updated_at_ms \
+                        agg.row_count, agg.created_at_ms, agg.updated_at_ms, t.output_blob \
                  FROM agg JOIN {table} t \
                    ON t.workflow_id = agg.workflow_id AND t.sequence = agg.last_seq \
                  ORDER BY t.workflow_id"
@@ -1163,6 +1172,7 @@ fn kind_to_db(kind: RowKind) -> i16 {
         RowKind::Suspended => 3,
         RowKind::ResumeInput => 4,
         RowKind::StateSnapshot => 5,
+        RowKind::TimerDeadline => 6,
     }
 }
 
@@ -1174,6 +1184,7 @@ fn kind_from_db(kind: i16) -> Option<RowKind> {
         3 => RowKind::Suspended,
         4 => RowKind::ResumeInput,
         5 => RowKind::StateSnapshot,
+        6 => RowKind::TimerDeadline,
         _ => return None,
     })
 }

@@ -182,6 +182,25 @@ where
     /// recorded input is kept, so [`resume_from`](crate::workflow::Workflow::resume_from)
     /// delivers it again.
     async fn resume(&self, res: &Resources, input: Self::Input) -> Result<TState, CanoError>;
+
+    /// Optional expiration duration measured from when the run parks.
+    ///
+    /// When `Some(dur)` is returned, the engine stores an absolute Unix epoch
+    /// millisecond deadline on the `RowKind::Suspended` checkpoint row so
+    /// [`Workflow::resume_expired`](crate::workflow::Workflow::resume_expired) and
+    /// [`Workflow::sweep_expired`](crate::workflow::Workflow::sweep_expired) can
+    /// trigger [`on_timeout`](Self::on_timeout) once it elapses.
+    fn deadline(&self, _res: &Resources) -> Option<std::time::Duration> {
+        None
+    }
+
+    /// Runs when [`Workflow::resume_expired`](crate::workflow::Workflow::resume_expired)
+    /// fires on a run whose [`deadline`](Self::deadline) has elapsed.
+    ///
+    /// Defaults to returning [`CanoError::Timeout`].
+    async fn on_timeout(&self, _res: &Resources) -> Result<TState, CanoError> {
+        Err(CanoError::timeout("suspend task deadline exceeded"))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -212,6 +231,17 @@ where
         config: &'a TaskConfig,
         obs: Option<ObserverCtx<'a>>,
         input: &'a [u8],
+    ) -> BoxFuture<'a, Result<TState, CanoError>>;
+
+    /// Optional park expiration duration.
+    fn deadline(&self, res: &Resources) -> Option<std::time::Duration>;
+
+    /// Run `on_timeout` under `config`'s retry policy.
+    fn on_timeout<'a>(
+        &'a self,
+        res: &'a Resources,
+        config: &'a TaskConfig,
+        obs: Option<ObserverCtx<'a>>,
     ) -> BoxFuture<'a, Result<TState, CanoError>>;
 }
 
@@ -261,6 +291,21 @@ where
             let input = self.decode::<TState>(input)?;
             run_with_retries_observed(config, obs.as_ref(), || self.0.resume(res, input.clone()))
                 .await
+        })
+    }
+
+    fn deadline(&self, res: &Resources) -> Option<std::time::Duration> {
+        self.0.deadline(res)
+    }
+
+    fn on_timeout<'a>(
+        &'a self,
+        res: &'a Resources,
+        config: &'a TaskConfig,
+        obs: Option<ObserverCtx<'a>>,
+    ) -> BoxFuture<'a, Result<TState, CanoError>> {
+        Box::pin(async move {
+            run_with_retries_observed(config, obs.as_ref(), || self.0.on_timeout(res)).await
         })
     }
 }

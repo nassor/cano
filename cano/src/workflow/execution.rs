@@ -23,6 +23,7 @@ use crate::saga::{
 use crate::task::stepped::{CursorSink, ErasedSteppedTask, SteppedAdapter, SteppedTask};
 use crate::task::stream::{ErasedStreamTask, ErasedWindowStep, StreamAdapter, StreamTask};
 use crate::task::suspend::{ErasedSuspendTask, SuspendAdapter, SuspendTask};
+use crate::task::timer::{ErasedTimerTask, TimerAdapter, TimerOutcome, TimerTask};
 use crate::task::{ObserverCtx, RouterTask, Task, TaskConfig, run_with_retries_observed};
 use futures_util::future::BoxFuture;
 use tokio_util::sync::CancellationToken;
@@ -166,6 +167,13 @@ pub(crate) enum Entry<TState> {
         config: TaskConfig,
         name: Cow<'static, str>,
     },
+    /// An engine-driven timer task that persists an absolute wall-clock deadline
+    /// (`RowKind::TimerDeadline`) when a checkpoint store is attached.
+    Timer {
+        task: Arc<dyn ErasedTimerTask<TState>>,
+        config: TaskConfig,
+        name: Cow<'static, str>,
+    },
     /// A task that parks the run after `suspend` (writing a
     /// [`RowKind::Suspended`](crate::checkpoint::RowKind::Suspended) row) and continues with
     /// `resume` when `Workflow::resume_with` delivers an input.
@@ -219,6 +227,15 @@ where
         })
     }
 
+    /// An engine-driven timer task.
+    pub fn timer<T: TimerTask<TState> + 'static>(task: T) -> Self {
+        Self(Entry::Timer {
+            config: TimerTask::config(&task),
+            name: TimerTask::name(&task),
+            task: Arc::new(TimerAdapter(task)),
+        })
+    }
+
     /// An engine-driven suspend task.
     pub fn suspend<T: SuspendTask<TState> + 'static>(task: T) -> Self {
         Self(Entry::Suspend {
@@ -250,6 +267,7 @@ impl<TState> Entry<TState> {
             Entry::Single { name, .. }
             | Entry::Stepped { name, .. }
             | Entry::Stream { name, .. }
+            | Entry::Timer { name, .. }
             | Entry::Suspend { name, .. } => name,
             Entry::Compensatable { name, .. } => name,
             Entry::Split { .. } => "",
@@ -357,6 +375,8 @@ where
         // Entries are consumed via `remove` so visiting the same state twice (on the
         // resumed run continuing past it) starts fresh from `None`.
         mut resume_cursors: HashMap<String, Vec<u8>>,
+        // Map of `state_label → persisted deadline_ms` for `Timer` states being resumed.
+        mut resume_deadlines: HashMap<String, u64>,
         // Input delivered by `resume_with` (or re-delivered by `resume_from`) for the
         // `Suspend` state the run re-enters. `Some` only on that resume; the re-entry
         // writes no `StateEntry` row so the log keeps ending in the `ResumeInput` row
@@ -804,6 +824,32 @@ where
                     )
                     .await
                 }
+                Entry::Timer { task, config, name } => {
+                    let resume_deadline = state_label
+                        .as_deref()
+                        .and_then(|label| resume_deadlines.remove(label));
+                    let fut = self.execute_timer_task(
+                        &run_resources,
+                        task.as_ref(),
+                        config,
+                        name,
+                        workflow_id.as_deref(),
+                        state_label.as_deref().unwrap_or_default(),
+                        &mut sequence,
+                        resume_deadline,
+                    );
+                    Self::dispatch_with_budget(
+                        step_budget,
+                        token,
+                        state_label.as_deref(),
+                        &self.observers,
+                        fut,
+                        |o, err| {
+                            o.on_task_failure(name, err);
+                        },
+                    )
+                    .await
+                }
                 Entry::Suspend { task, config, name } => {
                     let obs = ObserverCtx::from_parts(
                         &self.observers,
@@ -862,13 +908,24 @@ where
                                             {
                                                 Err(e)
                                             } else {
-                                                let row = CheckpointRow::new(
+                                                let base = CheckpointRow::new(
                                                     sequence,
                                                     state_label.as_deref().unwrap_or_default(),
                                                     &**name,
                                                 )
-                                                .suspended()
                                                 .with_workflow_version(self.workflow_version);
+                                                let row = match task.deadline(&run_resources) {
+                                                    Some(d) => {
+                                                        let deadline_ms =
+                                                            crate::rt::unix_millis_now()
+                                                                .saturating_add(
+                                                                    u64::try_from(d.as_millis())
+                                                                        .unwrap_or(u64::MAX),
+                                                                );
+                                                        base.suspended_until(deadline_ms)
+                                                    }
+                                                    None => base.suspended(),
+                                                };
                                                 self.append_row(
                                                     wf_id,
                                                     &mut sequence,
@@ -920,6 +977,7 @@ where
                     Entry::Compensatable { .. } => None,
                     Entry::Stepped { .. } => Some("stepped"),
                     Entry::Stream { .. } => Some("stream"),
+                    Entry::Timer { .. } => Some("timer"),
                     Entry::Suspend { .. } => Some("suspend"),
                 }
             {
@@ -1311,6 +1369,73 @@ where
             debug!(next_state = ?next_state, "Stepped task completed");
         }
 
+        match &outcome {
+            Ok(_) => notify_observers(&self.observers, |o| o.on_task_success(task_name)),
+            Err(e) => notify_observers(&self.observers, |o| o.on_task_failure(task_name, e)),
+        }
+        outcome
+    }
+
+    /// Execute a `Timer` state: on fresh entry runs `wait()`, persists
+    /// [`RowKind::TimerDeadline`] when a checkpoint store is attached, sleeps,
+    /// and runs `after_wait()`. On resume with a persisted deadline, skips
+    /// `wait()` and sleeps only the remaining wall-clock time.
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_timer_task(
+        &self,
+        resources: &Resources,
+        task: &dyn ErasedTimerTask<TState>,
+        config: &TaskConfig,
+        task_name: &str,
+        workflow_id: Option<&str>,
+        state_label: &str,
+        sequence: &mut u64,
+        resume_deadline: Option<u64>,
+    ) -> Result<TState, CanoError> {
+        notify_observers(&self.observers, |o| o.on_task_start(task_name));
+        let inner = async {
+            let sleep_fut = async {
+                if let Some(deadline_ms) = resume_deadline {
+                    let rem = deadline_ms.saturating_sub(crate::rt::unix_millis_now());
+                    if rem > 0 {
+                        crate::rt::sleep(std::time::Duration::from_millis(rem)).await;
+                    }
+                } else {
+                    let outcome = task.wait(resources).await?;
+                    if self.checkpoint_store.is_some()
+                        && let Some(wf_id) = workflow_id
+                    {
+                        let deadline_ms = outcome.to_unix_millis();
+                        let row = CheckpointRow::new(*sequence, state_label, task_name)
+                            .with_timer_deadline(deadline_ms)
+                            .with_workflow_version(self.workflow_version);
+                        self.append_row(wf_id, sequence, row, "timer deadline")
+                            .await?;
+                    }
+                    match outcome {
+                        TimerOutcome::Duration(d) => crate::rt::sleep(d).await,
+                        TimerOutcome::Until(i) => {
+                            crate::rt::sleep_until(crate::rt::instant_from_std(i)).await
+                        }
+                        TimerOutcome::UntilUnixMillis(ms) => {
+                            let rem = ms.saturating_sub(crate::rt::unix_millis_now());
+                            if rem > 0 {
+                                crate::rt::sleep(std::time::Duration::from_millis(rem)).await;
+                            }
+                        }
+                    }
+                }
+                task.after_wait(resources).await
+            };
+            match config.attempt_timeout {
+                Some(d) => match crate::rt::timeout(d, sleep_fut).await {
+                    Ok(res) => res,
+                    Err(_) => Err(CanoError::timeout("task attempt exceeded attempt_timeout")),
+                },
+                None => sleep_fut.await,
+            }
+        };
+        let outcome = super::catch_panic_to_error(inner, "Timer task").await;
         match &outcome {
             Ok(_) => notify_observers(&self.observers, |o| o.on_task_success(task_name)),
             Err(e) => notify_observers(&self.observers, |o| o.on_task_failure(task_name, e)),
@@ -4943,5 +5068,209 @@ mod durable_blackboard_tests {
             wf2.resume_with("db-susp", &true).await.unwrap(),
             TestState::Complete
         );
+    }
+}
+
+#[cfg(all(test, feature = "runtime-tokio"))]
+mod durable_timer_and_suspend_deadline_tests {
+    use crate::checkpoint::{CheckpointRow, CheckpointStore, RowKind};
+    use crate::error::CanoError;
+    use crate::resource::Resources;
+    use crate::task::suspend::SuspendTask;
+    use crate::task::timer::{TimerOutcome, TimerTask};
+    use crate::testing::InMemoryCheckpointStore;
+    use crate::workflow::Workflow;
+    use crate::workflow::test_support::TestState;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    struct DurableTimer {
+        wait_calls: Arc<AtomicUsize>,
+    }
+    #[crate::task::timer]
+    impl TimerTask<TestState> for DurableTimer {
+        async fn wait(&self, _res: &Resources) -> Result<TimerOutcome, CanoError> {
+            self.wait_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(TimerOutcome::Duration(Duration::from_secs(3600)))
+        }
+        async fn after_wait(&self, _res: &Resources) -> Result<TestState, CanoError> {
+            Ok(TestState::Complete)
+        }
+    }
+
+    #[tokio::test]
+    async fn resumed_timer_skips_wait_and_uses_persisted_deadline() {
+        let store = Arc::new(InMemoryCheckpointStore::new());
+        let past_ms = crate::rt::unix_millis_now().saturating_sub(1_000);
+        store
+            .append("tm-run", CheckpointRow::new(0, "Start", "timer"))
+            .await
+            .unwrap();
+        store
+            .append(
+                "tm-run",
+                CheckpointRow::new(1, "Start", "timer").with_timer_deadline(past_ms),
+            )
+            .await
+            .unwrap();
+
+        let wait_calls = Arc::new(AtomicUsize::new(0));
+        let wf = Workflow::bare()
+            .register(
+                TestState::Start,
+                DurableTimer {
+                    wait_calls: Arc::clone(&wait_calls),
+                },
+            )
+            .add_exit_state(TestState::Complete)
+            .with_checkpoint_store(store);
+
+        let started = std::time::Instant::now();
+        assert_eq!(wf.resume_from("tm-run").await.unwrap(), TestState::Complete);
+        assert_eq!(wait_calls.load(Ordering::SeqCst), 0);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    struct ExpiringGate {
+        ttl: Duration,
+    }
+    #[crate::task::suspend]
+    impl SuspendTask<TestState> for ExpiringGate {
+        type Input = bool;
+        fn deadline(&self, _res: &Resources) -> Option<Duration> {
+            Some(self.ttl)
+        }
+        async fn suspend(&self, _res: &Resources) -> Result<(), CanoError> {
+            Ok(())
+        }
+        async fn resume(&self, _res: &Resources, ok: bool) -> Result<TestState, CanoError> {
+            Ok(if ok {
+                TestState::Complete
+            } else {
+                TestState::Process
+            })
+        }
+        async fn on_timeout(&self, _res: &Resources) -> Result<TestState, CanoError> {
+            Ok(TestState::Complete)
+        }
+    }
+
+    #[tokio::test]
+    async fn suspend_deadline_resume_expired_and_sweep_expired() {
+        let store = Arc::new(InMemoryCheckpointStore::new());
+        let past_ms = crate::rt::unix_millis_now().saturating_sub(500);
+        let future_ms = crate::rt::unix_millis_now().saturating_add(60_000);
+        store
+            .append(
+                "expired-1",
+                CheckpointRow::new(0, "Start", "gate").suspended_until(past_ms),
+            )
+            .await
+            .unwrap();
+        store
+            .append(
+                "active-1",
+                CheckpointRow::new(0, "Start", "gate").suspended_until(future_ms),
+            )
+            .await
+            .unwrap();
+
+        let wf = Workflow::bare()
+            .register(
+                TestState::Start,
+                ExpiringGate {
+                    ttl: Duration::from_secs(60),
+                },
+            )
+            .add_exit_state(TestState::Complete)
+            .with_checkpoint_store(store.clone());
+
+        assert_eq!(wf.resume_expired("active-1").await.unwrap(), None);
+        let results = wf.sweep_expired().await.unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].0, "expired-1");
+        assert_eq!(results[0].1.as_ref().unwrap(), &TestState::Complete);
+
+        // Verify fresh park stores deadline_ms on Suspended row.
+        let wf_park = Workflow::bare()
+            .register(
+                TestState::Start,
+                ExpiringGate {
+                    ttl: Duration::from_secs(30),
+                },
+            )
+            .add_exit_state(TestState::Complete)
+            .with_checkpoint_store(store.clone())
+            .with_workflow_id("fresh-park");
+        assert_eq!(
+            wf_park.orchestrate(TestState::Start).await.unwrap(),
+            TestState::Start
+        );
+        let rows = store.load_run("fresh-park").await.unwrap();
+        assert_eq!(rows.last().unwrap().kind, RowKind::Suspended);
+        assert!(rows.last().unwrap().deadline_ms().is_some());
+    }
+
+    struct CompensatedStep {
+        compensated: Arc<AtomicUsize>,
+    }
+    #[crate::saga::task]
+    impl crate::saga::CompensatableTask<TestState> for CompensatedStep {
+        type Output = u32;
+        fn name(&self) -> std::borrow::Cow<'static, str> {
+            std::borrow::Cow::Borrowed("comp_step")
+        }
+        async fn run(&self, _res: &Resources) -> Result<(TestState, u32), CanoError> {
+            Ok((TestState::Process, 7))
+        }
+        async fn compensate(&self, _res: &Resources, _output: u32) -> Result<(), CanoError> {
+            self.compensated.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct DefaultTimeoutGate;
+    #[crate::task::suspend]
+    impl SuspendTask<TestState> for DefaultTimeoutGate {
+        type Input = bool;
+        fn deadline(&self, _res: &Resources) -> Option<Duration> {
+            Some(Duration::from_millis(1))
+        }
+        async fn suspend(&self, _res: &Resources) -> Result<(), CanoError> {
+            Ok(())
+        }
+        async fn resume(&self, _res: &Resources, _ok: bool) -> Result<TestState, CanoError> {
+            Ok(TestState::Complete)
+        }
+    }
+
+    #[tokio::test]
+    async fn suspend_default_on_timeout_drains_compensation_stack_and_clears_log() {
+        let store = Arc::new(InMemoryCheckpointStore::new());
+        let compensated = Arc::new(AtomicUsize::new(0));
+        let wf = Workflow::bare()
+            .register(
+                TestState::Start,
+                CompensatedStep {
+                    compensated: Arc::clone(&compensated),
+                },
+            )
+            .register(TestState::Process, DefaultTimeoutGate)
+            .add_exit_state(TestState::Complete)
+            .with_checkpoint_store(store.clone())
+            .with_workflow_id("expired-saga");
+
+        // Parks at Process with deadline 1ms.
+        assert_eq!(
+            wf.orchestrate(TestState::Start).await.unwrap(),
+            TestState::Process
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        let err = wf.resume_expired("expired-saga").await.unwrap_err();
+        assert_eq!(err.category(), "timeout");
+        assert_eq!(compensated.load(Ordering::SeqCst), 1);
+        assert!(store.load_run("expired-saga").await.unwrap().is_empty());
     }
 }

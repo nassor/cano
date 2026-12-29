@@ -1354,6 +1354,7 @@ where
                 workflow_id,
                 Vec::new(),
                 std::collections::HashMap::new(),
+                std::collections::HashMap::new(),
                 None,
                 Vec::new(),
                 0,

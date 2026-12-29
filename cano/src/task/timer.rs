@@ -153,6 +153,34 @@ pub enum TimerOutcome {
     Duration(Duration),
     /// Sleep until this monotonic [`Instant`], then transition. A past instant fires immediately.
     Until(Instant),
+    /// Sleep until this absolute Unix epoch timestamp (milliseconds), then transition.
+    /// Survives process restarts when a checkpoint store is attached.
+    UntilUnixMillis(u64),
+}
+
+impl TimerOutcome {
+    /// Build a durable wall-clock deadline from a `chrono::DateTime<Utc>`.
+    #[cfg(feature = "scheduler")]
+    #[must_use]
+    pub fn until_utc(dt: chrono::DateTime<chrono::Utc>) -> Self {
+        let ms = u64::try_from(dt.timestamp_millis()).unwrap_or(0);
+        Self::UntilUnixMillis(ms)
+    }
+
+    /// Resolve this outcome to an absolute Unix epoch millisecond deadline.
+    pub(crate) fn to_unix_millis(&self) -> u64 {
+        let now_ms = crate::rt::unix_millis_now();
+        match self {
+            Self::Duration(d) => {
+                now_ms.saturating_add(u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+            }
+            Self::Until(i) => {
+                let rem = i.saturating_duration_since(Instant::now());
+                now_ms.saturating_add(u64::try_from(rem.as_millis()).unwrap_or(u64::MAX))
+            }
+            Self::UntilUnixMillis(ms) => *ms,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -263,8 +291,54 @@ where
         TimerOutcome::Duration(d) => crate::rt::sleep(d).await,
         // `sleep_until` resolves immediately for a deadline already in the past.
         TimerOutcome::Until(i) => crate::rt::sleep_until(crate::rt::instant_from_std(i)).await,
+        TimerOutcome::UntilUnixMillis(ms) => {
+            let rem = ms.saturating_sub(crate::rt::unix_millis_now());
+            if rem > 0 {
+                crate::rt::sleep(Duration::from_millis(rem)).await;
+            }
+        }
     }
     t.after_wait(res).await
+}
+
+/// Type-erased view of a [`TimerTask`] enabling the engine to persist
+/// [`RowKind::TimerDeadline`](crate::checkpoint::RowKind::TimerDeadline) between
+/// `wait()` and `after_wait()`.
+pub(crate) trait ErasedTimerTask<TState>: Send + Sync
+where
+    TState: Clone + Send + Sync + 'static,
+{
+    fn wait<'a>(
+        &'a self,
+        res: &'a Resources,
+    ) -> futures_util::future::BoxFuture<'a, Result<TimerOutcome, CanoError>>;
+
+    fn after_wait<'a>(
+        &'a self,
+        res: &'a Resources,
+    ) -> futures_util::future::BoxFuture<'a, Result<TState, CanoError>>;
+}
+
+pub(crate) struct TimerAdapter<T>(pub T);
+
+impl<TState, T> ErasedTimerTask<TState> for TimerAdapter<T>
+where
+    TState: Clone + fmt::Debug + Send + Sync + 'static,
+    T: TimerTask<TState> + 'static,
+{
+    fn wait<'a>(
+        &'a self,
+        res: &'a Resources,
+    ) -> futures_util::future::BoxFuture<'a, Result<TimerOutcome, CanoError>> {
+        Box::pin(self.0.wait(res))
+    }
+
+    fn after_wait<'a>(
+        &'a self,
+        res: &'a Resources,
+    ) -> futures_util::future::BoxFuture<'a, Result<TState, CanoError>> {
+        Box::pin(self.0.after_wait(res))
+    }
 }
 
 // ---------------------------------------------------------------------------

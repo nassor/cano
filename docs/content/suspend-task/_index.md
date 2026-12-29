@@ -15,7 +15,10 @@ template = "section.html"
 <p>
 A <code>SuspendTask</code> parks a run at its state. When the engine enters the state it runs
 <code>suspend</code> (typically to notify someone), records a checkpoint row and returns
-<code>Ok(state)</code> from <code>orchestrate</code>. Later, <code>Workflow::resume_with(id, &amp;input)</code>
+<code>Ok(state)</code> from <code>orchestrate</code>. Optional <code>deadline()</code> and
+<code>on_timeout()</code> methods attach a durable expiration timestamp to the
+<code>RowKind::Suspended</code> row, which <code>Workflow::resume_expired</code> and
+<code>Workflow::sweep_expired</code> trigger once elapsed. Later, <code>Workflow::resume_with(id, &amp;input)</code>
 delivers a typed input, the engine runs <code>resume</code> with it and the workflow continues. The
 pause can last days and span process restarts, because only the
 <a href="../recovery/">checkpoint store</a> and your own storage carry state across it. It is one of the

@@ -4,6 +4,10 @@
 
 ### Added
 
+- Durable wall-clock `TimerTask` recovery via `RowKind::TimerDeadline` (index `6`) and
+  `TimerOutcome::UntilUnixMillis` (`until_utc` with `scheduler`), plus `SuspendTask::deadline`,
+  `SuspendTask::on_timeout`, `CheckpointRow::suspended_until`, `CheckpointRow::deadline_ms`,
+  `RunSummary::suspend_deadline_ms`, `Workflow::resume_expired`, and `Workflow::sweep_expired`.
 - `DurableBlackboard` (`cano::blackboard::DurableBlackboard`, re-exported at root and prelude) and
   `RowKind::StateSnapshot` (index `5`) for automatic JSON checkpointing and restore of run state
   across crashes and `SuspendTask` pauses.

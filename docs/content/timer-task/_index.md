@@ -15,7 +15,7 @@ template = "section.html"
 <p>
 A <code>TimerTask</code> decides how long to wait, the engine sleeps once, and then the task decides
 where to go next. There is no loop and no condition re-check: a 30-minute timer schedules one
-runtime sleep (<code>tokio::time::sleep</code> on native, WASI Preview 3 monotonic clock on <code>wasm</code>) and wakes a single time. It is one of the
+runtime sleep (<code>tokio::time::sleep</code> on native, WASI Preview 3 monotonic clock on <code>wasm</code>) and wakes a single time. With a checkpoint store attached, the engine persists the resolved absolute deadline as a <code>RowKind::TimerDeadline</code> row (and <code>TimerOutcome::UntilUnixMillis</code> accepts explicit epoch timestamps), so a resumed run sleeps only the remaining time instead of restarting <code>wait()</code>. It is one of the
 <a href="../task/">Task</a> family of processing models, alongside
 <a href="../router-task/">RouterTask</a>, <a href="../poll-task/">PollTask</a>,
 <a href="../batch-task/">BatchTask</a>, <a href="../stepped-task/">SteppedTask</a>,

@@ -108,6 +108,9 @@ pub enum RowKind {
     /// A JSON snapshot of a [`DurableBlackboard`](crate::DurableBlackboard),
     /// written after state mutations and restored on resume.
     StateSnapshot,
+    /// An absolute Unix epoch millisecond deadline persisted for a `TimerTask`
+    /// so a resumed run sleeps only the remaining time instead of restarting `wait()`.
+    TimerDeadline,
 }
 
 /// One recorded FSM transition.
@@ -175,10 +178,40 @@ impl CheckpointRow {
     }
 
     /// Mark this row as [`RowKind::Suspended`]: a `SuspendTask` parked the run at this
-    /// state. Builder-style: `CheckpointRow::new(..).suspended()`.
+    /// state with no expiration deadline.
     pub fn suspended(mut self) -> Self {
         self.kind = RowKind::Suspended;
         self
+    }
+
+    /// Mark this row as [`RowKind::Suspended`] with an expiration deadline in Unix epoch
+    /// milliseconds stored in `output_blob`.
+    pub fn suspended_until(mut self, deadline_ms: u64) -> Self {
+        self.kind = RowKind::Suspended;
+        self.output_blob = Some(deadline_ms.to_le_bytes().to_vec());
+        self
+    }
+
+    /// Mark this row as [`RowKind::TimerDeadline`] carrying an absolute Unix epoch
+    /// millisecond deadline in `output_blob`.
+    pub fn with_timer_deadline(mut self, deadline_ms: u64) -> Self {
+        self.kind = RowKind::TimerDeadline;
+        self.output_blob = Some(deadline_ms.to_le_bytes().to_vec());
+        self
+    }
+
+    /// Decode an 8-byte little-endian Unix epoch millisecond deadline from
+    /// [`RowKind::TimerDeadline`] or [`RowKind::Suspended`] rows.
+    #[must_use]
+    pub fn deadline_ms(&self) -> Option<u64> {
+        match self.kind {
+            RowKind::TimerDeadline | RowKind::Suspended => self
+                .output_blob
+                .as_deref()
+                .and_then(|b| <[u8; 8]>::try_from(b).ok())
+                .map(u64::from_le_bytes),
+            _ => None,
+        }
     }
 
     /// Attach a `SuspendTask` input blob and mark the row as [`RowKind::ResumeInput`].
@@ -249,6 +282,8 @@ pub struct RunSummary {
     pub row_count: usize,
     /// Derived status of the run.
     pub status: RunStatus,
+    /// Optional expiration deadline (Unix epoch ms) when parked at a `SuspendTask`.
+    pub suspend_deadline_ms: Option<u64>,
 }
 
 impl RunSummary {
@@ -275,6 +310,11 @@ impl RunSummary {
             RowKind::ResumeInput => RunStatus::ResumePending,
             _ => RunStatus::InProgress,
         };
+        let suspend_deadline_ms = if last.kind == RowKind::Suspended {
+            last.deadline_ms()
+        } else {
+            None
+        };
         Some(Self {
             workflow_id: workflow_id.into(),
             last_sequence: last.sequence,
@@ -285,6 +325,7 @@ impl RunSummary {
             updated_at_ms,
             row_count: rows.len(),
             status,
+            suspend_deadline_ms,
         })
     }
 }
