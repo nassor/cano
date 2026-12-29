@@ -4,6 +4,8 @@
 
 ### Added
 
+- `Workflow::with_max_transitions` and `CanoError::MaxTransitionsExceeded` to guard against
+  runaway FSM loops (counting prior `StateEntry` rows on resume and draining sagas on trip).
 - `CanoError::Permanent(Box<CanoError>)`, `CanoError::permanent`, `CanoError::is_permanent`, and
   `CanoError::retry_after` for classifying non-retryable errors and inspecting rate-limit delays.
 - `TaskConfig::with_retry_if` predicate and `TaskConfig::with_respect_retry_after` (defaults to

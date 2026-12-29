@@ -214,8 +214,11 @@ its error is the one returned; a <code>teardown</code> error is returned only wh
 <dt><code>CanoError::Cancelled</code></dt>
 <dd>The <code>CancellationToken</code> passed to <code>orchestrate_with_token</code> or <code>resume_from_with_token</code> was cancelled. The in-flight task is aborted and the compensation stack is drained. It surfaces under <code>CanoError::WithStateContext</code>, or under <code>CompensationFailed</code> on a dirty rollback. Test for it with <code>err.is_cancelled()</code>; see <a href="../../resilience/#cancellation">Resilience: cooperative cancellation</a>.</dd>
 
+<dt><code>CanoError::MaxTransitionsExceeded</code></dt>
+<dd>The run reached the cap set by <code>Workflow::with_max_transitions()</code> before entering an exit state. Any completed saga compensations drain before the error returns under <code>CanoError::WithStateContext</code>. Fix the cycle or raise the limit.</dd>
+
 <dt><code>CanoError::Configuration</code></dt>
-<dd>Raised before the run starts. <code>validate()</code> rejects a missing handler or exit state, a <code>PartialTimeout</code> strategy without a timeout, a <code>Percentage</code> outside <code>(0.0, 1.0]</code>, a bulkhead of 0, or two compensatable states with one task <code>name()</code>. Add <code>.with_timeout(duration)</code> to the <code>JoinConfig</code>, correct the value, or override <code>name()</code> on one compensatable task.</dd>
+<dd>Raised before the run starts. <code>validate()</code> rejects a missing handler or exit state, a <code>max_transitions</code> of 0, a <code>PartialTimeout</code> strategy without a timeout, a <code>Percentage</code> outside <code>(0.0, 1.0]</code>, a bulkhead of 0, or two compensatable states with one task <code>name()</code>. Add <code>.with_timeout(duration)</code> to the <code>JoinConfig</code>, correct the value, or override <code>name()</code> on one compensatable task.</dd>
 
 <dt><code>CanoError::Timeout</code></dt>
 <dd>The per-attempt timeout from <code>TaskConfig::with_attempt_timeout()</code> elapsed. Raise it or speed up the task, and add a <code>RetryMode</code> if the delay is transient.</dd>

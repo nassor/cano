@@ -238,6 +238,9 @@ where
     /// [`compensation_timeout`](Self::compensation_timeout) (or a sensible default).
     /// `None` by default — workflows without this budget keep their zero-cost behavior.
     pub(crate) total_timeout: Option<Duration>,
+    /// Optional cap on non-exit state dispatches per run (guards against cyclic
+    /// FSM loops). `None` by default — zero overhead when unset.
+    max_transitions: Option<usize>,
     /// Optional bound on the saga compensation drain after a total-timeout trip.
     /// When unset, the engine derives a default from the remaining wall-clock budget.
     pub(crate) compensation_timeout: Option<Duration>,
@@ -287,6 +290,7 @@ where
             states: FxHashMap::default(),
             resources: Arc::new(resources),
             total_timeout: None,
+            max_transitions: None,
             compensation_timeout: None,
             exit_states: Vec::new(),
             exit_labels: Vec::new(),
@@ -385,6 +389,22 @@ where
     /// ```
     pub fn with_total_timeout(mut self, timeout: Duration) -> Self {
         self.total_timeout = Some(timeout);
+        self
+    }
+
+    /// Cap the number of non-exit state dispatches allowed in a single run.
+    ///
+    /// Guards cyclic workflows (or AI agent loops) from running indefinitely.
+    /// When the limit is exceeded, the engine drains the saga compensation stack
+    /// and returns [`CanoError::MaxTransitionsExceeded`] wrapped in
+    /// [`CanoError::WithStateContext`]. On [`resume_from`](Self::resume_from),
+    /// prior persisted `StateEntry` rows count toward the same limit.
+    ///
+    /// `limit` must be greater than `0`; [`validate`](Self::validate) rejects `0`
+    /// with [`CanoError::Configuration`].
+    pub fn with_max_transitions(mut self, limit: usize) -> Self {
+        self.max_transitions = Some(limit);
+        self.validated = OnceLock::new();
         self
     }
 
@@ -757,6 +777,11 @@ where
     /// assert!(workflow.validate().is_ok());
     /// ```
     pub fn validate(&self) -> Result<(), CanoError> {
+        if self.max_transitions == Some(0) {
+            return Err(CanoError::configuration(
+                "max_transitions must be greater than 0",
+            ));
+        }
         if self.states.is_empty() {
             return Err(CanoError::configuration(
                 "Workflow has no registered state handlers",
@@ -1066,6 +1091,7 @@ where
                 std::collections::HashMap::new(),
                 None,
                 Vec::new(),
+                0,
                 total_budget,
                 token,
             )
@@ -1127,6 +1153,7 @@ where
             states: self.states.clone(),
             resources: Arc::clone(&self.resources),
             total_timeout: self.total_timeout,
+            max_transitions: self.max_transitions,
             compensation_timeout: self.compensation_timeout,
             exit_states: self.exit_states.clone(),
             exit_labels: self.exit_labels.clone(),
@@ -1151,6 +1178,7 @@ where
             .field("states", &format!("{} states", self.states.len()))
             .field("exit_states", &self.exit_states)
             .field("total_timeout", &self.total_timeout)
+            .field("max_transitions", &self.max_transitions)
             .field("compensation_timeout", &self.compensation_timeout)
             .field("workflow_id", &self.workflow_id)
             .field("workflow_version", &self.workflow_version)

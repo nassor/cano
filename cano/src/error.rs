@@ -341,6 +341,15 @@ pub enum CanoError {
         output_blob: Vec<u8>,
     },
 
+    /// A workflow exceeded its configured transition limit
+    /// ([`Workflow::with_max_transitions`](crate::workflow::Workflow::with_max_transitions)).
+    MaxTransitionsExceeded {
+        /// Number of non-exit state dispatches already performed in this run.
+        count: usize,
+        /// Configured maximum from `with_max_transitions`.
+        limit: usize,
+    },
+
     /// A non-retryable failure wrapped to short-circuit task and batch retry loops.
     ///
     /// Constructed via [`CanoError::permanent`], which avoids double-wrapping an
@@ -523,6 +532,11 @@ impl CanoError {
         }
     }
 
+    /// Create a new max-transitions-exceeded error.
+    pub fn max_transitions_exceeded(count: usize, limit: usize) -> Self {
+        CanoError::MaxTransitionsExceeded { count, limit }
+    }
+
     /// Wrap `source` as a permanent, non-retryable error.
     ///
     /// If `source` is already [`CanoError::Permanent`], it is returned unchanged
@@ -621,6 +635,7 @@ impl CanoError {
             CanoError::OrphanedCompensation { .. } => {
                 "compensation entry has no registered compensator"
             }
+            CanoError::MaxTransitionsExceeded { .. } => "workflow max transitions exceeded",
             CanoError::Permanent(source) => source.message(),
             CanoError::WithStateContext { source, .. } => source.message(),
         }
@@ -707,6 +722,7 @@ impl CanoError {
             CanoError::ResourceDuplicateKey(_) => "resource_duplicate_key",
             CanoError::WorkflowVersionMismatch { .. } => "workflow_version_mismatch",
             CanoError::OrphanedCompensation { .. } => "orphaned_compensation",
+            CanoError::MaxTransitionsExceeded { .. } => "max_transitions_exceeded",
             CanoError::Permanent(_) => "permanent",
             CanoError::WithStateContext { .. } => "with_state_context",
         }
@@ -765,6 +781,10 @@ impl std::fmt::Display for CanoError {
                 f,
                 "No compensator registered for task {task_id:?} — output_blob ({} bytes) was kept for manual recovery",
                 output_blob.len()
+            ),
+            CanoError::MaxTransitionsExceeded { count, limit } => write!(
+                f,
+                "Workflow exceeded max_transitions limit: count={count}, limit={limit}"
             ),
             CanoError::Permanent(source) => write!(f, "Permanent error: {source}"),
             CanoError::WithStateContext {

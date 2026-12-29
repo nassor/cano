@@ -366,6 +366,10 @@ where
         // a failure after the resume point surfaces the full transition history
         // — including states the original run visited before the crash.
         prior_transitions: Vec<TState>,
+        // Total number of non-exit state dispatches performed prior to this
+        // call (uncapped; unlike `prior_transitions` which is bounded at
+        // `MAX_TRANSITION_PATH` for error reporting).
+        prior_transition_count: usize,
         // Wall-clock budget for the entire FSM call: `(start_instant, limit)`.
         // When `Some`, each per-iteration step future is wrapped in
         // `tokio::time::timeout_at(start + limit, ...)` and a trip surfaces as
@@ -379,6 +383,7 @@ where
     ) -> Result<TState, CanoError> {
         let mut current_state = initial_state;
         let mut sequence = start_sequence;
+        let mut transitions = prior_transition_count;
         // Path of states entered so far (one push per loop iteration, including
         // router states and the terminal exit state). Kept inline on the stack
         // for `<= 8` transitions and promoted to a bounded `VecDeque` ring buffer
@@ -564,6 +569,23 @@ where
                     )
                     .await;
             };
+
+            if let Some(limit) = self.max_transitions
+                && transitions >= limit
+            {
+                let err = CanoError::max_transitions_exceeded(transitions, limit);
+                return self
+                    .wrap_and_drain(
+                        workflow_id.as_deref(),
+                        compensation_stack,
+                        &current_state,
+                        transitions_so_far.as_slice(),
+                        err,
+                        total_budget,
+                    )
+                    .await;
+            }
+            transitions = transitions.saturating_add(1);
 
             #[cfg(feature = "tracing")]
             debug!(current_state = ?current_state, "Executing state");
@@ -4171,5 +4193,124 @@ mod engine_contract_tests {
         assert!(matches!(from_big, TransitionPath::Ring(_)));
         let expected_big: Vec<usize> = (100 - MAX_TRANSITION_PATH..100).collect();
         assert_eq!(from_big.as_slice(), expected_big.as_slice());
+    }
+}
+
+#[cfg(all(test, feature = "runtime-tokio"))]
+mod max_transitions_tests {
+    use crate::checkpoint::{CheckpointRow, CheckpointStore};
+    use crate::error::CanoError;
+    use crate::resource::Resources;
+    use crate::testing::InMemoryCheckpointStore;
+    use crate::workflow::Workflow;
+    use crate::workflow::test_support::{SimpleTask, TestState};
+    use std::borrow::Cow;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn validate_rejects_zero_max_transitions() {
+        let wf = Workflow::bare()
+            .register(TestState::Start, SimpleTask::new(TestState::Complete))
+            .add_exit_state(TestState::Complete)
+            .with_max_transitions(0);
+        let err = wf.validate().unwrap_err();
+        assert!(matches!(err, CanoError::Configuration(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn max_transitions_allows_exact_limit_and_trips_on_cycle() {
+        // Exact limit: Start -> Process -> Complete = 2 non-exit dispatches.
+        let ok_wf = Workflow::bare()
+            .register(TestState::Start, SimpleTask::new(TestState::Process))
+            .register(TestState::Process, SimpleTask::new(TestState::Complete))
+            .add_exit_state(TestState::Complete)
+            .with_max_transitions(2);
+        assert_eq!(
+            ok_wf.orchestrate(TestState::Start).await.unwrap(),
+            TestState::Complete
+        );
+
+        // Cycle: Start -> Process -> Start -> ... trips at limit 3.
+        let cyclic = Workflow::bare()
+            .register(TestState::Start, SimpleTask::new(TestState::Process))
+            .register(TestState::Process, SimpleTask::new(TestState::Start))
+            .add_exit_state(TestState::Complete)
+            .with_max_transitions(3);
+        let err = cyclic.orchestrate(TestState::Start).await.unwrap_err();
+        assert!(
+            matches!(
+                err.inner(),
+                CanoError::MaxTransitionsExceeded { count: 3, limit: 3 }
+            ),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn max_transitions_counts_prior_checkpoint_rows_on_resume() {
+        let store = Arc::new(InMemoryCheckpointStore::new());
+        // Persist 2 prior transitions (Start -> Process) crashing at Start.
+        store
+            .append("mt-run", CheckpointRow::new(0, "Start", "t"))
+            .await
+            .unwrap();
+        store
+            .append("mt-run", CheckpointRow::new(1, "Process", "t"))
+            .await
+            .unwrap();
+        store
+            .append("mt-run", CheckpointRow::new(2, "Start", "t"))
+            .await
+            .unwrap();
+
+        let wf = Workflow::bare()
+            .register(TestState::Start, SimpleTask::new(TestState::Process))
+            .register(TestState::Process, SimpleTask::new(TestState::Complete))
+            .add_exit_state(TestState::Complete)
+            .with_checkpoint_store(store)
+            .with_max_transitions(3);
+
+        // 2 prior + 1 resumed (Start -> Process) = 3, then Process would be #4 -> trip.
+        let err = wf.resume_from("mt-run").await.unwrap_err();
+        assert!(
+            matches!(
+                err.inner(),
+                CanoError::MaxTransitionsExceeded { count: 3, limit: 3 }
+            ),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn max_transitions_drains_saga_compensations() {
+        let undone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        struct CompTask(Arc<std::sync::atomic::AtomicBool>);
+        #[crate::saga::task]
+        impl crate::saga::CompensatableTask<TestState> for CompTask {
+            type Output = u8;
+            fn name(&self) -> Cow<'static, str> {
+                "comp-mt".into()
+            }
+            async fn run(&self) -> Result<(TestState, u8), CanoError> {
+                Ok((TestState::Process, 1))
+            }
+            async fn compensate(&self, _res: &Resources, _out: u8) -> Result<(), CanoError> {
+                self.0.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let wf = Workflow::bare()
+            .register(TestState::Start, CompTask(Arc::clone(&undone)))
+            .register(TestState::Process, SimpleTask::new(TestState::Start))
+            .add_exit_state(TestState::Complete)
+            .with_max_transitions(2);
+        let err = wf.orchestrate(TestState::Start).await.unwrap_err();
+        assert!(matches!(
+            err.inner(),
+            CanoError::MaxTransitionsExceeded { .. }
+        ));
+        assert!(undone.load(Ordering::SeqCst), "saga must drain on trip");
     }
 }

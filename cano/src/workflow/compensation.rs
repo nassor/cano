@@ -69,6 +69,7 @@ pub(super) struct RehydratedRun<TState> {
     pub(super) compensation_stack: Vec<CompensationEntry>,
     pub(super) resume_cursors: HashMap<String, Vec<u8>>,
     pub(super) prior_transitions: Vec<TState>,
+    pub(super) prior_transition_count: usize,
 }
 
 impl<TState> RehydratedRun<TState>
@@ -174,8 +175,10 @@ where
 
         let mut prior_transitions: VecDeque<TState> =
             VecDeque::with_capacity(super::execution::MAX_TRANSITION_PATH);
+        let mut prior_transition_count: usize = 0;
         for (seq, label) in state_entries {
             if seq < cutoff {
+                prior_transition_count = prior_transition_count.saturating_add(1);
                 match resolve_state(label) {
                     Some(state) => {
                         if prior_transitions.len() == super::execution::MAX_TRANSITION_PATH {
@@ -203,6 +206,7 @@ where
             compensation_stack,
             resume_cursors,
             prior_transitions: prior_transitions.into(),
+            prior_transition_count,
         }
     }
 }
@@ -807,6 +811,7 @@ where
             compensation_stack,
             resume_cursors,
             prior_transitions,
+            prior_transition_count,
         } = RehydratedRun::<TState>::from_rows(
             &rows,
             &resume_label,
@@ -843,6 +848,7 @@ where
             resume_cursors,
             resume_input,
             prior_transitions,
+            prior_transition_count,
             total_budget,
             token,
         );
