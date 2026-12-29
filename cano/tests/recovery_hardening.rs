@@ -262,7 +262,8 @@ async fn codec_v2_write_id_rows_decode_with_distinct_payloads() {
     let expected = vec![
         CheckpointRow::new(0, "Start", "t0")
             .with_output(vec![1, 2, 3])
-            .with_workflow_version(5),
+            .with_workflow_version(5)
+            .with_created_at_ms(0),
     ];
     assert_eq!(store.load_run("run-a").await.unwrap(), expected);
     assert_eq!(store.load_run("run-b").await.unwrap(), expected);

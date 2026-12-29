@@ -253,6 +253,18 @@ mod backend {
     }
 }
 
+/// Current wall-clock time as milliseconds since the Unix epoch.
+///
+/// Works on both native (`runtime-tokio`) and WASI Preview 3 (`wasm`) targets
+/// without pulling in `chrono`. Returns `0` if the system clock precedes the
+/// epoch and saturates at `u64::MAX`.
+#[inline]
+pub(crate) fn unix_millis_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
 pub(crate) use backend::{
     Instant, JoinSet, SleepBox, deadline_after, instant_from_std, is_elapsed, sleep, sleep_until,
     sleep_until_boxed, timeout, timeout_at, yield_now,

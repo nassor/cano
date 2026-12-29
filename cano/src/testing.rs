@@ -66,7 +66,7 @@ use std::time::Duration;
 
 use crate::sync::Mutex;
 
-use crate::checkpoint::{CheckpointRow, CheckpointStore};
+use crate::checkpoint::{CheckpointRow, CheckpointStore, RunFilter, RunSummary};
 use crate::error::CanoError;
 use crate::observer::WorkflowObserver;
 use crate::task::{Task, TaskConfig};
@@ -437,6 +437,27 @@ impl CheckpointStore for InMemoryCheckpointStore {
         self.inner.lock().remove(workflow_id);
         Ok(())
     }
+
+    async fn list_runs(&self, filter: &RunFilter) -> Result<Vec<RunSummary>, CanoError> {
+        let runs = self.inner.lock();
+        let mut results: Vec<RunSummary> = runs
+            .iter()
+            .filter_map(|(id, rows)| {
+                if let Some(prefix) = &filter.prefix
+                    && !id.starts_with(prefix)
+                {
+                    return None;
+                }
+                let summary = RunSummary::from_rows(id.clone(), rows)?;
+                filter.matches(&summary).then_some(summary)
+            })
+            .collect();
+        results.sort_by(|a, b| a.workflow_id.cmp(&b.workflow_id));
+        if let Some(limit) = filter.limit {
+            results.truncate(limit);
+        }
+        Ok(results)
+    }
 }
 
 /// A [`Task`] that panics on its first `n` attempts, then transitions to a
@@ -699,9 +720,16 @@ pub async fn assert_checkpoint_store_contract(store: &dyn CheckpointStore, names
     );
 
     // 5. Ids sharing a prefix are isolated, including under `clear`.
+    let mut iso_rows = Vec::with_capacity(isolated.len());
     for (n, workflow_id) in isolated.iter().enumerate() {
         let row = CheckpointRow::new(0, format!("isolated-{n}"), "t");
-        must("isolation", "append", store.append(workflow_id, row)).await;
+        must(
+            "isolation",
+            "append",
+            store.append(workflow_id, row.clone()),
+        )
+        .await;
+        iso_rows.push(row);
     }
     must("isolation", "clear", store.clear(&isolated[0])).await;
     for (n, workflow_id) in isolated.iter().enumerate() {
@@ -709,7 +737,7 @@ pub async fn assert_checkpoint_store_contract(store: &dyn CheckpointStore, names
         let expected: Vec<CheckpointRow> = if n == 0 {
             Vec::new()
         } else {
-            vec![CheckpointRow::new(0, format!("isolated-{n}"), "t")]
+            vec![iso_rows[n].clone()]
         };
         assert_eq!(
             rows, expected,
@@ -742,15 +770,22 @@ pub async fn assert_checkpoint_store_contract(store: &dyn CheckpointStore, names
     );
 
     // 7. Awkward ids round-trip and stay isolated.
+    let mut awkward_rows = Vec::with_capacity(awkward.len());
     for (n, workflow_id) in awkward.iter().enumerate() {
         let row = CheckpointRow::new(0, format!("awkward-{n}"), "t");
-        must("awkward ids", "append", store.append(workflow_id, row)).await;
+        must(
+            "awkward ids",
+            "append",
+            store.append(workflow_id, row.clone()),
+        )
+        .await;
+        awkward_rows.push(row);
     }
     for (n, workflow_id) in awkward.iter().enumerate() {
         let rows = must("awkward ids", "load_run", store.load_run(workflow_id)).await;
         assert_eq!(
             rows,
-            [CheckpointRow::new(0, format!("awkward-{n}"), "t")],
+            [awkward_rows[n].clone()],
             "checkpoint store contract [awkward ids]: wrong rows for {workflow_id:?}"
         );
     }
@@ -888,6 +923,91 @@ pub async fn assert_checkpoint_store_contract(store: &dyn CheckpointStore, names
         after.is_empty(),
         "checkpoint store contract [concurrent load+clear]: rows remained after clear: {after:?}"
     );
+
+    // 12. list_runs filters by prefix, status, older_than_ms, and limit.
+    let list_a = id("list/a");
+    let list_b = id("list/b");
+    let list_c = id("other/c");
+    for wf in [&list_a, &list_b, &list_c] {
+        must("list_runs setup", "clear", store.clear(wf)).await;
+    }
+    must(
+        "list_runs",
+        "append list/a",
+        store.append(
+            &list_a,
+            CheckpointRow::new(0, "Wait", "t")
+                .suspended()
+                .with_created_at_ms(1_000),
+        ),
+    )
+    .await;
+    must(
+        "list_runs",
+        "append list/b",
+        store.append(
+            &list_b,
+            CheckpointRow::new(0, "Work", "t").with_created_at_ms(5_000),
+        ),
+    )
+    .await;
+    must(
+        "list_runs",
+        "append other/c",
+        store.append(
+            &list_c,
+            CheckpointRow::new(0, "Work", "t").with_created_at_ms(1_000),
+        ),
+    )
+    .await;
+    let prefix = format!("{namespace}/list/");
+    let listed = must(
+        "list_runs",
+        "prefix",
+        store.list_runs(&RunFilter::new().with_prefix(&prefix)),
+    )
+    .await;
+    assert_eq!(
+        listed
+            .iter()
+            .map(|s| s.workflow_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![list_a.as_str(), list_b.as_str()]
+    );
+    let suspended = must(
+        "list_runs",
+        "status",
+        store.list_runs(
+            &RunFilter::new()
+                .with_prefix(&prefix)
+                .with_status(crate::checkpoint::RunStatus::Suspended),
+        ),
+    )
+    .await;
+    assert_eq!(suspended.len(), 1);
+    assert_eq!(suspended[0].workflow_id, list_a);
+    let older = must(
+        "list_runs",
+        "older_than_ms",
+        store.list_runs(
+            &RunFilter::new()
+                .with_prefix(&prefix)
+                .with_older_than_ms(2_000),
+        ),
+    )
+    .await;
+    assert_eq!(older.len(), 1);
+    assert_eq!(older[0].workflow_id, list_a);
+    let limited = must(
+        "list_runs",
+        "limit",
+        store.list_runs(&RunFilter::new().with_prefix(&prefix).with_limit(1)),
+    )
+    .await;
+    assert_eq!(limited.len(), 1);
+    for wf in [&list_a, &list_b, &list_c] {
+        must("list_runs cleanup", "clear", store.clear(wf)).await;
+    }
 
     for workflow_id in &ids {
         must("cleanup", "clear", store.clear(workflow_id)).await;

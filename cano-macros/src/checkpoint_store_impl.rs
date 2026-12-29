@@ -23,6 +23,8 @@ pub(crate) struct StoreTraitSpec {
     pub trait_ident: &'static str,
     /// `(method_name, display_signature)`
     pub required: &'static [(&'static str, &'static str)],
+    /// Optional trait methods allowed in inherent impls.
+    pub optional: &'static [(&'static str, &'static str)],
 }
 
 pub(crate) const CHECKPOINT_STORE: StoreTraitSpec = StoreTraitSpec {
@@ -42,6 +44,10 @@ pub(crate) const CHECKPOINT_STORE: StoreTraitSpec = StoreTraitSpec {
             "clear(&self, workflow_id: &str) -> Result<(), CanoError>",
         ),
     ],
+    optional: &[(
+        "list_runs",
+        "list_runs(&self, filter: &RunFilter) -> Result<Vec<RunSummary>, CanoError>",
+    )],
 };
 
 pub(crate) const SCHEDULER_STORE: StoreTraitSpec = StoreTraitSpec {
@@ -61,6 +67,7 @@ pub(crate) const SCHEDULER_STORE: StoreTraitSpec = StoreTraitSpec {
             "remove(&self, flow_id: &str) -> Result<(), CanoError>",
         ),
     ],
+    optional: &[],
 };
 
 pub(crate) fn expand(
@@ -88,6 +95,7 @@ pub(crate) fn expand(
     let allowed_names: Vec<String> = spec
         .required
         .iter()
+        .chain(spec.optional.iter())
         .map(|(n, _)| format!("`{n}`"))
         .collect();
 
@@ -95,7 +103,9 @@ pub(crate) fn expand(
         match it {
             ImplItem::Fn(f) => {
                 let name = f.sig.ident.to_string();
-                if !spec.required.iter().any(|(req, _)| *req == name) {
+                let is_allowed = spec.required.iter().any(|(req, _)| *req == name)
+                    || spec.optional.iter().any(|(opt, _)| *opt == name);
+                if !is_allowed {
                     errors.push(syn::Error::new_spanned(
                         &f.sig.ident,
                         format!(

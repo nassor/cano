@@ -4,6 +4,12 @@
 
 ### Added
 
+- **Breaking:** `CheckpointRow` now includes `created_at_ms: u64` (stamped automatically by
+  `CheckpointRow::new` via Unix epoch milliseconds; override with `with_created_at_ms`). Added
+  `RunStatus`, `RunSummary`, `RunFilter`, optional `CheckpointStore::list_runs` (implemented in
+  `RedbStore`, `PostgresStore`, `NatsStore`, and `InMemoryCheckpointStore`),
+  `Workflow::inspect_run`, and `Workflow::list_runs`. `store::codec` writes `ROW_TAG_V3`/`V4`
+  while continuing to decode `V1`/`V2` and legacy untagged rows.
 - `RunOptions`, `Workflow::orchestrate_with`, `Workflow::resume_from_with`,
   `Workflow::setup_resources`, and `Workflow::teardown_resources` for reusing a single validated
   `Workflow` across concurrent runs with layered per-run `Resources` overlays. Updated the

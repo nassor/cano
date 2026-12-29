@@ -4717,3 +4717,56 @@ mod run_options_tests {
         assert_eq!(cfg.teardowns.load(Ordering::SeqCst), 1);
     }
 }
+
+#[cfg(all(test, feature = "runtime-tokio"))]
+mod run_discovery_tests {
+    use crate::checkpoint::{CheckpointRow, CheckpointStore, RunFilter, RunStatus};
+    use crate::testing::InMemoryCheckpointStore;
+    use crate::workflow::Workflow;
+    use crate::workflow::test_support::{SimpleTask, TestState};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn inspect_run_and_list_runs_classify_statuses() {
+        let store = Arc::new(InMemoryCheckpointStore::new());
+        store
+            .append("in-prog", CheckpointRow::new(0, "Start", "t"))
+            .await
+            .unwrap();
+        store
+            .append("parked", CheckpointRow::new(0, "Process", "t").suspended())
+            .await
+            .unwrap();
+        store
+            .append("done", CheckpointRow::new(0, "Complete", "t"))
+            .await
+            .unwrap();
+
+        let wf = Workflow::bare()
+            .register(TestState::Start, SimpleTask::new(TestState::Complete))
+            .register(TestState::Process, SimpleTask::new(TestState::Complete))
+            .add_exit_state(TestState::Complete)
+            .with_checkpoint_store(store);
+
+        assert!(wf.inspect_run("missing").await.unwrap().is_none());
+        assert_eq!(
+            wf.inspect_run("in-prog").await.unwrap().unwrap().status,
+            RunStatus::InProgress
+        );
+        assert_eq!(
+            wf.inspect_run("parked").await.unwrap().unwrap().status,
+            RunStatus::Suspended
+        );
+        assert_eq!(
+            wf.inspect_run("done").await.unwrap().unwrap().status,
+            RunStatus::Completed
+        );
+
+        let completed = wf
+            .list_runs(&RunFilter::new().with_status(RunStatus::Completed))
+            .await
+            .unwrap();
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].workflow_id, "done");
+    }
+}

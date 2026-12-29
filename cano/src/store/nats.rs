@@ -126,7 +126,7 @@ use futures_util::StreamExt;
 use super::retry::{self, Failure};
 use super::{codec, conflict_error};
 use crate::RetryMode;
-use crate::checkpoint::{CheckpointRow, CheckpointStore};
+use crate::checkpoint::{CheckpointRow, CheckpointStore, RunFilter, RunSummary};
 use crate::error::CanoError;
 #[cfg(feature = "scheduler")]
 use crate::scheduler::{CasOutcome, SchedulerStore, VersionedRecord};
@@ -439,6 +439,109 @@ impl NatsStore {
             .map(drop)
             .map_err(|e| classify_purge_error("clear", &e))
     }
+
+    async fn list_runs_once(&self, filter: &RunFilter) -> Result<Vec<RunSummary>, Failure> {
+        self.ensure_connected("list_runs", CanoError::checkpoint_store)?;
+        let consumer = self
+            .kv
+            .stream
+            .create_consumer(OrderedConfig {
+                deliver_subject: self.client.new_inbox(),
+                description: Some("cano checkpoint list_runs".into()),
+                filter_subject: format!("{}>", self.kv.prefix),
+                replay_policy: ReplayPolicy::Instant,
+                deliver_policy: DeliverPolicy::LastPerSubject,
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| classify_consumer_error("list_runs", &e))?;
+        let consumer_name = consumer.cached_info().name.clone();
+        let mut cleanup = ConsumerCleanupGuard {
+            stream: self.kv.stream.clone(),
+            client: self.client.clone(),
+            name: Some(consumer_name.clone()),
+        };
+        let result = self
+            .read_all_run_summaries(&consumer_name, consumer, filter)
+            .await;
+        let delete_limit = if result.is_ok() {
+            self.operation_timeout.min(Duration::from_secs(1))
+        } else {
+            Duration::from_millis(200)
+        };
+        cleanup.delete_now(delete_limit).await;
+        result
+    }
+
+    async fn read_all_run_summaries(
+        &self,
+        consumer_name: &str,
+        consumer: Consumer<OrderedConfig>,
+        filter: &RunFilter,
+    ) -> Result<Vec<RunSummary>, Failure> {
+        if consumer.cached_info().num_pending == 0 {
+            return Ok(Vec::new());
+        }
+        let mut messages = consumer
+            .messages()
+            .await
+            .map_err(|e| transient("list_runs", e))?;
+        let mut grouped: std::collections::BTreeMap<String, Vec<CheckpointRow>> =
+            std::collections::BTreeMap::new();
+        loop {
+            let next = match tokio::time::timeout(LOAD_POLL_INTERVAL, messages.next()).await {
+                Ok(next) => next,
+                Err(_) => match self.kv.stream.consumer_info(consumer_name).await {
+                    Ok(info) if info.num_pending == 0 => break,
+                    Ok(_) => continue,
+                    Err(e) => return Err(classify_consumer_info_error("list_runs", &e)),
+                },
+            };
+            let message = match next {
+                Some(message) => message.map_err(|e| classify_ordered_error("list_runs", &e))?,
+                None => {
+                    return Err(Failure::transient(CanoError::checkpoint_store(
+                        "nats list_runs: the consumer ended before delivering every row",
+                    )));
+                }
+            };
+            let pending = message
+                .info()
+                .map_err(|e| transient("list_runs", e))?
+                .pending;
+            if !is_tombstone(&message.message) {
+                let subject = message.subject.as_str();
+                if let Some(rest) = subject.strip_prefix(&self.kv.prefix)
+                    && let Some((enc_id, seq_str)) = rest.rsplit_once('.')
+                    && let Some(wf_id) = decode_id(enc_id)
+                    && let Ok(sequence) = seq_str.parse::<u64>()
+                    && filter
+                        .prefix
+                        .as_deref()
+                        .is_none_or(|p| wf_id.starts_with(p))
+                {
+                    let row = codec::decode(&wf_id, sequence, &message.payload)
+                        .map_err(Failure::fatal)?;
+                    grouped.entry(wf_id).or_default().push(row);
+                }
+            }
+            if pending == 0 {
+                break;
+            }
+        }
+        let mut results = Vec::new();
+        for (wf_id, rows) in grouped {
+            if let Some(summary) = RunSummary::from_rows(wf_id, &rows)
+                && filter.matches(&summary)
+            {
+                results.push(summary);
+                if filter.limit.is_some_and(|l| results.len() >= l) {
+                    break;
+                }
+            }
+        }
+        Ok(results)
+    }
 }
 
 #[cfg(feature = "scheduler")]
@@ -600,6 +703,17 @@ impl CheckpointStore for NatsStore {
                 "nats clear",
                 self.operation_timeout,
                 self.clear_once(workflow_id),
+            )
+        })
+        .await
+    }
+
+    async fn list_runs(&self, filter: &RunFilter) -> Result<Vec<RunSummary>, CanoError> {
+        retry::run(&self.retry, |_| {
+            retry::bounded(
+                "nats list_runs",
+                self.operation_timeout,
+                self.list_runs_once(filter),
             )
         })
         .await
@@ -1214,6 +1328,30 @@ fn encode_id(workflow_id: &str) -> String {
     encoded
 }
 
+fn decode_id(encoded: &str) -> Option<String> {
+    if encoded == "=" {
+        return Some(String::new());
+    }
+    let bytes = encoded.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'=' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 /// The stream subject filter matching every row of one run.
 fn run_filter(prefix: &str, encoded_id: &str) -> String {
     format!("{prefix}{encoded_id}.*")
@@ -1236,6 +1374,18 @@ mod tests {
         assert_eq!(encode_id("a=b"), "a=3Db");
         assert_eq!(encode_id("é"), "=C3=A9");
         assert_eq!(encode_id("wild*card>"), "wild=2Acard=3E");
+        for sample in [
+            "",
+            "=",
+            "order-1",
+            "a.b",
+            "a/b",
+            "a=2Eb",
+            "spaced id",
+            "ünï©ode-✓",
+        ] {
+            assert_eq!(decode_id(&encode_id(sample)).as_deref(), Some(sample));
+        }
     }
 
     #[test]

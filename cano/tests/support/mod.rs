@@ -50,6 +50,22 @@ impl MemStore {
         self.0.lock().remove(workflow_id);
         Ok(())
     }
+
+    async fn list_runs(&self, filter: &RunFilter) -> Result<Vec<RunSummary>, CanoError> {
+        let runs = self.0.lock();
+        let mut results: Vec<RunSummary> = runs
+            .iter()
+            .filter_map(|(id, rows)| {
+                let summary = RunSummary::from_rows(id.clone(), rows)?;
+                filter.matches(&summary).then_some(summary)
+            })
+            .collect();
+        results.sort_by(|a, b| a.workflow_id.cmp(&b.workflow_id));
+        if let Some(limit) = filter.limit {
+            results.truncate(limit);
+        }
+        Ok(results)
+    }
 }
 
 impl MemStore {

@@ -320,7 +320,7 @@ pub mod scheduler;
 pub mod testing;
 
 // Core public API - simplified imports
-pub use checkpoint::{CheckpointRow, CheckpointStore, RowKind};
+pub use checkpoint::{CheckpointRow, CheckpointStore, RowKind, RunFilter, RunStatus, RunSummary};
 pub use circuit::{CircuitBreaker, CircuitPolicy, CircuitState, Permit as CircuitPermit};
 pub use error::{CanoError, CanoResult};
 pub use observer::WorkflowObserver;
@@ -431,9 +431,10 @@ pub mod prelude {
         CompensatableTask, HealthStatus, JoinConfig, JoinStrategy, Meter, MeterStatus, MultiPermit,
         MultiRateLimiter, PollErrorPolicy, PollOutcome, PollTask, RateLimiter, RateLimiterPermit,
         RateLimiterPolicy, Reservation, Resource, Resources, RetryMode, RouterTask, RowKind,
-        RunContext, RunOptions, SplitTasks, StepOutcome, SteppedTask, StreamErrorPolicy,
-        StreamTask, StreamWindow, SuspendTask, Task, TaskConfig, Tier, TimerOutcome, TimerTask,
-        WindowPermit, WindowPolicy, WindowSignal, WindowedRateLimiter, Workflow, WorkflowObserver,
+        RunContext, RunFilter, RunOptions, RunStatus, RunSummary, SplitTasks, StepOutcome,
+        SteppedTask, StreamErrorPolicy, StreamTask, StreamWindow, SuspendTask, Task, TaskConfig,
+        Tier, TimerOutcome, TimerTask, WindowPermit, WindowPolicy, WindowSignal,
+        WindowedRateLimiter, Workflow, WorkflowObserver,
     };
 
     #[cfg(feature = "store-redb")]

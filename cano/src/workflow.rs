@@ -757,6 +757,80 @@ where
         self
     }
 
+    /// Inspect the persisted checkpoint summary for `workflow_id`.
+    ///
+    /// Returns `Ok(None)` when no rows exist for `workflow_id`. Runs whose latest
+    /// row is a terminal exit state are reported as [`RunStatus::Completed`].
+    pub async fn inspect_run(
+        &self,
+        workflow_id: &str,
+    ) -> Result<Option<crate::checkpoint::RunSummary>, CanoError> {
+        let store = self.checkpoint_store.as_ref().ok_or_else(|| {
+            CanoError::configuration(
+                "inspect_run requires a checkpoint store (call with_checkpoint_store)",
+            )
+        })?;
+        let mut rows = store.load_run(workflow_id).await.map_err(|e| {
+            CanoError::checkpoint_store(format!("load checkpoint run {workflow_id:?}: {e}"))
+        })?;
+        rows.sort_by_key(|r| r.sequence);
+        let Some(mut summary) = crate::checkpoint::RunSummary::from_rows(workflow_id, &rows) else {
+            return Ok(None);
+        };
+        if !matches!(
+            summary.last_kind,
+            crate::checkpoint::RowKind::Suspended | crate::checkpoint::RowKind::ResumeInput
+        ) && self
+            .state_from_label(&summary.last_state)
+            .is_some_and(|s| self.exit_states.contains(&s))
+        {
+            summary.status = crate::checkpoint::RunStatus::Completed;
+        }
+        Ok(Some(summary))
+    }
+
+    /// List summaries of checkpointed runs matching `filter`.
+    ///
+    /// Upgrades runs whose latest row matches one of this workflow's exit states
+    /// to [`RunStatus::Completed`].
+    pub async fn list_runs(
+        &self,
+        filter: &crate::checkpoint::RunFilter,
+    ) -> Result<Vec<crate::checkpoint::RunSummary>, CanoError> {
+        let store = self.checkpoint_store.as_ref().ok_or_else(|| {
+            CanoError::configuration(
+                "list_runs requires a checkpoint store (call with_checkpoint_store)",
+            )
+        })?;
+        let store_filter = if filter.status == Some(crate::checkpoint::RunStatus::Completed) {
+            crate::checkpoint::RunFilter {
+                status: None,
+                limit: None,
+                prefix: filter.prefix.clone(),
+                older_than_ms: filter.older_than_ms,
+            }
+        } else {
+            filter.clone()
+        };
+        let mut summaries = store.list_runs(&store_filter).await?;
+        for summary in &mut summaries {
+            if !matches!(
+                summary.last_kind,
+                crate::checkpoint::RowKind::Suspended | crate::checkpoint::RowKind::ResumeInput
+            ) && self
+                .state_from_label(&summary.last_state)
+                .is_some_and(|s| self.exit_states.contains(&s))
+            {
+                summary.status = crate::checkpoint::RunStatus::Completed;
+            }
+        }
+        summaries.retain(|s| filter.matches(s));
+        if let Some(limit) = filter.limit {
+            summaries.truncate(limit);
+        }
+        Ok(summaries)
+    }
+
     /// Set a tracing span for this workflow (requires "tracing" feature)
     #[cfg(feature = "tracing")]
     pub fn with_tracing_span(mut self, span: Span) -> Self {

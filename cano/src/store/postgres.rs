@@ -131,7 +131,9 @@ use tokio_postgres::tls::{MakeTlsConnect, TlsConnect};
 use super::conflict_error;
 use super::retry::{self, Failure};
 use crate::RetryMode;
-use crate::checkpoint::{CheckpointRow, CheckpointStore, RowKind};
+use crate::checkpoint::{
+    CheckpointRow, CheckpointStore, RowKind, RunFilter, RunStatus, RunSummary,
+};
 use crate::error::CanoError;
 #[cfg(feature = "scheduler")]
 use crate::scheduler::{CasOutcome, SchedulerStore, VersionedRecord};
@@ -260,6 +262,7 @@ impl PostgresStore {
             .map_err(|e| statement_failure("append", &e))?;
         let write_id_slice: &[u8] = write_id;
         let prior_sent = sent.swap(true, std::sync::atomic::Ordering::Relaxed);
+        let created_at_ms = i64::try_from(row.created_at_ms).unwrap_or(i64::MAX);
         let inserted = client
             .execute(
                 &insert,
@@ -272,6 +275,7 @@ impl PostgresStore {
                     &i64::from(row.workflow_version),
                     &row.output_blob.as_deref(),
                     &write_id_slice,
+                    &created_at_ms,
                 ],
             )
             .await
@@ -325,6 +329,105 @@ impl PostgresStore {
         client.finish(&result);
         result
     }
+
+    async fn list_runs_once(&self, filter: &RunFilter) -> Result<Vec<RunSummary>, Failure> {
+        let client = Checkout::get(&self.pool, "list_runs").await?;
+        let like_pattern = filter.prefix.as_deref().map(escape_like_prefix);
+        let result = async {
+            let stmt = client.prepare_cached(&self.sql.list_runs).await?;
+            client.query(&stmt, &[&like_pattern]).await
+        }
+        .await
+        .map_err(|e| statement_failure("list_runs", &e));
+        client.finish(&result);
+        let rows = result?;
+        let mut out = Vec::new();
+        for r in rows {
+            let workflow_id: String = r.try_get(0).map_err(|e| {
+                Failure::fatal(CanoError::checkpoint_store(format!(
+                    "postgres list_runs: {e}"
+                )))
+            })?;
+            let last_sequence = u64::try_from(r.try_get::<_, i64>(1).map_err(|e| {
+                Failure::fatal(CanoError::checkpoint_store(format!(
+                    "postgres list_runs: {e}"
+                )))
+            })?)
+            .map_err(|e| {
+                Failure::fatal(CanoError::checkpoint_store(format!(
+                    "postgres list_runs: {e}"
+                )))
+            })?;
+            let last_state: String = r.try_get(2).map_err(|e| {
+                Failure::fatal(CanoError::checkpoint_store(format!(
+                    "postgres list_runs: {e}"
+                )))
+            })?;
+            let kind_code: i16 = r.try_get(3).map_err(|e| {
+                Failure::fatal(CanoError::checkpoint_store(format!(
+                    "postgres list_runs: {e}"
+                )))
+            })?;
+            let last_kind = kind_from_db(kind_code).ok_or_else(|| {
+                Failure::fatal(CanoError::checkpoint_store(format!(
+                    "postgres list_runs: unknown kind {kind_code}"
+                )))
+            })?;
+            let workflow_version = u32::try_from(r.try_get::<_, i64>(4).map_err(|e| {
+                Failure::fatal(CanoError::checkpoint_store(format!(
+                    "postgres list_runs: {e}"
+                )))
+            })?)
+            .map_err(|e| {
+                Failure::fatal(CanoError::checkpoint_store(format!(
+                    "postgres list_runs: {e}"
+                )))
+            })?;
+            let row_count = usize::try_from(r.try_get::<_, i64>(5).map_err(|e| {
+                Failure::fatal(CanoError::checkpoint_store(format!(
+                    "postgres list_runs: {e}"
+                )))
+            })?)
+            .unwrap_or(usize::MAX);
+            let created_at_ms = u64::try_from(r.try_get::<_, i64>(6).unwrap_or(0)).unwrap_or(0);
+            let updated_at_ms = u64::try_from(r.try_get::<_, i64>(7).unwrap_or(0)).unwrap_or(0);
+            let status = match last_kind {
+                RowKind::Suspended => RunStatus::Suspended,
+                RowKind::ResumeInput => RunStatus::ResumePending,
+                _ => RunStatus::InProgress,
+            };
+            let summary = RunSummary {
+                workflow_id,
+                last_sequence,
+                last_state,
+                last_kind,
+                workflow_version,
+                created_at_ms,
+                updated_at_ms,
+                row_count,
+                status,
+            };
+            if filter.matches(&summary) {
+                out.push(summary);
+                if filter.limit.is_some_and(|l| out.len() >= l) {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn escape_like_prefix(prefix: &str) -> String {
+    let mut out = String::with_capacity(prefix.len() + 1);
+    for ch in prefix.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('%');
+    out
 }
 
 #[checkpoint_store]
@@ -362,6 +465,17 @@ impl CheckpointStore for PostgresStore {
                 "postgres clear",
                 self.operation_timeout,
                 self.clear_once(workflow_id),
+            )
+        })
+        .await
+    }
+
+    async fn list_runs(&self, filter: &RunFilter) -> Result<Vec<RunSummary>, CanoError> {
+        retry::run(&self.retry, |_| {
+            retry::bounded(
+                "postgres list_runs",
+                self.operation_timeout,
+                self.list_runs_once(filter),
             )
         })
         .await
@@ -874,24 +988,42 @@ struct Statements {
     select_run: String,
     select_row: String,
     delete: String,
+    list_runs: String,
 }
 
 impl Statements {
     fn new(table: String) -> Self {
         Self {
             insert: format!(
-                "INSERT INTO {table} (workflow_id, sequence, state, task_id, kind, workflow_version, output_blob, write_id) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (workflow_id, sequence) DO NOTHING"
+                "INSERT INTO {table} (workflow_id, sequence, state, task_id, kind, workflow_version, output_blob, write_id, created_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CASE WHEN $9::bigint > 0 THEN to_timestamp($9::bigint / 1000.0) ELSE now() END) \
+                 ON CONFLICT (workflow_id, sequence) DO NOTHING"
             ),
             select_run: format!(
-                "SELECT sequence, state, task_id, kind, workflow_version, output_blob FROM {table} \
-                 WHERE workflow_id = $1 ORDER BY sequence"
+                "SELECT sequence, state, task_id, kind, workflow_version, output_blob, (EXTRACT(EPOCH FROM created_at) * 1000)::bigint \
+                 FROM {table} WHERE workflow_id = $1 ORDER BY sequence"
             ),
             select_row: format!(
                 "SELECT state, task_id, kind, workflow_version, output_blob, write_id FROM {table} \
                  WHERE workflow_id = $1 AND sequence = $2"
             ),
             delete: format!("DELETE FROM {table} WHERE workflow_id = $1"),
+            list_runs: format!(
+                "WITH agg AS ( \
+                    SELECT workflow_id, COUNT(*)::bigint AS row_count, \
+                           (EXTRACT(EPOCH FROM MIN(created_at)) * 1000)::bigint AS created_at_ms, \
+                           (EXTRACT(EPOCH FROM MAX(created_at)) * 1000)::bigint AS updated_at_ms, \
+                           MAX(sequence) AS last_seq \
+                    FROM {table} \
+                    WHERE ($1::text IS NULL OR workflow_id LIKE $1 ESCAPE '\\') \
+                    GROUP BY workflow_id \
+                 ) \
+                 SELECT t.workflow_id, t.sequence, t.state, t.kind, t.workflow_version, \
+                        agg.row_count, agg.created_at_ms, agg.updated_at_ms \
+                 FROM agg JOIN {table} t \
+                   ON t.workflow_id = agg.workflow_id AND t.sequence = agg.last_seq \
+                 ORDER BY t.workflow_id"
+            ),
             table,
         }
     }
@@ -1085,6 +1217,11 @@ fn decode_row(workflow_id: &str, stored: &tokio_postgres::Row) -> Result<Checkpo
     let version: i64 = stored.try_get(4).map_err(|e| invalid(&e))?;
     let workflow_version = u32::try_from(version).map_err(|e| invalid(&e))?;
     let output_blob: Option<Vec<u8>> = stored.try_get(5).map_err(|e| invalid(&e))?;
+    let created_at_ms = stored
+        .try_get::<_, i64>(6)
+        .ok()
+        .and_then(|ms| u64::try_from(ms).ok())
+        .unwrap_or(0);
     Ok(CheckpointRow {
         sequence,
         state,
@@ -1092,6 +1229,7 @@ fn decode_row(workflow_id: &str, stored: &tokio_postgres::Row) -> Result<Checkpo
         output_blob,
         kind,
         workflow_version,
+        created_at_ms,
     })
 }
 

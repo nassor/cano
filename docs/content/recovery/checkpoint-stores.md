@@ -81,6 +81,8 @@ pub trait CheckpointStore: Send + Sync + 'static {
     async fn load_run(&self, workflow_id: &str) -> Result<Vec<CheckpointRow>, CanoError>;
     // Delete all rows for workflow_id without affecting other ids; Ok(()) when unknown.
     async fn clear(&self, workflow_id: &str) -> Result<(), CanoError>;
+    // Optional: list run summaries matching filter (default returns unsupported error).
+    async fn list_runs(&self, filter: &RunFilter) -> Result<Vec<RunSummary>, CanoError>;
 }
 ```
 
