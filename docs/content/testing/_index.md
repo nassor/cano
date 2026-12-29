@@ -36,6 +36,7 @@ The module is not in the <a href="../"><code>prelude</code></a>. Import it expli
 <li><a href="#in-memory-scheduler-store">InMemorySchedulerStore</a></li>
 <li><a href="#scheduler-store-contract">assert_scheduler_store_contract</a></li>
 <li><a href="#panic-on-attempt">panic_on_attempt</a></li>
+<li><a href="#failing-store-and-stubs">FailingCheckpointStore, StubTask, and FailNTimesTask</a></li>
 <li><a href="#assert-compensation">assert_compensation_ran</a></li>
 </ol>
 </nav>
@@ -425,6 +426,38 @@ async fn panicking_task_fails_fast() {
     let err = wf.orchestrate(S::Start).await.unwrap_err();
     assert!(err.to_string().contains("panic"));
 }
+```
+
+<h2 id="failing-store-and-stubs"><a href="#failing-store-and-stubs" class="anchor-link" aria-hidden="true">#</a>FailingCheckpointStore, StubTask, and FailNTimesTask</h2>
+<p>
+Three additional helpers cover fault injection and stubbing without custom boilerplate:
+</p>
+<ul>
+<li><code>FailingCheckpointStore</code> wraps any <code>CheckpointStore</code> (defaulting to <code>InMemoryCheckpointStore</code>) with <code>fail_next_append</code>, <code>fail_after_appends</code>, <code>fail_next_load</code>, and <code>fail_next_clear</code>.</li>
+<li><code>StubTask</code> returns a fixed state (<code>StubTask::ok</code>), a sequence (<code>StubTask::sequence</code>), or an error (<code>StubTask::err</code>), and tracks calls via <code>calls()</code>.</li>
+<li><code>FailNTimesTask::new(n, next)</code> fails its first <code>n</code> attempts before returning <code>next</code>, tracking attempts via <code>attempts()</code>.</li>
+</ul>
+<p>
+<code>RecordingObserver</code> also exports recorded state transitions with <code>to_mermaid()</code> and <code>to_dot()</code>.
+</p>
+
+```rust
+use cano::testing::{FailNTimesTask, FailingCheckpointStore, RecordingObserver, StubTask};
+use std::sync::Arc;
+
+let store = Arc::new(FailingCheckpointStore::new());
+store.fail_after_appends(2, "disk full");
+
+let observer = Arc::new(RecordingObserver::new());
+let workflow = Workflow::bare()
+    .register(S::Start, FailNTimesTask::new(1, S::Check))
+    .register(S::Check, StubTask::ok(S::Done))
+    .add_exit_state(S::Done)
+    .with_observer(observer.clone())
+    .with_checkpoint_store(store);
+
+let mermaid = observer.to_mermaid();
+let dot = observer.to_dot();
 ```
 
 <h2 id="assert-compensation"><a href="#assert-compensation" class="anchor-link" aria-hidden="true">#</a>assert_compensation_ran</h2>

@@ -67,8 +67,9 @@ one set of flows. A custom checkpoint store does not need to.
 <span class="meta-tag meta-tag-wasm">wasm-supported</span>
 </div>
 <p>
-The trait has three async methods. The engine only ever appends rows, reads a whole run back, and
-deletes a whole run:
+The trait has three required async methods and two optional ones (<code>list_runs</code> and
+<code>prune_older_than</code>). The engine appends rows, reads a whole run back, and deletes a
+whole run:
 </p>
 
 ```rust
@@ -81,6 +82,10 @@ pub trait CheckpointStore: Send + Sync + 'static {
     async fn load_run(&self, workflow_id: &str) -> Result<Vec<CheckpointRow>, CanoError>;
     // Delete all rows for workflow_id without affecting other ids; Ok(()) when unknown.
     async fn clear(&self, workflow_id: &str) -> Result<(), CanoError>;
+    // Optional: list run summaries matching filter (default returns unsupported error).
+    async fn list_runs(&self, filter: &RunFilter) -> Result<Vec<RunSummary>, CanoError>;
+    // Optional: delete runs whose latest timestamp is older than cutoff_ms (default unsupported).
+    async fn prune_older_than(&self, cutoff_ms: u64) -> Result<u64, CanoError>;
 }
 ```
 
@@ -99,7 +104,7 @@ one store serves any number of concurrent workflows. The engine calls each metho
 <p>The contract every implementation must keep:</p>
 <dl class="key-list">
 <dt><code>append(workflow_id, row)</code></dt>
-<dd>Persists the row durably before returning <code>Ok</code>, with every field: <code>sequence</code>, <code>state</code>, <code>task_id</code>, <code>output_blob</code>, <code>kind</code> and <code>workflow_version</code>. It rejects a second row at the same <code>(workflow_id, sequence)</code> with an <code>Err</code> and keeps the first one. The engine numbers rows densely from 0, so a collision means two runs share a workflow id, and overwriting would corrupt the first run's log.</dd>
+<dd>Persists the row durably before returning <code>Ok</code>, with every field: <code>sequence</code>, <code>state</code>, <code>task_id</code>, <code>output_blob</code>, <code>kind</code>, <code>workflow_version</code>, <code>created_at_ms</code> and <code>metadata</code>. It rejects a second row at the same <code>(workflow_id, sequence)</code> with an <code>Err</code> and keeps the first one. The engine numbers rows densely from 0, so a collision means two runs share a workflow id, and overwriting would corrupt the first run's log.</dd>
 
 <dt><code>load_run(workflow_id)</code></dt>
 <dd>Returns every row appended for the id, sorted ascending by <code>sequence</code> whatever order they were written in, or an empty <code>Vec</code> for an unknown id.</dd>
@@ -108,11 +113,28 @@ one store serves any number of concurrent workflows. The engine calls each metho
 <dd>Removes every row of that id and nothing else, so <code>a</code> must not clear <code>a.b</code> or <code>ab</code>. Clearing an unknown id returns <code>Ok</code>. After a clear the id accepts sequence 0 again.</dd>
 </dl>
 <p>
-All three may run concurrently, for one id or for different ids. Workflow ids are arbitrary UTF-8:
+All five methods may run concurrently, for one id or for different ids. Workflow ids are arbitrary UTF-8:
 expect spaces, <code>/</code>, <code>.</code>, <code>*</code>, non-ASCII text and ids of 200 characters or
 more. <code>output_blob</code> can be large: a stepped task's cursor or a compensatable task's output is
 stored whole.
 </p>
+
+```rust
+// Inspect one run (classifies exit states as RunStatus::Completed).
+if let Some(summary) = workflow.inspect_run("order-42").await? {
+    println!("status={:?} updated_at={}", summary.status, summary.updated_at_ms);
+}
+
+// Query runs with RunFilter.
+let filter = RunFilter::new()
+    .with_status(RunStatus::Suspended)
+    .with_prefix("order-")
+    .with_limit(50);
+let parked = workflow.list_runs(&filter).await?;
+
+// Prune runs whose latest row timestamp is older than cutoff_ms.
+let deleted = store.prune_older_than(cutoff_ms).await?;
+```
 <hr class="section-divider">
 
 <h2 id="redb"><a href="#redb" class="anchor-link" aria-hidden="true">#</a>Built in: <code>RedbStore</code></h2>
@@ -271,6 +293,7 @@ CREATE TABLE IF NOT EXISTS "cano_checkpoints" (
     task_id          text        NOT NULL,
     output_blob      bytea,
     write_id         bytea,
+    metadata         bytea,
     PRIMARY KEY (workflow_id, sequence)
 );
 ```
@@ -278,11 +301,16 @@ CREATE TABLE IF NOT EXISTS "cano_checkpoints" (
 <p>
 The primary key is the only index. It rejects a duplicate sequence, and <code>load_run</code> and
 <code>clear</code> each read one range of it, so no statement the store runs scans the whole table.
-<code>output_blob</code> holds the row's bytes exactly as written, and <code>write_id</code> stores a
-per-append 16-byte token so retried appends after a lost ACK match only their own write.
+<code>output_blob</code> holds the row's bytes exactly as written, <code>write_id</code> stores a
+per-append 16-byte token so retried appends after a lost ACK match only their own write, and
+<code>metadata</code> stores optional JSON key-value metadata.
 <code>kind</code> stores <code>StateEntry</code> as 0, <code>CompensationCompletion</code> as 1,
-<code>StepCursor</code> as 2, <code>Suspended</code> as 3 and <code>ResumeInput</code> as 4.
-<code>created_at</code> is for operators and is not indexed.
+<code>StepCursor</code> as 2, <code>Suspended</code> as 3, <code>ResumeInput</code> as 4,
+<code>StateSnapshot</code> as 5, <code>TimerDeadline</code> as 6,
+<code>CompensationStarted</code> as 7 and <code>Compensated</code> as 8.
+<code>created_at</code> is for operators and is not indexed. All built-in stores also implement
+optional <code>prune_older_than(cutoff_ms)</code> to delete runs whose latest timestamp is older
+than the cutoff.
 </p>
 <hr class="section-divider">
 

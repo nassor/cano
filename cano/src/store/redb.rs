@@ -47,7 +47,7 @@ use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 
 use super::codec::{self, StoredRow};
 use super::conflict_error;
-use crate::checkpoint::{CheckpointRow, CheckpointStore, RowKind};
+use crate::checkpoint::{CheckpointRow, CheckpointStore, RowKind, RunFilter, RunSummary};
 use crate::error::CanoError;
 #[cfg(feature = "scheduler")]
 use crate::scheduler::{CasOutcome, SchedulerStore, VersionedRecord};
@@ -139,6 +139,8 @@ fn stored_to_row(
         output_blob,
         kind,
         workflow_version,
+        created_at_ms: 0,
+        metadata: std::collections::BTreeMap::new(),
     }
 }
 
@@ -481,6 +483,125 @@ impl CheckpointStore for RedbStore {
         })
         .await
         .map_err(|e| CanoError::CheckpointStore(format!("checkpoint clear task panicked: {e}")))?
+    }
+
+    async fn list_runs(&self, filter: &RunFilter) -> Result<Vec<RunSummary>, CanoError> {
+        let db = Arc::clone(&self.db);
+        let filter = filter.clone();
+        tokio::task::spawn_blocking(move || -> Result<Vec<RunSummary>, CanoError> {
+            let tx = db.begin_read().map_err(redb_err)?;
+            let table = tx.open_table(CHECKPOINTS).map_err(redb_err)?;
+            let mut results = Vec::new();
+            let mut current_id: Option<String> = None;
+            let mut current_rows: Vec<CheckpointRow> = Vec::new();
+
+            let flush = |id: String,
+                         rows: &mut Vec<CheckpointRow>,
+                         results: &mut Vec<RunSummary>,
+                         filter: &RunFilter| {
+                if let Some(summary) = RunSummary::from_rows(id, rows)
+                    && filter.matches(&summary)
+                {
+                    results.push(summary);
+                }
+                rows.clear();
+            };
+
+            for entry in table.iter().map_err(redb_err)? {
+                let (key, value) = entry.map_err(redb_err)?;
+                let (wf_id, sequence) = key.value();
+                if let Some(prefix) = &filter.prefix
+                    && !wf_id.starts_with(prefix)
+                {
+                    continue;
+                }
+                let bytes = value.value();
+                let row = if codec::is_tagged(bytes) {
+                    codec::decode(wf_id, sequence, bytes)?
+                } else {
+                    match postcard::take_from_bytes::<StoredRow>(bytes) {
+                        Ok((payload, [])) => stored_to_row(
+                            sequence,
+                            payload.state,
+                            payload.task_id,
+                            payload.output_blob,
+                            payload.kind,
+                            payload.workflow_version,
+                        ),
+                        _ => match postcard::take_from_bytes::<StoredRowV0>(bytes) {
+                            Ok((legacy, [])) => stored_to_row(
+                                sequence,
+                                legacy.state,
+                                legacy.task_id,
+                                legacy.output_blob,
+                                legacy.kind,
+                                0,
+                            ),
+                            _ => {
+                                return Err(CanoError::CheckpointStore(format!(
+                                    "decode checkpoint row at workflow_id={wf_id:?} sequence={sequence}"
+                                )));
+                            }
+                        },
+                    }
+                };
+                if current_id.as_deref() != Some(wf_id) {
+                    if let Some(prev_id) = current_id.take() {
+                        flush(prev_id, &mut current_rows, &mut results, &filter);
+                        if filter.limit.is_some_and(|l| results.len() >= l) {
+                            break;
+                        }
+                    }
+                    current_id = Some(wf_id.to_string());
+                }
+                current_rows.push(row);
+            }
+            if let Some(prev_id) = current_id
+                && filter.limit.is_none_or(|l| results.len() < l)
+            {
+                flush(prev_id, &mut current_rows, &mut results, &filter);
+            }
+            if let Some(limit) = filter.limit {
+                results.truncate(limit);
+            }
+            Ok(results)
+        })
+        .await
+        .map_err(|e| CanoError::CheckpointStore(format!("checkpoint list_runs task panicked: {e}")))?
+    }
+
+    async fn prune_older_than(&self, cutoff_ms: u64) -> Result<u64, CanoError> {
+        let summaries = self
+            .list_runs(&RunFilter::new().with_older_than_ms(cutoff_ms))
+            .await?;
+        if summaries.is_empty() {
+            return Ok(0);
+        }
+        let ids: Vec<String> = summaries.into_iter().map(|s| s.workflow_id).collect();
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || -> Result<u64, CanoError> {
+            let tx = db.begin_write().map_err(redb_err)?;
+            let mut pruned = 0u64;
+            {
+                let mut table = tx.open_table(CHECKPOINTS).map_err(redb_err)?;
+                for wf_id in &ids {
+                    let mut removed = false;
+                    table
+                        .retain_in(workflow_range(wf_id), |_, _| {
+                            removed = true;
+                            false
+                        })
+                        .map_err(redb_err)?;
+                    if removed {
+                        pruned += 1;
+                    }
+                }
+            }
+            tx.commit().map_err(redb_err)?;
+            Ok(pruned)
+        })
+        .await
+        .map_err(|e| CanoError::CheckpointStore(format!("checkpoint prune task panicked: {e}")))?
     }
 }
 
@@ -1258,17 +1379,12 @@ mod tests {
         let root = tempdir().unwrap();
         let dir = root.path().join("a").join("b").join("c");
         let store = RedbStore::open_in(&dir).unwrap();
-        store
-            .append("run", CheckpointRow::new(0, "S", "t"))
-            .await
-            .unwrap();
+        let row = CheckpointRow::new(0, "S", "t");
+        store.append("run", row.clone()).await.unwrap();
         drop(store);
 
         let store = RedbStore::open_in(&dir).unwrap();
-        assert_eq!(
-            store.load_run("run").await.unwrap(),
-            vec![CheckpointRow::new(0, "S", "t")]
-        );
+        assert_eq!(store.load_run("run").await.unwrap(), vec![row]);
         assert!(dir.join(RedbStore::DEFAULT_FILE_NAME).is_file());
     }
 
@@ -1474,6 +1590,7 @@ mod tests {
                 CheckpointRow::new(0, "V2", "t")
                     .with_cursor(vec![7, 8])
                     .with_workflow_version(3)
+                    .with_created_at_ms(0)
             ]
         );
     }

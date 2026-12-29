@@ -23,19 +23,17 @@
 //! companion `impl Task<S> for T` emitted by the `#[task::timer]` macro, so you register one with
 //! [`Workflow::register`](crate::workflow::Workflow::register) exactly like any other task.
 //!
-//! ## Recovery: a timer re-waits from scratch on resume
+//! ## Recovery: durable wall-clock deadlines
 //!
-//! A `TimerTask` is an ordinary checkpointed single-task state: the engine writes its
-//! [`CheckpointRow`](crate::checkpoint::CheckpointRow) **before** running it, so a
-//! [resumed](crate::workflow::Workflow::resume_from) run **re-runs `wait()` from the start**. A
-//! `Duration(30 min)` timer that crashes at minute 29 sleeps the full 30 minutes again after
-//! resume, and an [`Until`](TimerOutcome::Until) deadline built from
-//! [`Instant::now()`](std::time::Instant::now) is recomputed relative to the *new* now — so it
-//! shifts forward by the downtime rather than firing at the originally-intended moment. Note also
-//! that [`Instant`] is a **monotonic, process-relative** clock reading, not a wall-clock/calendar
-//! time, and is not comparable across process restarts. If you need a delay that survives a crash,
-//! derive it inside `wait()` from a timestamp you persist in [`Resources`] (or a checkpoint),
-//! not from `Instant::now()`.
+//! When a [`CheckpointStore`](crate::checkpoint::CheckpointStore) is attached, the engine
+//! resolves the outcome returned by `wait()` into an absolute Unix epoch millisecond
+//! deadline and appends a
+//! [`RowKind::TimerDeadline`](crate::checkpoint::RowKind::TimerDeadline) row before
+//! sleeping. On [`Workflow::resume_from`](crate::workflow::Workflow::resume_from), the
+//! engine skips `wait()` and sleeps only the remaining time (firing immediately if the
+//! deadline has already passed). Use [`TimerOutcome::UntilUnixMillis`] or
+//! `TimerOutcome::until_utc` (feature `scheduler`) to specify an explicit wall-clock
+//! target. Without a checkpoint store, a crashed timer re-runs `wait()` from scratch.
 //!
 //! ## Quick Start
 //!
@@ -145,14 +143,44 @@ use std::time::{Duration, Instant};
 ///   immediately (no sleep).
 ///
 /// Note that [`Instant`] is a **monotonic, process-relative** clock reading — not a
-/// wall-clock/calendar time, and not meaningful across a process restart. See the
-/// [module-level recovery note](self#recovery-a-timer-re-waits-from-scratch-on-resume).
+/// wall-clock/calendar time, and not meaningful across a process restart. When a
+/// checkpoint store is attached, the engine persists the resolved epoch deadline so a
+/// resumed run sleeps only the remaining time; see the
+/// [module-level recovery note](self#recovery-durable-wall-clock-deadlines).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TimerOutcome {
     /// Sleep for this duration, then transition. `Duration::ZERO` transitions immediately.
     Duration(Duration),
     /// Sleep until this monotonic [`Instant`], then transition. A past instant fires immediately.
     Until(Instant),
+    /// Sleep until this absolute Unix epoch timestamp (milliseconds), then transition.
+    /// Survives process restarts when a checkpoint store is attached.
+    UntilUnixMillis(u64),
+}
+
+impl TimerOutcome {
+    /// Build a durable wall-clock deadline from a `chrono::DateTime<Utc>`.
+    #[cfg(feature = "scheduler")]
+    #[must_use]
+    pub fn until_utc(dt: chrono::DateTime<chrono::Utc>) -> Self {
+        let ms = u64::try_from(dt.timestamp_millis()).unwrap_or(0);
+        Self::UntilUnixMillis(ms)
+    }
+
+    /// Resolve this outcome to an absolute Unix epoch millisecond deadline.
+    pub(crate) fn to_unix_millis(&self) -> u64 {
+        let now_ms = crate::rt::unix_millis_now();
+        match self {
+            Self::Duration(d) => {
+                now_ms.saturating_add(u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+            }
+            Self::Until(i) => {
+                let rem = i.saturating_duration_since(Instant::now());
+                now_ms.saturating_add(u64::try_from(rem.as_millis()).unwrap_or(u64::MAX))
+            }
+            Self::UntilUnixMillis(ms) => *ms,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -263,8 +291,54 @@ where
         TimerOutcome::Duration(d) => crate::rt::sleep(d).await,
         // `sleep_until` resolves immediately for a deadline already in the past.
         TimerOutcome::Until(i) => crate::rt::sleep_until(crate::rt::instant_from_std(i)).await,
+        TimerOutcome::UntilUnixMillis(ms) => {
+            let rem = ms.saturating_sub(crate::rt::unix_millis_now());
+            if rem > 0 {
+                crate::rt::sleep(Duration::from_millis(rem)).await;
+            }
+        }
     }
     t.after_wait(res).await
+}
+
+/// Type-erased view of a [`TimerTask`] enabling the engine to persist
+/// [`RowKind::TimerDeadline`](crate::checkpoint::RowKind::TimerDeadline) between
+/// `wait()` and `after_wait()`.
+pub(crate) trait ErasedTimerTask<TState>: Send + Sync
+where
+    TState: Clone + Send + Sync + 'static,
+{
+    fn wait<'a>(
+        &'a self,
+        res: &'a Resources,
+    ) -> futures_util::future::BoxFuture<'a, Result<TimerOutcome, CanoError>>;
+
+    fn after_wait<'a>(
+        &'a self,
+        res: &'a Resources,
+    ) -> futures_util::future::BoxFuture<'a, Result<TState, CanoError>>;
+}
+
+pub(crate) struct TimerAdapter<T>(pub T);
+
+impl<TState, T> ErasedTimerTask<TState> for TimerAdapter<T>
+where
+    TState: Clone + fmt::Debug + Send + Sync + 'static,
+    T: TimerTask<TState> + 'static,
+{
+    fn wait<'a>(
+        &'a self,
+        res: &'a Resources,
+    ) -> futures_util::future::BoxFuture<'a, Result<TimerOutcome, CanoError>> {
+        Box::pin(self.0.wait(res))
+    }
+
+    fn after_wait<'a>(
+        &'a self,
+        res: &'a Resources,
+    ) -> futures_util::future::BoxFuture<'a, Result<TState, CanoError>> {
+        Box::pin(self.0.after_wait(res))
+    }
 }
 
 // ---------------------------------------------------------------------------

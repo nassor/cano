@@ -15,7 +15,10 @@ template = "section.html"
 <p>
 The blackboard is the shared scratch space between workflow stages. Tasks write values as they run and read the values
 produced upstream. <code>Blackboard</code> is an <code>Arc&lt;RwLock&lt;HashMap&gt;&gt;</code>
-that is safe to clone and share across async tasks. A custom variant is a typed <code>Resource</code> read by its concrete type.
+that is safe to clone and share across async tasks. For state that must survive crashes or
+<code>SuspendTask</code> pauses, use <code>DurableBlackboard</code>, which snapshots JSON mutations
+into <code>RowKind::StateSnapshot</code> checkpoint rows and restores them on resume. A custom
+variant is a typed <code>Resource</code> read by its concrete type.
 </p>
 
 <p>
@@ -33,6 +36,7 @@ that is safe to clone and share across async tasks. A custom variant is a typed 
 <li><a href="#basic-usage">Basic usage</a></li>
 <li><a href="#zero-copy">Zero-copy reads</a></li>
 <li><a href="#workflow-usage">Blackboard in a workflow</a></li>
+<li><a href="#durable-blackboard">DurableBlackboard</a></li>
 <li><a href="#custom-backends">Custom blackboard resources</a></li>
 <li><a href="#error-handling">Error handling</a></li>
 </ol>
@@ -89,6 +93,32 @@ let val: i32 = board2.get("key")?; // returns 42
 assert_eq!(val, 42);
 ```
 </div>
+
+<hr class="section-divider">
+<h2 id="durable-blackboard"><a href="#durable-blackboard" class="anchor-link" aria-hidden="true">#</a>DurableBlackboard</h2>
+<p>
+Insert a <code>DurableBlackboard</code> into <code>Resources</code> alongside a
+<code>CheckpointStore</code> to persist JSON-serializable state across crashes and
+<code>SuspendTask</code> pauses. After any task mutates it, the engine appends a
+<code>RowKind::StateSnapshot</code> row automatically (and before a <code>SuspendTask</code>
+parks). On <code>resume_from</code> or <code>resume_with</code>, the latest snapshot is
+restored before the resumed state runs.
+</p>
+
+```rust
+let board = DurableBlackboard::new();
+let workflow = Workflow::new(Resources::new().insert(board.clone()))
+    .with_checkpoint_store(store)
+    .with_workflow_id("order-42")
+    .register(Step::Start, WriteOrder)
+    .register(Step::Review, HumanReview)
+    .add_exit_state(Step::Done);
+
+// Inside a task:
+let db = res.get::<DurableBlackboard>()?;
+db.put("subtotal_cents", &4200u64)?;
+let subtotal: u64 = db.get("subtotal_cents")?;
+```
 
 <!-- Section: API Reference -->
 <hr class="section-divider">

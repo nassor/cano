@@ -152,6 +152,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_compensation_ran(&ran, &["charge", "reserve"]);
     println!("compensation ran in order: {ran:?}");
 
+    // 4. StubTask, FailNTimesTask, FailingCheckpointStore, and trace export -------------
+    let stub_obs = Arc::new(RecordingObserver::new());
+    let fail_store = Arc::new(FailingCheckpointStore::new());
+    let flaky = FailNTimesTask::new(1, Step::Done)
+        .with_config(TaskConfig::new().with_fixed_retry(2, std::time::Duration::from_millis(1)));
+    let stub_wf = Workflow::bare()
+        .register(Step::Start, StubTask::ok(Step::Work))
+        .register(Step::Work, flaky)
+        .add_exit_state(Step::Done)
+        .with_observer(stub_obs.clone())
+        .with_checkpoint_store(fail_store)
+        .with_workflow_id("stub-run");
+    assert_eq!(stub_wf.orchestrate(Step::Start).await?, Step::Done);
+    println!("mermaid:\n{}", stub_obs.to_mermaid());
+    println!("dot:\n{}", stub_obs.to_dot());
+
     println!("\nall testing helpers exercised ✔");
     Ok(())
 }

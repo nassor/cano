@@ -80,6 +80,40 @@ impl MapStore {
             .remove(workflow_id);
         Ok(())
     }
+
+    /// List summaries of stored runs matching `filter`, sorted by `workflow_id`.
+    async fn list_runs(&self, filter: &RunFilter) -> Result<Vec<RunSummary>, CanoError> {
+        let map = self.0.lock().expect("MapStore mutex poisoned");
+        let mut results: Vec<RunSummary> = map
+            .iter()
+            .filter_map(|(id, rows)| {
+                let summary = RunSummary::from_rows(id.clone(), rows)?;
+                filter.matches(&summary).then_some(summary)
+            })
+            .collect();
+        results.sort_by(|a, b| a.workflow_id.cmp(&b.workflow_id));
+        if let Some(limit) = filter.limit {
+            results.truncate(limit);
+        }
+        Ok(results)
+    }
+
+    /// Delete every stored run whose latest timestamp is strictly older than `cutoff_ms`.
+    async fn prune_older_than(&self, cutoff_ms: u64) -> Result<u64, CanoError> {
+        let mut map = self.0.lock().expect("MapStore mutex poisoned");
+        let doomed: Vec<String> = map
+            .iter()
+            .filter_map(|(id, rows)| {
+                let summary = RunSummary::from_rows(id.clone(), rows)?;
+                (summary.updated_at_ms < cutoff_ms).then_some(id.clone())
+            })
+            .collect();
+        let count = doomed.len() as u64;
+        for id in doomed {
+            map.remove(&id);
+        }
+        Ok(count)
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -467,6 +467,20 @@ fn build() -> Workflow<Step> {
 <dd>One entry per resource in insertion order, labelled by its name, or by its type name when inserted unnamed.</dd>
 <dt><code>async fn aggregate_health(&amp;self) -&gt; HealthStatus</code></dt>
 <dd>The worst status across all resources; <code>Healthy</code> when there are none.</dd>
+<dt><code>run_context(&amp;self) -&gt; Option&lt;&amp;RunContext&gt;</code></dt>
+<dd>Per-run metadata inside a task: <code>workflow_id()</code>, <code>cancellation_token()</code>, <code>is_cancelled()</code>, <code>attempt()</code>, <code>remaining_budget()</code>, and <code>metadata()</code>. Shortcut methods <code>res.workflow_id()</code>, <code>res.cancellation_token()</code>, <code>res.attempt()</code>, and <code>res.metadata()</code> are also on <code>Resources</code>.</dd>
 </dl>
+
+```rust
+// Inside a task's run(&self, res: &Resources):
+let run_id = res.workflow_id();
+let attempt = res.attempt();
+let tenant = res.metadata().and_then(|m| m.get("tenant_id"));
+if let Some(ctx) = res.run_context() {
+    let remaining = ctx.remaining_budget();
+    let cancelled = ctx.is_cancelled();
+    let _ = (remaining, cancelled);
+}
+```
 
 </div>

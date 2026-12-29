@@ -23,6 +23,7 @@ template = "section.html"
 <li><a href="#validation-guide">Validation and errors</a></li>
 <li><a href="#split-join">Parallel tasks: split and join</a></li>
 <li><a href="#workflow-on-request">Workflow per HTTP request</a></li>
+<li><a href="#subworkflows">Composing workflows with <code>SubWorkflow</code></a></li>
 <li><a href="#ad-exchange">Worked example: ad exchange</a></li>
 </ol>
 </nav>
@@ -315,7 +316,26 @@ let workflow = Workflow::new(Resources::new().insert(board))
 </div>
 
 <p>
-The <a href="../split-join/">Split and join</a> guide covers the join strategies, the
+To mix different task types or task models in the same split, pass a <code>SplitTasks</code>
+builder (or a <code>Vec&lt;Box&lt;dyn Task&lt;State&gt;&gt;&gt;</code> /
+<code>Vec&lt;Arc&lt;dyn Task&lt;State&gt;&gt;&gt;</code>):
+</p>
+
+```rust
+let branches = SplitTasks::new()
+    .with(FetchProfile)
+    .with(CheckCredit { min_score: 680 })
+    .with(PollFraudSignals);
+
+let workflow = Workflow::new(Resources::new().insert(board))
+    .register_split(State::Fanout, branches, join_config)
+    .register(State::Aggregate, Aggregator)
+    .add_exit_state(State::Complete);
+```
+
+<p>
+The <a href="../split-join/">Split and join</a> guide covers
+<a href="../split-join/#heterogeneous-tasks">heterogeneous splits</a>, the join strategies, the
 <a href="../split-join/#bulkhead">bulkhead</a>, and the parallel-processing patterns: queue consumer, dynamic
 task generation, resource-limited fan-out and scheduled batches.
 </p>
@@ -323,9 +343,12 @@ task generation, resource-limited fan-out and scheduled batches.
 
 <h2 id="workflow-on-request"><a href="#workflow-on-request" class="anchor-link" aria-hidden="true">#</a>Workflow per HTTP request</h2>
 <p>
-A common pattern is to run a workflow for every incoming HTTP request and return its results in the response.
-Workflows are cheap to build, so one per request is fine, and a <a href="../split-join/">split</a> inside it gives
-each request its own parallelism.
+A common pattern is to build and validate one <code>Workflow</code> at startup (wrapped in
+<code>Arc</code>) and run it concurrently for every incoming HTTP request with
+<code>orchestrate_with</code> and a per-request <code>RunOptions::with_resources(...)</code>
+overlay. Shared pools stay in the workflow's base resources (manage their lifecycle once with
+<code>setup_resources()</code> and <code>teardown_resources()</code>), while per-request inputs
+and a fresh <code>Blackboard</code> live in the overlay.
 </p>
 
 <div class="callout callout-warning">
@@ -341,7 +364,7 @@ for every request, or request data leaks between concurrent requests.
 <div class="cd-wrap">
 <svg class="cd" viewBox="0 0 730 384" role="img" aria-labelledby="wf-request-title wf-request-desc">
 <title id="wf-request-title">Workflow per HTTP request</title>
-<desc id="wf-request-desc">A sequence between four parties. The client posts to the HTTP handler. The handler builds a workflow around a fresh blackboard and calls orchestrate with the initial state. While it runs, the workflow reads and writes the blackboard. When the workflow returns its exit state, the handler reads the results from the blackboard and sends a 200 JSON response to the client.</desc>
+<desc id="wf-request-desc">A sequence between four parties. The client posts to the HTTP handler. The handler creates a fresh blackboard in a RunOptions overlay and calls orchestrate_with on a shared Arc Workflow with the initial state. While it runs, the workflow reads and writes that request's blackboard. When the workflow returns its exit state, the handler reads the results from the blackboard and sends a 200 JSON response to the client.</desc>
 <defs><marker id="wf-request-ah" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="context-stroke"/></marker></defs>
 <line class="lifeline" x1="70" y1="46" x2="70" y2="322"/>
 <line class="lifeline" x1="258" y1="46" x2="258" y2="322"/>
@@ -354,11 +377,11 @@ for every request, or request data leaks between concurrent requests.
 <rect class="n-cop" x="378" y="8" width="140" height="38" rx="8"/>
 <text class="t-strong" x="448" y="28">Blackboard</text>
 <rect class="n" x="568" y="8" width="140" height="38" rx="8"/>
-<text class="t-strong" x="638" y="28">Workflow</text>
+<text class="t-strong" x="638" y="28">Shared Workflow</text>
 <path class="e" d="M76,90 H252" marker-end="url(#wf-request-ah)"/>
 <text class="t-code" x="164" y="78">POST /process</text>
 <path class="e" d="M264,134 H632" marker-end="url(#wf-request-ah)"/>
-<text class="t-code" x="548" y="122">orchestrate(Parse)</text>
+<text class="t-code" x="548" y="122">orchestrate_with(Parse, opts)</text>
 <path class="e" d="M632,178 H454" marker-end="url(#wf-request-ah)"/>
 <text class="t-mut" x="543" y="166">get / put during tasks</text>
 <path class="e e-dash" d="M632,222 H264" marker-end="url(#wf-request-ah)"/>
@@ -368,39 +391,46 @@ for every request, or request data leaks between concurrent requests.
 <path class="e e-dash" d="M252,310 H76" marker-end="url(#wf-request-ah)"/>
 <text class="t-code t-ok" x="164" y="298">200 JSON response</text>
 <rect class="n-hot" x="14" y="334" width="702" height="34" rx="10"/>
-<text class="t-strong" x="365" y="352">One fresh blackboard and one workflow per request, so nothing leaks between requests.</text>
+<text class="t-strong" x="365" y="352">Shared Arc&lt;Workflow&gt;, fresh Blackboard per request via RunOptions overlay.</text>
 </svg>
 </div>
 </div>
 
 <p>The handler does three things:</p>
 <ol>
-<li>Creates a fresh <code>Blackboard</code>, puts the request data into the workflow's <code>Resources</code>, and builds the workflow with a factory function.</li>
-<li>Calls <code>workflow.orchestrate(initial_state)</code> to drive the machine to an exit state. The returned exit state says which terminal branch ran, so use it to choose the response.</li>
+<li>Creates a fresh <code>Blackboard</code> and puts the request inputs into a per-request <code>Resources</code> overlay passed through <code>RunOptions::with_resources</code>.</li>
+<li>Calls <code>workflow.orchestrate_with(initial_state, options)</code> on the shared <code>Arc&lt;Workflow&gt;</code> to drive the machine to an exit state. The returned exit state says which terminal branch ran, so use it to choose the response.</li>
 <li>Reads the results back out of the blackboard and returns them.</li>
 </ol>
 
 ```rust
-// One factory, called per request with that request's resources.
-fn build_workflow(resources: Resources) -> Workflow<TextPipelineState> {
-    Workflow::new(resources)
-        .register(TextPipelineState::Parse, ParseTask)
-        .register(TextPipelineState::Transform, TransformTask)
-        .add_exit_state(TextPipelineState::Done)
-        // Abort hung requests and return CanoError::WorkflowTimeout.
-        .with_total_timeout(Duration::from_secs(5))
+// Build and validate once at startup, then share behind Arc.
+fn build_workflow() -> Arc<Workflow<TextPipelineState>> {
+    Arc::new(
+        Workflow::bare()
+            .register(TextPipelineState::Parse, ParseTask)
+            .register(TextPipelineState::Transform, TransformTask)
+            .add_exit_state(TextPipelineState::Done)
+            // Abort hung requests and return CanoError::WorkflowTimeout.
+            .with_total_timeout(Duration::from_secs(5)),
+    )
 }
 
-async fn handle_request(text: String) -> Result<usize, CanoError> {
+async fn handle_request(
+    workflow: &Arc<Workflow<TextPipelineState>>,
+    text: String,
+) -> Result<usize, CanoError> {
     // Fresh blackboard per request prevents data leaking across concurrent calls.
     let board = Blackboard::new();
     let resources = Resources::new()
-        // Clone keeps a handle so this handler can read outputs after orchestrate().
+        // Clone keeps a handle so this handler can read outputs after orchestrate_with().
         .insert(board.clone())
         .insert(RequestParams { text });
 
-    let workflow = build_workflow(resources);
-    let final_state = workflow.orchestrate(TextPipelineState::Parse).await?;
+    let options = RunOptions::new().with_resources(resources);
+    let final_state = workflow
+        .orchestrate_with(TextPipelineState::Parse, options)
+        .await?;
     assert_eq!(final_state, TextPipelineState::Done);
 
     Ok(board.get("word_count")?)
@@ -415,6 +445,42 @@ shared reference data, fill one blackboard, share it, and use per-request keys t
 version is <code>cargo run --example workflow_on_request</code>.
 </p>
 </div>
+<hr class="section-divider">
+
+<h2 id="subworkflows"><a href="#subworkflows" class="anchor-link" aria-hidden="true">#</a>Composing workflows with <code>SubWorkflow</code></h2>
+<p>
+Wrap a child <code>Arc&lt;Workflow&lt;ChildState&gt;&gt;</code> in <code>SubWorkflow::new(child, start, map_exit)</code>
+to register it as a single state or split branch in a parent workflow. It propagates the parent's
+<code>workflow_id</code> as <code>parent_id/name</code>, links a child <code>CancellationToken</code>,
+enforces the tightest remaining timeout budget, propagates parent checkpoint metadata, and shares
+parent resources as a fallback without re-running parent <code>setup</code> or <code>teardown</code>
+hooks (child resources always take precedence over parent resources of the same key). When the
+child has a checkpoint store and existing rows for the namespaced id, it automatically resumes
+instead of restarting. Call <code>.with_name(...)</code> to give each sub-workflow a distinct
+checkpoint namespace.
+</p>
+
+```rust
+use cano::prelude::*;
+use std::sync::Arc;
+
+let child = Arc::new(
+    Workflow::bare()
+        .register(ChildState::Charge, ChargeCard)
+        .add_exit_state(ChildState::Paid),
+);
+
+let parent = Workflow::bare()
+    .register(
+        ParentState::Billing,
+        SubWorkflow::new(child, ChildState::Charge, |exit| match exit {
+            ChildState::Paid => Ok(ParentState::Ship),
+        })
+        .with_name("billing"),
+    )
+    .register(ParentState::Ship, ShipOrder)
+    .add_exit_state(ParentState::Done);
+```
 <hr class="section-divider">
 
 <h2 id="ad-exchange"><a href="#ad-exchange" class="anchor-link" aria-hidden="true">#</a>Worked example: ad exchange</h2>

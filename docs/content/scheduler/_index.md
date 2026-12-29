@@ -31,6 +31,7 @@ template = "section.html"
 <li><a href="#cancellation">Cancelling a flow</a></li>
 <li><a href="#graceful-shutdown">Graceful shutdown</a></li>
 <li><a href="#multi-level-map-reduce">Multi-level map-reduce</a></li>
+<li><a href="#runtime-controls">Additional scheduling and runtime controls</a></li>
 </ol>
 </nav>
 
@@ -214,10 +215,21 @@ next firing.
 <div class="mode-card">
 <div class="mode-icon" aria-hidden="true">📅</div>
 <h3>Cron</h3>
-<p>Run workflows based on cron expressions.</p>
+<p>Run workflows on UTC or timezone-aware cron expressions.</p>
 
 ```rust
 .cron("report", workflow, State::Start, "0 0 9 * * *")
+// Or with any chrono::TimeZone:
+.cron_tz("eu_report", wf, State::Start, "0 0 9 * * *", tz)
+```
+</div>
+<div class="mode-card">
+<div class="mode-icon" aria-hidden="true">🎯</div>
+<h3>One-shot</h3>
+<p>Run a workflow once at a specific UTC timestamp.</p>
+
+```rust
+.once_at("launch", workflow, State::Start, run_at)
 ```
 </div>
 <div class="mode-card">
@@ -897,6 +909,34 @@ running.wait_idle("batch-a").await;
 running.wait_idle("batch-b").await;
 running.stop().await?;
 ```
+
+<h2 id="runtime-controls"><a href="#runtime-controls" class="anchor-link" aria-hidden="true">#</a>Additional scheduling and runtime controls</h2>
+<p>
+Beyond <code>every</code>, <code>cron</code> (UTC), and <code>manual</code>, the scheduler supports:
+</p>
+<ul>
+<li><code>cron_tz(id, workflow, start, expr, tz)</code> for cron expressions evaluated in any <code>chrono::TimeZone</code>.</li>
+<li><code>once_at(id, workflow, start, run_at)</code> for one-shot runs scheduled at a UTC <code>DateTime</code>.</li>
+<li><code>trigger_with(id, RunOptions)</code> to supply per-run overlay resources, timeouts, or tokens without touching base resource lifecycles.</li>
+<li><code>pause_flow(id)</code> and <code>resume_flow(id)</code> (reporting <code>Status::Paused</code>).</li>
+<li><code>add_every</code>, <code>add_cron</code>, <code>add_cron_tz</code>, <code>add_manual</code>, <code>add_once_at</code>, and <code>remove_flow</code> to manage flows dynamically on a running scheduler.</li>
+<li><code>cancel_flow_cluster(id)</code> to cancel a local run immediately or stamp a cancel request on a shared lease record so the owning instance cancels on its next renewal.</li>
+</ul>
+
+```rust
+let options = RunOptions::new()
+    .with_resources(Resources::new().insert(Blackboard::new()))
+    .with_metadata("triggered_by", "ops");
+
+running.trigger_with("export", options).await?;
+running.pause_flow("report").await?;
+running.resume_flow("report").await?;
+
+running.add_every("cleanup", cleanup_wf, State::Start, Duration::from_secs(600)).await?;
+running.remove_flow("cleanup").await?;
+running.cancel_flow_cluster("export").await?;
+```
+<hr class="section-divider">
 
 <div class="callout callout-tip">
 <p>

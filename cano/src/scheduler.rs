@@ -121,6 +121,9 @@ pub enum Status {
     Idle,
     Running,
     Completed,
+    /// Flow is paused and will not dispatch scheduled ticks until
+    /// [`RunningScheduler::resume_flow`] is called.
+    Paused,
     /// Flow failed and is waiting until `until` before its next dispatch,
     /// per the flow's [`BackoffPolicy`].
     Backoff {
@@ -185,12 +188,19 @@ pub async fn shutdown_signal() -> std::io::Result<()> {
     }
 }
 
+/// Timezone-aware next-tick calculator for [`Scheduler::cron_tz`].
+pub(crate) type NextTickFn = Arc<dyn Fn(DateTime<Utc>) -> Option<DateTime<Utc>> + Send + Sync>;
+
 /// Parsed schedule; the cron expression is parsed once at registration.
 #[derive(Clone)]
 enum ParsedSchedule {
     Every(Duration),
     /// Boxed because `CronSchedule` is ~248 bytes and would dominate the enum size.
     Cron(Box<CronSchedule>),
+    /// Timezone-aware cron schedule computing UTC instants via the configured `Tz`.
+    CronTz(NextTickFn),
+    /// One-shot job fired once at or after the given UTC instant.
+    OnceAt(DateTime<Utc>),
     Manual,
 }
 
@@ -206,6 +216,13 @@ trait Flow: Send + Sync + 'static {
         &'a self,
         flow_id: &'a str,
         token: &'a CancellationToken,
+    ) -> BoxFuture<'a, CanoResult<()>>;
+    /// One run from the initial state applying per-run [`RunOptions`](crate::RunOptions).
+    fn run_with<'a>(
+        &'a self,
+        flow_id: &'a str,
+        token: &'a CancellationToken,
+        options: crate::RunOptions,
     ) -> BoxFuture<'a, CanoResult<()>>;
 }
 
@@ -251,6 +268,20 @@ where
                 .map(drop)
         })
     }
+
+    fn run_with<'a>(
+        &'a self,
+        flow_id: &'a str,
+        token: &'a CancellationToken,
+        options: crate::RunOptions,
+    ) -> BoxFuture<'a, CanoResult<()>> {
+        Box::pin(async move {
+            self.workflow
+                .run_once_with(self.initial_state.clone(), flow_id, Some(token), options)
+                .await
+                .map(drop)
+        })
+    }
 }
 
 /// The live, watchable part of a flow: its public info plus the token of the run
@@ -270,6 +301,9 @@ struct FlowCell {
     /// Set if an in-flight run task was aborted during shutdown (including when an
     /// earlier `stop()` future was dropped mid-sequence).
     aborted: bool,
+    /// Standalone pause flag persisted across in-flight runs so pausing while
+    /// running transitions to `Status::Paused` once the run finishes.
+    paused: bool,
 }
 
 /// Everything a running scheduler keeps per flow.
@@ -278,6 +312,9 @@ struct FlowRuntime {
     schedule: ParsedSchedule,
     policy: BackoffPolicy,
     cell: tokio::sync::watch::Sender<FlowCell>,
+    /// Per-flow stop token (child of the scheduler's `shutdown`), cancelled by
+    /// `remove_flow` so a single flow loop can exit cleanly.
+    stop: CancellationToken,
     /// Present when the scheduler shares its flows through a [`SchedulerStore`].
     coordinator: Option<Arc<lease::Coordinator>>,
     /// Ensures resource teardown runs at most once even if `stop()` is dropped mid-teardown

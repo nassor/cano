@@ -16,12 +16,14 @@ use smallvec::SmallVec;
 
 use crate::checkpoint::CheckpointRow;
 use crate::error::CanoError;
+use crate::resource::{Resources, RunContext};
 use crate::saga::{
     CompensatableAdapter, CompensatableTask, CompensationEntry, ErasedCompensatable,
 };
 use crate::task::stepped::{CursorSink, ErasedSteppedTask, SteppedAdapter, SteppedTask};
 use crate::task::stream::{ErasedStreamTask, ErasedWindowStep, StreamAdapter, StreamTask};
 use crate::task::suspend::{ErasedSuspendTask, SuspendAdapter, SuspendTask};
+use crate::task::timer::{ErasedTimerTask, TimerAdapter, TimerOutcome, TimerTask};
 use crate::task::{ObserverCtx, RouterTask, Task, TaskConfig, run_with_retries_observed};
 use futures_util::future::BoxFuture;
 use tokio_util::sync::CancellationToken;
@@ -165,6 +167,13 @@ pub(crate) enum Entry<TState> {
         config: TaskConfig,
         name: Cow<'static, str>,
     },
+    /// An engine-driven timer task that persists an absolute wall-clock deadline
+    /// (`RowKind::TimerDeadline`) when a checkpoint store is attached.
+    Timer {
+        task: Arc<dyn ErasedTimerTask<TState>>,
+        config: TaskConfig,
+        name: Cow<'static, str>,
+    },
     /// A task that parks the run after `suspend` (writing a
     /// [`RowKind::Suspended`](crate::checkpoint::RowKind::Suspended) row) and continues with
     /// `resume` when `Workflow::resume_with` delivers an input.
@@ -218,6 +227,15 @@ where
         })
     }
 
+    /// An engine-driven timer task.
+    pub fn timer<T: TimerTask<TState> + 'static>(task: T) -> Self {
+        Self(Entry::Timer {
+            config: TimerTask::config(&task),
+            name: TimerTask::name(&task),
+            task: Arc::new(TimerAdapter(task)),
+        })
+    }
+
     /// An engine-driven suspend task.
     pub fn suspend<T: SuspendTask<TState> + 'static>(task: T) -> Self {
         Self(Entry::Suspend {
@@ -249,6 +267,7 @@ impl<TState> Entry<TState> {
             Entry::Single { name, .. }
             | Entry::Stepped { name, .. }
             | Entry::Stream { name, .. }
+            | Entry::Timer { name, .. }
             | Entry::Suspend { name, .. } => name,
             Entry::Compensatable { name, .. } => name,
             Entry::Split { .. } => "",
@@ -267,6 +286,7 @@ where
     state_label: &'a str,
     task_name: &'a str,
     sequence: &'a mut u64,
+    metadata: Option<&'a std::collections::BTreeMap<String, String>>,
 }
 
 impl<TState> CursorSink for CheckpointSink<'_, TState>
@@ -284,6 +304,7 @@ where
                     self.sequence,
                     row,
                     "step cursor checkpoint",
+                    self.metadata,
                 )
                 .await
         })
@@ -346,6 +367,7 @@ where
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn execute_workflow_from(
         &self,
+        resources: &Resources,
         initial_state: TState,
         start_sequence: u64,
         workflow_id: Option<Arc<str>>,
@@ -355,6 +377,8 @@ where
         // Entries are consumed via `remove` so visiting the same state twice (on the
         // resumed run continuing past it) starts fresh from `None`.
         mut resume_cursors: HashMap<String, Vec<u8>>,
+        // Map of `state_label → persisted deadline_ms` for `Timer` states being resumed.
+        mut resume_deadlines: HashMap<String, u64>,
         // Input delivered by `resume_with` (or re-delivered by `resume_from`) for the
         // `Suspend` state the run re-enters. `Some` only on that resume; the re-entry
         // writes no `StateEntry` row so the log keeps ending in the `ResumeInput` row
@@ -366,6 +390,10 @@ where
         // a failure after the resume point surfaces the full transition history
         // — including states the original run visited before the crash.
         prior_transitions: Vec<TState>,
+        // Total number of non-exit state dispatches performed prior to this
+        // call (uncapped; unlike `prior_transitions` which is bounded at
+        // `MAX_TRANSITION_PATH` for error reporting).
+        prior_transition_count: usize,
         // Wall-clock budget for the entire FSM call: `(start_instant, limit)`.
         // When `Some`, each per-iteration step future is wrapped in
         // `tokio::time::timeout_at(start + limit, ...)` and a trip surfaces as
@@ -379,6 +407,18 @@ where
     ) -> Result<TState, CanoError> {
         let mut current_state = initial_state;
         let mut sequence = start_sequence;
+        let mut transitions = prior_transition_count;
+        let mut effective_metadata = self.checkpoint_metadata.clone();
+        if let Some(extra) = resources.metadata() {
+            effective_metadata.extend(extra.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        let run_ctx = Arc::new(RunContext::with_metadata(
+            workflow_id.clone(),
+            token.cloned(),
+            total_budget,
+            effective_metadata,
+        ));
+        let run_resources = Arc::new(resources.with_run_context(Arc::clone(&run_ctx)));
         // Path of states entered so far (one push per loop iteration, including
         // router states and the terminal exit state). Kept inline on the stack
         // for `<= 8` transitions and promoted to a bounded `VecDeque` ring buffer
@@ -420,12 +460,14 @@ where
                 notify_observers(&self.observers, |o| o.on_cancelled(&label));
                 return self
                     .wrap_and_drain(
+                        &run_resources,
                         workflow_id.as_deref(),
                         compensation_stack,
                         &current_state,
                         transitions_so_far.as_slice(),
                         CanoError::cancelled(),
                         total_budget,
+                        Some(sequence),
                     )
                     .await;
             }
@@ -510,12 +552,14 @@ where
                     );
                     return self
                         .wrap_and_drain(
+                            &run_resources,
                             workflow_id.as_deref(),
                             compensation_stack,
                             &current_state,
                             transitions_so_far.as_slice(),
                             err,
                             total_budget,
+                            Some(sequence),
                         )
                         .await;
                 };
@@ -524,27 +568,37 @@ where
                 let row = CheckpointRow::new(sequence, label, entry.map_or("", Entry::task_id))
                     .with_workflow_version(self.workflow_version);
                 if let Err(err) = self
-                    .append_row(wf_id, &mut sequence, row, "checkpoint")
+                    .append_row(
+                        wf_id,
+                        &mut sequence,
+                        row,
+                        "checkpoint",
+                        Some(run_ctx.metadata()),
+                    )
                     .await
                 {
                     return self
                         .wrap_and_drain(
+                            &run_resources,
                             workflow_id.as_deref(),
                             compensation_stack,
                             &current_state,
                             transitions_so_far.as_slice(),
                             err,
                             total_budget,
+                            Some(sequence),
                         )
                         .await;
                 }
             }
 
-            // Reached an exit state — the run succeeded. Clear the log (best-effort) and return.
+            // Reached an exit state — the run succeeded. Clear the log unless retained.
             if has_checkpoint_store && self.exit_states.contains(&current_state) {
                 #[cfg(feature = "tracing")]
                 info!(final_state = ?current_state, "Workflow completed successfully");
-                self.clear_checkpoint_log(workflow_id.as_deref()).await;
+                if !self.retain_completed_checkpoints {
+                    self.clear_checkpoint_log(workflow_id.as_deref()).await;
+                }
                 return Ok(current_state);
             }
 
@@ -555,15 +609,36 @@ where
                 ));
                 return self
                     .wrap_and_drain(
+                        &run_resources,
                         workflow_id.as_deref(),
                         compensation_stack,
                         &current_state,
                         transitions_so_far.as_slice(),
                         err,
                         total_budget,
+                        Some(sequence),
                     )
                     .await;
             };
+
+            if let Some(limit) = self.max_transitions
+                && transitions >= limit
+            {
+                let err = CanoError::max_transitions_exceeded(transitions, limit);
+                return self
+                    .wrap_and_drain(
+                        &run_resources,
+                        workflow_id.as_deref(),
+                        compensation_stack,
+                        &current_state,
+                        transitions_so_far.as_slice(),
+                        err,
+                        total_budget,
+                        Some(sequence),
+                    )
+                    .await;
+            }
+            transitions = transitions.saturating_add(1);
 
             #[cfg(feature = "tracing")]
             debug!(current_state = ?current_state, "Executing state");
@@ -585,7 +660,7 @@ where
                 Entry::Single {
                     task, config, name, ..
                 } => {
-                    let fut = self.execute_single_task(task.as_ref(), config, name);
+                    let fut = self.execute_single_task(&run_resources, task.as_ref(), config, name);
                     Self::dispatch_with_budget(
                         step_budget,
                         token,
@@ -606,7 +681,13 @@ where
                     names,
                     join_config,
                 } => {
-                    let fut = self.execute_split_join(branches, names, join_config);
+                    let fut = self.execute_split_join(
+                        &run_resources,
+                        &run_ctx,
+                        branches,
+                        names,
+                        join_config,
+                    );
                     // Pre-format branch ids once (instead of per observer) — the
                     // helper invokes `task_failure_fan_out` once per observer, so
                     // formatting inside the closure would re-allocate every time.
@@ -652,7 +733,7 @@ where
                     // The cost is at most one task duration of total-budget drift; the
                     // alternative — losing track of a committed side effect — is worse.
                     let comp_result = self
-                        .execute_compensatable_task(task.as_ref(), config, name)
+                        .execute_compensatable_task(&run_resources, task.as_ref(), config, name)
                         .await;
                     #[cfg(feature = "metrics")]
                     if let Some(label) = _state_label_arc {
@@ -666,9 +747,11 @@ where
                         Ok((next_state, output_blob)) => {
                             // Persist a completion row carrying the output so a resumed
                             // run rehydrates this compensation entry.
+                            let mut completion_sequence = None;
                             if self.checkpoint_store.is_some()
                                 && let Some(wf_id) = workflow_id.as_deref()
                             {
+                                let comp_seq = sequence;
                                 let label = state_label.as_deref().unwrap_or_default();
                                 let row = CheckpointRow::new(sequence, label, &**name)
                                     .with_output(output_blob.clone())
@@ -679,28 +762,34 @@ where
                                         &mut sequence,
                                         row,
                                         "compensation checkpoint",
+                                        run_resources.metadata(),
                                     )
                                     .await
                                 {
                                     compensation_stack.push(CompensationEntry {
                                         task_id: Arc::clone(name),
                                         output_blob,
+                                        completion_sequence: None,
                                     });
                                     return self
                                         .wrap_and_drain(
+                                            &run_resources,
                                             workflow_id.as_deref(),
                                             compensation_stack,
                                             &current_state,
                                             transitions_so_far.as_slice(),
                                             err,
                                             total_budget,
+                                            Some(sequence),
                                         )
                                         .await;
                                 }
+                                completion_sequence = Some(comp_seq);
                             }
                             compensation_stack.push(CompensationEntry {
                                 task_id: Arc::clone(name),
                                 output_blob,
+                                completion_sequence,
                             });
                             Ok(next_state)
                         }
@@ -715,6 +804,7 @@ where
                         .as_deref()
                         .and_then(|label| resume_cursors.remove(label));
                     let fut = self.execute_stepped_task(
+                        &run_resources,
                         task.as_ref(),
                         config,
                         name,
@@ -748,6 +838,7 @@ where
                         .as_deref()
                         .and_then(|label| resume_cursors.remove(label));
                     self.execute_stream_task(
+                        &run_resources,
                         task.as_ref(),
                         config,
                         name,
@@ -760,8 +851,38 @@ where
                     )
                     .await
                 }
+                Entry::Timer { task, config, name } => {
+                    let resume_deadline = state_label
+                        .as_deref()
+                        .and_then(|label| resume_deadlines.remove(label));
+                    let fut = self.execute_timer_task(
+                        &run_resources,
+                        task.as_ref(),
+                        config,
+                        name,
+                        workflow_id.as_deref(),
+                        state_label.as_deref().unwrap_or_default(),
+                        &mut sequence,
+                        resume_deadline,
+                    );
+                    Self::dispatch_with_budget(
+                        step_budget,
+                        token,
+                        state_label.as_deref(),
+                        &self.observers,
+                        fut,
+                        |o, err| {
+                            o.on_task_failure(name, err);
+                        },
+                    )
+                    .await
+                }
                 Entry::Suspend { task, config, name } => {
-                    let obs = ObserverCtx::new(&self.observers, name);
+                    let obs = ObserverCtx::from_parts(
+                        &self.observers,
+                        name,
+                        run_resources.attempt_counter(),
+                    );
                     let fan = |o: &dyn crate::observer::WorkflowObserver, err: &CanoError| {
                         o.on_task_failure(name, err);
                     };
@@ -769,7 +890,7 @@ where
                         Some(input) => {
                             let fut = self.execute_suspend_call(
                                 name,
-                                task.resume(&self.resources, config, obs, &input),
+                                task.resume(&run_resources, config, obs, &input),
                             );
                             Self::dispatch_with_budget(
                                 step_budget,
@@ -784,7 +905,7 @@ where
                         None => {
                             let fut = self.execute_suspend_call(
                                 name,
-                                task.suspend(&self.resources, config, obs),
+                                task.suspend(&run_resources, config, obs),
                             );
                             match Self::dispatch_with_budget(
                                 step_budget,
@@ -798,26 +919,49 @@ where
                             {
                                 Err(e) => Err(e),
                                 Ok(()) => {
-                                    // Park: record the `Suspended` row and return the state.
-                                    // The log and the compensation stack are kept (its
-                                    // entries are already persisted and are rehydrated on
-                                    // resume).
+                                    // Park: snapshot dirty DurableBlackboard BEFORE
+                                    // writing `Suspended` so the last row stays `Suspended`.
                                     let appended = match workflow_id.as_deref() {
                                         Some(wf_id) => {
-                                            let row = CheckpointRow::new(
-                                                sequence,
-                                                state_label.as_deref().unwrap_or_default(),
-                                                &**name,
-                                            )
-                                            .suspended()
-                                            .with_workflow_version(self.workflow_version);
-                                            self.append_row(
-                                                wf_id,
-                                                &mut sequence,
-                                                row,
-                                                "suspend checkpoint",
-                                            )
-                                            .await
+                                            if let Err(e) = self
+                                                .checkpoint_durable_blackboard(
+                                                    &run_resources,
+                                                    wf_id,
+                                                    &mut sequence,
+                                                    state_label.as_deref().unwrap_or_default(),
+                                                    name,
+                                                )
+                                                .await
+                                            {
+                                                Err(e)
+                                            } else {
+                                                let base = CheckpointRow::new(
+                                                    sequence,
+                                                    state_label.as_deref().unwrap_or_default(),
+                                                    &**name,
+                                                )
+                                                .with_workflow_version(self.workflow_version);
+                                                let row = match task.deadline(&run_resources) {
+                                                    Some(d) => {
+                                                        let deadline_ms =
+                                                            crate::rt::unix_millis_now()
+                                                                .saturating_add(
+                                                                    u64::try_from(d.as_millis())
+                                                                        .unwrap_or(u64::MAX),
+                                                                );
+                                                        base.suspended_until(deadline_ms)
+                                                    }
+                                                    None => base.suspended(),
+                                                };
+                                                self.append_row(
+                                                    wf_id,
+                                                    &mut sequence,
+                                                    row,
+                                                    "suspend checkpoint",
+                                                    run_resources.metadata(),
+                                                )
+                                                .await
+                                            }
                                         }
                                         None => Err(CanoError::checkpoint_store(
                                             "checkpointing requires a workflow id (call with_workflow_id)",
@@ -861,6 +1005,7 @@ where
                     Entry::Compensatable { .. } => None,
                     Entry::Stepped { .. } => Some("stepped"),
                     Entry::Stream { .. } => Some("stream"),
+                    Entry::Timer { .. } => Some("timer"),
                     Entry::Suspend { .. } => Some("suspend"),
                 }
             {
@@ -868,7 +1013,34 @@ where
             }
 
             current_state = match step {
-                Ok(s) => s,
+                Ok(s) => {
+                    if self.checkpoint_store.is_some()
+                        && let Some(wf_id) = workflow_id.as_deref()
+                        && let Err(err) = self
+                            .checkpoint_durable_blackboard(
+                                &run_resources,
+                                wf_id,
+                                &mut sequence,
+                                state_label.as_deref().unwrap_or_default(),
+                                entry.task_id(),
+                            )
+                            .await
+                    {
+                        return self
+                            .wrap_and_drain(
+                                &run_resources,
+                                workflow_id.as_deref(),
+                                compensation_stack,
+                                &current_state,
+                                transitions_so_far.as_slice(),
+                                err,
+                                total_budget,
+                                Some(sequence),
+                            )
+                            .await;
+                    }
+                    s
+                }
                 Err(e) => {
                     // `on_cancelled` for a mid-task cancel already fired inside
                     // `dispatch_with_budget` (the between-state case fires in the
@@ -883,12 +1055,14 @@ where
                     // wall-clock cap.
                     return self
                         .wrap_and_drain(
+                            &run_resources,
                             workflow_id.as_deref(),
                             compensation_stack,
                             &current_state,
                             transitions_so_far.as_slice(),
                             e,
                             total_budget,
+                            Some(sequence),
                         )
                         .await;
                 }
@@ -1011,12 +1185,14 @@ where
     #[allow(clippy::too_many_arguments)]
     async fn wrap_and_drain(
         &self,
+        resources: &Resources,
         workflow_id: Option<&str>,
         compensation_stack: Vec<CompensationEntry>,
         current_state: &TState,
         transitions_so_far: &[TState],
         err: CanoError,
         total_budget: Option<(std::time::Instant, std::time::Duration)>,
+        rollback_seq: Option<u64>,
     ) -> Result<TState, CanoError> {
         // Format the transition path into `Vec<String>` here so the FSM loop
         // can keep its tracker as `Vec<TState>` and skip per-iteration String
@@ -1029,6 +1205,7 @@ where
             .iter()
             .map(|s| format!("{s:?}"))
             .collect();
+        let state_label = format!("{current_state:?}");
         // Derive the attempt count from the error itself. Pre-dispatch failures
         // (missing id/handler, checkpoint-append) are first-attempt by
         // construction (`attempts_from_error` returns 1 for them); the
@@ -1037,23 +1214,32 @@ where
         // `with_state_context` ignores this for already-wrapped or
         // `CompensationFailed` errors, so it only takes effect on a fresh wrap.
         let attempt = Self::attempts_from_error(&err);
-        let wrapped =
-            CanoError::with_state_context(format!("{current_state:?}"), attempt, path, err);
+        let wrapped = CanoError::with_state_context(state_label.clone(), attempt, path, err);
+        let rollback_log = rollback_seq.map(|seq| (seq, state_label.as_str(), false));
         match total_budget {
             Some((_, limit)) => {
                 let comp_budget = resolve_compensation_deadline(limit, self.compensation_timeout);
                 let comp_deadline = super::deadline_after(comp_budget);
                 self.run_compensations_bounded(
+                    resources,
                     workflow_id,
                     compensation_stack,
                     wrapped,
                     Some(comp_deadline),
+                    rollback_log,
                 )
                 .await
             }
             None => {
-                self.run_compensations(workflow_id, compensation_stack, wrapped)
-                    .await
+                self.run_compensations_bounded(
+                    resources,
+                    workflow_id,
+                    compensation_stack,
+                    wrapped,
+                    None,
+                    rollback_log,
+                )
+                .await
             }
         }
     }
@@ -1083,11 +1269,12 @@ where
 
     async fn execute_single_task(
         &self,
+        resources: &Resources,
         task: &dyn Task<TState>,
         config: &TaskConfig,
         task_name: &str,
     ) -> Result<TState, CanoError> {
-        let obs = ObserverCtx::new(&self.observers, task_name);
+        let obs = ObserverCtx::from_parts(&self.observers, task_name, resources.attempt_counter());
         notify_observers(&self.observers, |o| o.on_task_start(task_name));
 
         #[cfg(feature = "tracing")]
@@ -1101,7 +1288,6 @@ where
         // `CanoError::TaskExecution` instead of unwinding through the workflow loop.
         // Split branches apply the same pattern inside each spawned task so their
         // index and panic payload are preserved.
-        let resources = &*self.resources;
         let run_future = run_with_retries_observed(config, obs.as_ref(), || task.run(resources));
         let run = super::catch_panic_to_error(run_future, "Single task");
         // Attach with `Instrument`, never `Span::enter()`: a guard held across `.await` stays
@@ -1122,6 +1308,35 @@ where
         outcome
     }
 
+    /// Append a [`RowKind::StateSnapshot`] row when a [`DurableBlackboard`] is
+    /// registered in `resources` and was mutated since the last snapshot.
+    pub(super) async fn checkpoint_durable_blackboard(
+        &self,
+        resources: &Resources,
+        workflow_id: &str,
+        sequence: &mut u64,
+        state_label: &str,
+        task_name: &str,
+    ) -> Result<(), CanoError> {
+        let Ok(board) = resources.get::<crate::blackboard::DurableBlackboard>() else {
+            return Ok(());
+        };
+        let Some(bytes) = board.take_dirty_snapshot()? else {
+            return Ok(());
+        };
+        let row = CheckpointRow::new(*sequence, state_label, task_name)
+            .with_state_snapshot(bytes)
+            .with_workflow_version(self.workflow_version);
+        self.append_row(
+            workflow_id,
+            sequence,
+            row,
+            "state snapshot",
+            resources.metadata(),
+        )
+        .await
+    }
+
     /// Append `row` to the checkpoint log, then fire `on_checkpoint` and advance
     /// `sequence`. `what` names the row in the error (`"append {what}: {e}"`).
     /// A no-op without a checkpoint store.
@@ -1131,10 +1346,22 @@ where
         sequence: &mut u64,
         row: CheckpointRow,
         what: &str,
+        extra_meta: Option<&std::collections::BTreeMap<String, String>>,
     ) -> Result<(), CanoError> {
         let Some(store) = &self.checkpoint_store else {
             return Ok(());
         };
+        let mut row = row;
+        if let Some(meta) = extra_meta {
+            for (k, v) in meta {
+                row.metadata.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+        if !self.checkpoint_metadata.is_empty() {
+            for (k, v) in &self.checkpoint_metadata {
+                row.metadata.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
         let result = store.append(workflow_id, row).await;
         #[cfg(feature = "metrics")]
         crate::metrics::checkpoint_append(result.is_ok());
@@ -1156,6 +1383,7 @@ where
         state_label: &'a str,
         task_name: &'a str,
         sequence: &'a mut u64,
+        metadata: Option<&'a std::collections::BTreeMap<String, String>>,
     ) -> Option<CheckpointSink<'a, TState>> {
         let workflow_id = workflow_id.filter(|_| self.checkpoint_store.is_some())?;
         Some(CheckpointSink {
@@ -1164,6 +1392,7 @@ where
             state_label,
             task_name,
             sequence,
+            metadata,
         })
     }
 
@@ -1174,6 +1403,7 @@ where
     #[allow(clippy::too_many_arguments)]
     async fn execute_stepped_task(
         &self,
+        resources: &Resources,
         task: &dyn ErasedSteppedTask<TState>,
         config: &TaskConfig,
         task_name: &str,
@@ -1182,12 +1412,18 @@ where
         sequence: &mut u64,
         resume_cursor: Option<Vec<u8>>,
     ) -> Result<TState, CanoError> {
-        let obs = ObserverCtx::new(&self.observers, task_name);
+        let obs = ObserverCtx::from_parts(&self.observers, task_name, resources.attempt_counter());
         notify_observers(&self.observers, |o| o.on_task_start(task_name));
 
-        let mut sink = self.cursor_sink(workflow_id, state_label, task_name, sequence);
+        let mut sink = self.cursor_sink(
+            workflow_id,
+            state_label,
+            task_name,
+            sequence,
+            resources.metadata(),
+        );
         let run = task.drive(
-            &self.resources,
+            resources,
             config,
             obs,
             resume_cursor,
@@ -1199,6 +1435,91 @@ where
             debug!(next_state = ?next_state, "Stepped task completed");
         }
 
+        match &outcome {
+            Ok(_) => notify_observers(&self.observers, |o| o.on_task_success(task_name)),
+            Err(e) => notify_observers(&self.observers, |o| o.on_task_failure(task_name, e)),
+        }
+        outcome
+    }
+
+    /// Execute a `Timer` state: on fresh entry runs `wait()`, persists
+    /// [`RowKind::TimerDeadline`] when a checkpoint store is attached, sleeps,
+    /// and runs `after_wait()`. On retry or resume with a persisted deadline, skips
+    /// `wait()` and sleeps only the remaining wall-clock time. Runs under full
+    /// `run_with_retries_observed` so retries, circuit breaker, `retry_if`,
+    /// `respect_retry_after`, observers, and tracing spans all apply.
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_timer_task(
+        &self,
+        resources: &Resources,
+        task: &dyn ErasedTimerTask<TState>,
+        config: &TaskConfig,
+        task_name: &str,
+        workflow_id: Option<&str>,
+        state_label: &str,
+        sequence: &mut u64,
+        resume_deadline: Option<u64>,
+    ) -> Result<TState, CanoError> {
+        let obs = ObserverCtx::from_parts(&self.observers, task_name, resources.attempt_counter());
+        notify_observers(&self.observers, |o| o.on_task_start(task_name));
+
+        #[cfg(feature = "tracing")]
+        let task_span = if tracing::enabled!(tracing::Level::INFO) {
+            info_span!("single_task_execution")
+        } else {
+            tracing::Span::none()
+        };
+
+        let seq_lock = tokio::sync::Mutex::new(sequence);
+        let cached_deadline = crate::sync::Mutex::new(resume_deadline);
+
+        let run_future = run_with_retries_observed(config, obs.as_ref(), || async {
+            let existing = *cached_deadline.lock();
+            if let Some(deadline_ms) = existing {
+                let rem = deadline_ms.saturating_sub(crate::rt::unix_millis_now());
+                if rem > 0 {
+                    crate::rt::sleep(std::time::Duration::from_millis(rem)).await;
+                }
+            } else {
+                let outcome = task.wait(resources).await?;
+                let deadline_ms = outcome.to_unix_millis();
+                if self.checkpoint_store.is_some()
+                    && let Some(wf_id) = workflow_id
+                {
+                    let mut seq_guard = seq_lock.lock().await;
+                    let row = CheckpointRow::new(**seq_guard, state_label, task_name)
+                        .with_timer_deadline(deadline_ms)
+                        .with_workflow_version(self.workflow_version);
+                    self.append_row(
+                        wf_id,
+                        &mut seq_guard,
+                        row,
+                        "timer deadline",
+                        resources.metadata(),
+                    )
+                    .await?;
+                }
+                *cached_deadline.lock() = Some(deadline_ms);
+                match outcome {
+                    TimerOutcome::Duration(d) => crate::rt::sleep(d).await,
+                    TimerOutcome::Until(i) => {
+                        crate::rt::sleep_until(crate::rt::instant_from_std(i)).await
+                    }
+                    TimerOutcome::UntilUnixMillis(ms) => {
+                        let rem = ms.saturating_sub(crate::rt::unix_millis_now());
+                        if rem > 0 {
+                            crate::rt::sleep(std::time::Duration::from_millis(rem)).await;
+                        }
+                    }
+                }
+            }
+            task.after_wait(resources).await
+        });
+
+        let run = super::catch_panic_to_error(run_future, "Timer task");
+        #[cfg(feature = "tracing")]
+        let run = run.instrument(task_span);
+        let outcome = run.await;
         match &outcome {
             Ok(_) => notify_observers(&self.observers, |o| o.on_task_success(task_name)),
             Err(e) => notify_observers(&self.observers, |o| o.on_task_failure(task_name, e)),
@@ -1245,6 +1566,7 @@ where
     #[allow(clippy::too_many_arguments)]
     async fn execute_stream_task(
         &self,
+        resources: &Resources,
         task: &dyn ErasedStreamTask<TState>,
         config: &TaskConfig,
         task_name: &str,
@@ -1321,7 +1643,7 @@ where
         // stays `Send`.
         let was_cancelled = AtomicBool::new(false);
         let stream_body = async {
-            let open = task.open_session(&self.resources, resume_cursor, config.attempt_timeout);
+            let open = task.open_session(resources, resume_cursor, config.attempt_timeout);
             let mut session = match effective_token {
                 Some(effective) => tokio::select! {
                     biased;
@@ -1338,7 +1660,7 @@ where
                 // becomes a `CanoError` instead of unwinding past the FSM and skipping
                 // resource teardown — same discipline as the other drivers.
                 let step = super::catch_panic_to_error(
-                    session.next_window(&self.resources, effective_token, persist),
+                    session.next_window(resources, effective_token, persist),
                     "Stream task",
                 )
                 .await?;
@@ -1366,8 +1688,14 @@ where
                     let row = CheckpointRow::new(*sequence, state_label, task_name)
                         .with_cursor(bytes)
                         .with_workflow_version(self.workflow_version);
-                    self.append_row(wf_id, sequence, row, "stream cursor checkpoint")
-                        .await?;
+                    self.append_row(
+                        wf_id,
+                        sequence,
+                        row,
+                        "stream cursor checkpoint",
+                        resources.metadata(),
+                    )
+                    .await?;
                 }
 
                 if let Some(result) = terminal {
@@ -1448,11 +1776,12 @@ where
 
     async fn execute_split_join(
         &self,
+        resources: &Arc<Resources>,
+        run_ctx: &Arc<RunContext>,
         branches: &Arc<[SplitBranch<TState>]>,
         names: &[Cow<'static, str>],
         join_config: &JoinConfig<TState>,
     ) -> Result<TState, CanoError> {
-        let resources = Arc::clone(&self.resources);
         let total_tasks = branches.len();
 
         #[cfg(feature = "tracing")]
@@ -1496,7 +1825,8 @@ where
             }
             let branches = Arc::clone(branches);
             let branch_observers = observers.clone();
-            let resources_clone = Arc::clone(&resources);
+            let branch_resources =
+                Arc::new(resources.with_run_context(Arc::new(run_ctx.with_fresh_attempt())));
             let bulkhead_clone = bulkhead.clone();
 
             #[cfg(feature = "tracing")]
@@ -1530,11 +1860,12 @@ where
                         None => None,
                     };
 
-                    let obs = branch_observers
-                        .as_deref()
-                        .zip(task_id.as_deref())
-                        .and_then(|(observers, name)| ObserverCtx::new(observers, name));
-                    let resources = &*resources_clone;
+                    let obs = ObserverCtx::from_parts(
+                        branch_observers.as_deref().unwrap_or(&[]),
+                        task_id.as_deref().unwrap_or(""),
+                        branch_resources.attempt_counter(),
+                    );
+                    let resources = &*branch_resources;
                     let slot = &branches[idx];
                     let result = run_with_retries_observed(&slot.config, obs.as_ref(), || {
                         slot.task.run(resources)
@@ -3109,13 +3440,16 @@ mod wrap_and_drain_tests {
     async fn empty_stack_unbounded_returns_wrapped_original() {
         // No compensators to run, no total budget → just the wrapped error.
         let w = bare_workflow();
+        let res = Resources::new();
         let err = w
             .wrap_and_drain(
+                &res,
                 None,
                 Vec::new(),
                 &TestState::Start,
                 &[TestState::Start],
                 CanoError::task_execution("boom"),
+                None,
                 None,
             )
             .await
@@ -3141,18 +3475,21 @@ mod wrap_and_drain_tests {
         // matters — the helper short-circuits via `run_compensations_bounded`'s
         // empty-stack guard and surfaces the wrapped original.
         let w = bare_workflow();
+        let res = Resources::new();
         let total_budget = Some((
             std::time::Instant::now(),
             std::time::Duration::from_millis(50),
         ));
         let err = w
             .wrap_and_drain(
+                &res,
                 None,
                 Vec::new(),
                 &TestState::Start,
                 &[TestState::Start],
                 CanoError::task_execution("boom-bounded"),
                 total_budget,
+                None,
             )
             .await
             .expect_err("empty stack returns the wrapped err");
@@ -3165,6 +3502,7 @@ mod wrap_and_drain_tests {
         // that is *already* WithStateContext flows through unchanged. This
         // matters when an inner workflow's error surfaces from a task.
         let w = bare_workflow();
+        let res = Resources::new();
         let already = CanoError::with_state_context(
             "InnerState",
             3,
@@ -3173,11 +3511,13 @@ mod wrap_and_drain_tests {
         );
         let err = w
             .wrap_and_drain(
+                &res,
                 None,
                 Vec::new(),
                 &TestState::Start,
                 &[TestState::Start],
                 already,
+                None,
                 None,
             )
             .await
@@ -3198,17 +3538,20 @@ mod wrap_and_drain_tests {
         // constructor wraps `errors[0]` so downstream code matching on the
         // first error still sees WithStateContext.
         let w = bare_workflow();
+        let res = Resources::new();
         let envelope = CanoError::compensation_failed(vec![
             CanoError::task_execution("original cause"),
             CanoError::task_execution("inline-compensate failure"),
         ]);
         let err = w
             .wrap_and_drain(
+                &res,
                 None,
                 Vec::new(),
                 &TestState::Start,
                 &[TestState::Start],
                 envelope,
+                None,
                 None,
             )
             .await
@@ -3241,17 +3584,21 @@ mod wrap_and_drain_tests {
         // persisted blob — without this, the operator's manual-rollback
         // path loses the data.
         let w = bare_workflow();
+        let res = Resources::new();
         let stack = vec![CompensationEntry {
             task_id: Arc::from("UnknownTask"),
             output_blob: b"forty-two".to_vec(),
+            completion_sequence: None,
         }];
         let err = w
             .wrap_and_drain(
+                &res,
                 None,
                 stack,
                 &TestState::Start,
                 &[TestState::Start],
                 CanoError::task_execution("trigger"),
+                None,
                 None,
             )
             .await
@@ -4171,5 +4518,1142 @@ mod engine_contract_tests {
         assert!(matches!(from_big, TransitionPath::Ring(_)));
         let expected_big: Vec<usize> = (100 - MAX_TRANSITION_PATH..100).collect();
         assert_eq!(from_big.as_slice(), expected_big.as_slice());
+    }
+}
+
+#[cfg(all(test, feature = "runtime-tokio"))]
+mod max_transitions_tests {
+    use crate::checkpoint::{CheckpointRow, CheckpointStore};
+    use crate::error::CanoError;
+    use crate::resource::Resources;
+    use crate::testing::InMemoryCheckpointStore;
+    use crate::workflow::Workflow;
+    use crate::workflow::test_support::{SimpleTask, TestState};
+    use std::borrow::Cow;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn validate_rejects_zero_max_transitions() {
+        let wf = Workflow::bare()
+            .register(TestState::Start, SimpleTask::new(TestState::Complete))
+            .add_exit_state(TestState::Complete)
+            .with_max_transitions(0);
+        let err = wf.validate().unwrap_err();
+        assert!(matches!(err, CanoError::Configuration(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn max_transitions_allows_exact_limit_and_trips_on_cycle() {
+        // Exact limit: Start -> Process -> Complete = 2 non-exit dispatches.
+        let ok_wf = Workflow::bare()
+            .register(TestState::Start, SimpleTask::new(TestState::Process))
+            .register(TestState::Process, SimpleTask::new(TestState::Complete))
+            .add_exit_state(TestState::Complete)
+            .with_max_transitions(2);
+        assert_eq!(
+            ok_wf.orchestrate(TestState::Start).await.unwrap(),
+            TestState::Complete
+        );
+
+        // Cycle: Start -> Process -> Start -> ... trips at limit 3.
+        let cyclic = Workflow::bare()
+            .register(TestState::Start, SimpleTask::new(TestState::Process))
+            .register(TestState::Process, SimpleTask::new(TestState::Start))
+            .add_exit_state(TestState::Complete)
+            .with_max_transitions(3);
+        let err = cyclic.orchestrate(TestState::Start).await.unwrap_err();
+        assert!(
+            matches!(
+                err.inner(),
+                CanoError::MaxTransitionsExceeded { count: 3, limit: 3 }
+            ),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn max_transitions_counts_prior_checkpoint_rows_on_resume() {
+        let store = Arc::new(InMemoryCheckpointStore::new());
+        // Persist 2 prior transitions (Start -> Process) crashing at Start.
+        store
+            .append("mt-run", CheckpointRow::new(0, "Start", "t"))
+            .await
+            .unwrap();
+        store
+            .append("mt-run", CheckpointRow::new(1, "Process", "t"))
+            .await
+            .unwrap();
+        store
+            .append("mt-run", CheckpointRow::new(2, "Start", "t"))
+            .await
+            .unwrap();
+
+        let wf = Workflow::bare()
+            .register(TestState::Start, SimpleTask::new(TestState::Process))
+            .register(TestState::Process, SimpleTask::new(TestState::Complete))
+            .add_exit_state(TestState::Complete)
+            .with_checkpoint_store(store)
+            .with_max_transitions(3);
+
+        // 2 prior + 1 resumed (Start -> Process) = 3, then Process would be #4 -> trip.
+        let err = wf.resume_from("mt-run").await.unwrap_err();
+        assert!(
+            matches!(
+                err.inner(),
+                CanoError::MaxTransitionsExceeded { count: 3, limit: 3 }
+            ),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn max_transitions_drains_saga_compensations() {
+        let undone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        struct CompTask(Arc<std::sync::atomic::AtomicBool>);
+        #[crate::saga::task]
+        impl crate::saga::CompensatableTask<TestState> for CompTask {
+            type Output = u8;
+            fn name(&self) -> Cow<'static, str> {
+                "comp-mt".into()
+            }
+            async fn run(&self) -> Result<(TestState, u8), CanoError> {
+                Ok((TestState::Process, 1))
+            }
+            async fn compensate(&self, _res: &Resources, _out: u8) -> Result<(), CanoError> {
+                self.0.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let wf = Workflow::bare()
+            .register(TestState::Start, CompTask(Arc::clone(&undone)))
+            .register(TestState::Process, SimpleTask::new(TestState::Start))
+            .add_exit_state(TestState::Complete)
+            .with_max_transitions(2);
+        let err = wf.orchestrate(TestState::Start).await.unwrap_err();
+        assert!(matches!(
+            err.inner(),
+            CanoError::MaxTransitionsExceeded { .. }
+        ));
+        assert!(undone.load(Ordering::SeqCst), "saga must drain on trip");
+    }
+}
+
+#[cfg(all(test, feature = "runtime-tokio"))]
+mod heterogeneous_split_tests {
+    use crate::error::CanoError;
+    use crate::resource::Resources;
+    use crate::task::{Task, TaskConfig};
+    use crate::testing::RecordingObserver;
+    use crate::workflow::test_support::TestState;
+    use crate::workflow::{JoinConfig, JoinStrategy, SplitTasks, Workflow};
+    use std::borrow::Cow;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    struct AlphaTask(Arc<AtomicBool>);
+    #[crate::task]
+    impl Task<TestState> for AlphaTask {
+        fn name(&self) -> Cow<'static, str> {
+            "alpha".into()
+        }
+        async fn run(&self) -> Result<TestState, CanoError> {
+            self.0.store(true, Ordering::SeqCst);
+            Ok(TestState::Complete)
+        }
+    }
+
+    struct FlakyBetaTask(Arc<AtomicUsize>);
+    #[crate::task]
+    impl Task<TestState> for FlakyBetaTask {
+        fn name(&self) -> Cow<'static, str> {
+            "beta".into()
+        }
+        fn config(&self) -> TaskConfig {
+            TaskConfig::new().with_fixed_retry(1, Duration::from_millis(1))
+        }
+        async fn run(&self) -> Result<TestState, CanoError> {
+            if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                Err(CanoError::task_execution("transient"))
+            } else {
+                Ok(TestState::Complete)
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn split_tasks_runs_mixed_task_types_preserving_config_and_names() {
+        let alpha_ran = Arc::new(AtomicBool::new(false));
+        let beta_calls = Arc::new(AtomicUsize::new(0));
+        let observer = Arc::new(RecordingObserver::new());
+
+        let branches = SplitTasks::new()
+            .with(AlphaTask(Arc::clone(&alpha_ran)))
+            .with(FlakyBetaTask(Arc::clone(&beta_calls)));
+        assert_eq!(branches.len(), 2);
+        assert!(!branches.is_empty());
+
+        let wf = Workflow::new(Resources::new())
+            .with_observer(observer.clone())
+            .register_split(
+                TestState::Start,
+                branches,
+                JoinConfig::new(JoinStrategy::All, TestState::Complete),
+            )
+            .add_exit_state(TestState::Complete);
+
+        assert_eq!(
+            wf.orchestrate(TestState::Start).await.unwrap(),
+            TestState::Complete
+        );
+        assert!(alpha_ran.load(Ordering::SeqCst));
+        assert_eq!(beta_calls.load(Ordering::SeqCst), 2);
+        let events = observer.events();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            crate::testing::RecordedEvent::TaskSucceeded { state } if state == "alpha[0]"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            crate::testing::RecordedEvent::TaskSucceeded { state } if state == "beta[1]"
+        )));
+    }
+
+    #[tokio::test]
+    async fn box_and_arc_dyn_task_work_in_register_split() {
+        let a = Arc::new(AtomicBool::new(false));
+        let b = Arc::new(AtomicUsize::new(1));
+        let tasks: Vec<Box<dyn Task<TestState>>> = vec![
+            Box::new(AlphaTask(Arc::clone(&a))),
+            Box::new(FlakyBetaTask(Arc::clone(&b))),
+        ];
+        let wf = Workflow::bare()
+            .register_split(
+                TestState::Start,
+                tasks,
+                JoinConfig::new(JoinStrategy::All, TestState::Complete),
+            )
+            .add_exit_state(TestState::Complete);
+        assert_eq!(
+            wf.orchestrate(TestState::Start).await.unwrap(),
+            TestState::Complete
+        );
+        assert!(a.load(Ordering::SeqCst));
+        assert_eq!(b.load(Ordering::SeqCst), 2);
+
+        let a2 = Arc::new(AtomicBool::new(false));
+        let arc_tasks: Vec<Arc<dyn Task<TestState>>> = vec![Arc::new(AlphaTask(Arc::clone(&a2)))];
+        let wf2 = Workflow::bare()
+            .register_split(
+                TestState::Start,
+                arc_tasks,
+                JoinConfig::new(JoinStrategy::All, TestState::Complete),
+            )
+            .add_exit_state(TestState::Complete);
+        assert_eq!(
+            wf2.orchestrate(TestState::Start).await.unwrap(),
+            TestState::Complete
+        );
+        assert_eq!(
+            wf2.orchestrate(TestState::Start).await.unwrap(),
+            TestState::Complete
+        );
+        assert!(a2.load(Ordering::SeqCst));
+    }
+}
+
+#[cfg(all(test, feature = "runtime-tokio"))]
+mod run_context_tests {
+    use crate::error::CanoError;
+    use crate::resource::Resources;
+    use crate::task::{Task, TaskConfig};
+    use crate::testing::InMemoryCheckpointStore;
+    use crate::workflow::test_support::TestState;
+    use crate::workflow::{JoinConfig, JoinStrategy, Workflow};
+    use std::sync::Arc;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn task_observes_workflow_id_token_attempt_and_budget() {
+        let seen_attempts = Arc::new(Mutex::new(Vec::new()));
+        let seen_id = Arc::new(Mutex::new(None));
+        let seen_budget = Arc::new(AtomicBool::new(false));
+        let seen_token = Arc::new(AtomicBool::new(false));
+
+        struct Probe {
+            attempts: Arc<Mutex<Vec<u32>>>,
+            id: Arc<Mutex<Option<String>>>,
+            budget: Arc<AtomicBool>,
+            token: Arc<AtomicBool>,
+        }
+        #[crate::task]
+        impl Task<TestState> for Probe {
+            fn config(&self) -> crate::task::TaskConfig {
+                crate::task::TaskConfig::new().with_fixed_retry(2, Duration::from_millis(1))
+            }
+            async fn run(&self, res: &Resources) -> Result<TestState, CanoError> {
+                let ctx = res.run_context().expect("RunContext must be present");
+                let a = res.attempt();
+                self.attempts.lock().unwrap().push(a);
+                *self.id.lock().unwrap() = res.workflow_id().map(str::to_owned);
+                self.budget
+                    .store(ctx.remaining_budget().is_some(), Ordering::SeqCst);
+                self.token
+                    .store(res.cancellation_token().is_some(), Ordering::SeqCst);
+                if a < 3 {
+                    Err(CanoError::task_execution("retry"))
+                } else {
+                    Ok(TestState::Complete)
+                }
+            }
+        }
+
+        let token = CancellationToken::new();
+        let store = Arc::new(InMemoryCheckpointStore::new());
+        let wf = Workflow::bare()
+            .with_checkpoint_store(store)
+            .with_workflow_id("ctx-run-42")
+            .with_total_timeout(Duration::from_secs(5))
+            .register(
+                TestState::Start,
+                Probe {
+                    attempts: Arc::clone(&seen_attempts),
+                    id: Arc::clone(&seen_id),
+                    budget: Arc::clone(&seen_budget),
+                    token: Arc::clone(&seen_token),
+                },
+            )
+            .add_exit_state(TestState::Complete);
+
+        assert_eq!(
+            wf.orchestrate_with_token(TestState::Start, &token)
+                .await
+                .unwrap(),
+            TestState::Complete
+        );
+        assert_eq!(*seen_attempts.lock().unwrap(), vec![1, 2, 3]);
+        assert_eq!(seen_id.lock().unwrap().as_deref(), Some("ctx-run-42"));
+        assert!(seen_budget.load(Ordering::SeqCst));
+        assert!(seen_token.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn split_branches_have_independent_attempt_counters() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        struct Branch {
+            id: &'static str,
+            fail_first: bool,
+            seen: Arc<Mutex<bool>>,
+            log: Arc<Mutex<Vec<(&'static str, u32)>>>,
+        }
+        #[crate::task]
+        impl Task<TestState> for Branch {
+            fn config(&self) -> TaskConfig {
+                TaskConfig::new().with_fixed_retry(1, Duration::from_millis(5))
+            }
+            async fn run(&self, res: &Resources) -> Result<TestState, CanoError> {
+                let a = res.attempt();
+                self.log.lock().unwrap().push((self.id, a));
+                let mut failed = self.seen.lock().unwrap();
+                if self.fail_first && !*failed {
+                    *failed = true;
+                    return Err(CanoError::task_execution("retry once"));
+                }
+                Ok(TestState::Complete)
+            }
+        }
+
+        let wf = Workflow::bare()
+            .register_split(
+                TestState::Start,
+                vec![
+                    Branch {
+                        id: "a",
+                        fail_first: true,
+                        seen: Arc::new(Mutex::new(false)),
+                        log: Arc::clone(&log),
+                    },
+                    Branch {
+                        id: "b",
+                        fail_first: false,
+                        seen: Arc::new(Mutex::new(false)),
+                        log: Arc::clone(&log),
+                    },
+                ],
+                JoinConfig::new(JoinStrategy::All, TestState::Complete),
+            )
+            .add_exit_state(TestState::Complete);
+
+        assert_eq!(
+            wf.orchestrate(TestState::Start).await.unwrap(),
+            TestState::Complete
+        );
+        let entries = log.lock().unwrap();
+        let a_attempts: Vec<u32> = entries
+            .iter()
+            .filter(|(id, _)| *id == "a")
+            .map(|(_, a)| *a)
+            .collect();
+        let b_attempts: Vec<u32> = entries
+            .iter()
+            .filter(|(id, _)| *id == "b")
+            .map(|(_, a)| *a)
+            .collect();
+        assert_eq!(a_attempts, vec![1, 2]);
+        assert_eq!(b_attempts, vec![1]);
+    }
+}
+
+#[cfg(all(test, feature = "runtime-tokio"))]
+mod run_options_tests {
+    use crate::blackboard::Blackboard;
+    use crate::error::CanoError;
+    use crate::resource::{Resource, Resources};
+    use crate::task::Task;
+    use crate::workflow::test_support::TestState;
+    use crate::workflow::{RunOptions, Workflow};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct SharedConfig {
+        multiplier: usize,
+        setups: AtomicUsize,
+        teardowns: AtomicUsize,
+    }
+    #[crate::resource]
+    impl Resource for SharedConfig {
+        async fn setup(&self) -> Result<(), CanoError> {
+            self.setups.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn teardown(&self) -> Result<(), CanoError> {
+            self.teardowns.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct ReqInput(usize);
+    #[crate::resource]
+    impl Resource for ReqInput {}
+
+    struct Compute;
+    #[crate::task]
+    impl Task<TestState> for Compute {
+        async fn run(&self, res: &Resources) -> Result<TestState, CanoError> {
+            let cfg = res.get::<SharedConfig>()?;
+            let inp = res.get::<ReqInput>()?;
+            let board = res.get::<Blackboard>()?;
+            board.put("out", inp.0 * cfg.multiplier);
+            board.put("wf_id", res.workflow_id().unwrap_or("").to_string());
+            Ok(TestState::Complete)
+        }
+    }
+
+    #[tokio::test]
+    async fn single_workflow_runs_50_concurrent_isolated_overlays() {
+        let base = Resources::new().insert(SharedConfig {
+            multiplier: 10,
+            setups: AtomicUsize::new(0),
+            teardowns: AtomicUsize::new(0),
+        });
+        let wf = Arc::new(
+            Workflow::new(base)
+                .register(TestState::Start, Compute)
+                .add_exit_state(TestState::Complete),
+        );
+        wf.setup_resources().await.unwrap();
+
+        let mut handles = Vec::new();
+        for i in 0..50usize {
+            let wf = Arc::clone(&wf);
+            handles.push(tokio::spawn(async move {
+                let board = Blackboard::new();
+                let overlay = Resources::new().insert(board.clone()).insert(ReqInput(i));
+                let state = wf
+                    .orchestrate_with(
+                        TestState::Start,
+                        RunOptions::new()
+                            .with_workflow_id(format!("req-{i}"))
+                            .with_resources(overlay),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(state, TestState::Complete);
+                assert_eq!(board.get::<usize>("out").unwrap(), i * 10);
+                assert_eq!(board.get::<String>("wf_id").unwrap(), format!("req-{i}"));
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+
+        wf.teardown_resources().await.unwrap();
+        let cfg = wf.resources.get::<SharedConfig>().unwrap();
+        assert_eq!(cfg.setups.load(Ordering::SeqCst), 1);
+        assert_eq!(cfg.teardowns.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[cfg(all(test, feature = "runtime-tokio"))]
+mod run_discovery_tests {
+    use crate::checkpoint::{CheckpointRow, CheckpointStore, RunFilter, RunStatus};
+    use crate::testing::InMemoryCheckpointStore;
+    use crate::workflow::Workflow;
+    use crate::workflow::test_support::{SimpleTask, TestState};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn inspect_run_and_list_runs_classify_statuses() {
+        let store = Arc::new(InMemoryCheckpointStore::new());
+        store
+            .append("in-prog", CheckpointRow::new(0, "Start", "t"))
+            .await
+            .unwrap();
+        store
+            .append("parked", CheckpointRow::new(0, "Process", "t").suspended())
+            .await
+            .unwrap();
+        store
+            .append("done", CheckpointRow::new(0, "Complete", "t"))
+            .await
+            .unwrap();
+
+        let wf = Workflow::bare()
+            .register(TestState::Start, SimpleTask::new(TestState::Complete))
+            .register(TestState::Process, SimpleTask::new(TestState::Complete))
+            .add_exit_state(TestState::Complete)
+            .with_checkpoint_store(store);
+
+        assert!(wf.inspect_run("missing").await.unwrap().is_none());
+        assert_eq!(
+            wf.inspect_run("in-prog").await.unwrap().unwrap().status,
+            RunStatus::InProgress
+        );
+        assert_eq!(
+            wf.inspect_run("parked").await.unwrap().unwrap().status,
+            RunStatus::Suspended
+        );
+        assert_eq!(
+            wf.inspect_run("done").await.unwrap().unwrap().status,
+            RunStatus::Completed
+        );
+
+        let completed = wf
+            .list_runs(&RunFilter::new().with_status(RunStatus::Completed))
+            .await
+            .unwrap();
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].workflow_id, "done");
+    }
+}
+
+#[cfg(all(test, feature = "runtime-tokio"))]
+mod durable_blackboard_tests {
+    use crate::blackboard::DurableBlackboard;
+    use crate::checkpoint::{CheckpointStore, RowKind};
+    use crate::error::CanoError;
+    use crate::resource::Resources;
+    use crate::task::Task;
+    use crate::testing::InMemoryCheckpointStore;
+    use crate::workflow::Workflow;
+    use crate::workflow::test_support::TestState;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct WriteStep;
+    #[crate::task]
+    impl Task<TestState> for WriteStep {
+        async fn run(&self, res: &Resources) -> Result<TestState, CanoError> {
+            res.get::<DurableBlackboard>()?.put("order_id", &"ord-99")?;
+            res.get::<DurableBlackboard>()?.put("total", &125u32)?;
+            Ok(TestState::Process)
+        }
+    }
+
+    struct CrashOnceThenRead(Arc<AtomicBool>);
+    #[crate::task]
+    impl Task<TestState> for CrashOnceThenRead {
+        async fn run(&self, res: &Resources) -> Result<TestState, CanoError> {
+            if !self.0.swap(true, Ordering::SeqCst) {
+                return Err(CanoError::task_execution("simulated crash"));
+            }
+            let board = res.get::<DurableBlackboard>()?;
+            assert_eq!(board.get::<String>("order_id")?, "ord-99");
+            assert_eq!(board.get::<u32>("total")?, 125);
+            Ok(TestState::Complete)
+        }
+    }
+
+    #[tokio::test]
+    async fn durable_blackboard_survives_crash_and_resume() {
+        let store = Arc::new(InMemoryCheckpointStore::new());
+        let flag = Arc::new(AtomicBool::new(false));
+        let wf1 = Workflow::new(Resources::new().insert(DurableBlackboard::new()))
+            .register(TestState::Start, WriteStep)
+            .register(TestState::Process, CrashOnceThenRead(Arc::clone(&flag)))
+            .add_exit_state(TestState::Complete)
+            .with_checkpoint_store(store.clone())
+            .with_workflow_id("db-run");
+
+        assert!(wf1.orchestrate(TestState::Start).await.is_err());
+        assert!(
+            store
+                .load_run("db-run")
+                .await
+                .unwrap()
+                .iter()
+                .any(|r| r.kind == RowKind::StateSnapshot)
+        );
+
+        // Resume with a brand-new empty DurableBlackboard.
+        let wf2 = Workflow::new(Resources::new().insert(DurableBlackboard::new()))
+            .register(TestState::Start, WriteStep)
+            .register(TestState::Process, CrashOnceThenRead(flag))
+            .add_exit_state(TestState::Complete)
+            .with_checkpoint_store(store);
+        assert_eq!(
+            wf2.resume_from("db-run").await.unwrap(),
+            TestState::Complete
+        );
+    }
+
+    #[tokio::test]
+    async fn durable_blackboard_survives_suspend_and_resume_with() {
+        struct Gate;
+        #[crate::task::suspend]
+        impl crate::task::suspend::SuspendTask<TestState> for Gate {
+            type Input = bool;
+            async fn suspend(&self, res: &Resources) -> Result<(), CanoError> {
+                res.get::<DurableBlackboard>()?
+                    .put("note", &"before-park")?;
+                Ok(())
+            }
+            async fn resume(&self, res: &Resources, ok: bool) -> Result<TestState, CanoError> {
+                assert!(ok);
+                assert_eq!(
+                    res.get::<DurableBlackboard>()?.get::<String>("note")?,
+                    "before-park"
+                );
+                Ok(TestState::Complete)
+            }
+        }
+
+        let store = Arc::new(InMemoryCheckpointStore::new());
+        let wf1 = Workflow::new(Resources::new().insert(DurableBlackboard::new()))
+            .register(TestState::Start, Gate)
+            .add_exit_state(TestState::Complete)
+            .with_checkpoint_store(store.clone())
+            .with_workflow_id("db-susp");
+        assert_eq!(
+            wf1.orchestrate(TestState::Start).await.unwrap(),
+            TestState::Start
+        );
+        let rows = store.load_run("db-susp").await.unwrap();
+        assert_eq!(rows.last().unwrap().kind, RowKind::Suspended);
+
+        let wf2 = Workflow::new(Resources::new().insert(DurableBlackboard::new()))
+            .register(TestState::Start, Gate)
+            .add_exit_state(TestState::Complete)
+            .with_checkpoint_store(store);
+        assert_eq!(
+            wf2.resume_with("db-susp", &true).await.unwrap(),
+            TestState::Complete
+        );
+    }
+}
+
+#[cfg(all(test, feature = "runtime-tokio"))]
+mod durable_timer_and_suspend_deadline_tests {
+    use crate::checkpoint::{CheckpointRow, CheckpointStore, RowKind};
+    use crate::error::CanoError;
+    use crate::resource::Resources;
+    use crate::task::suspend::SuspendTask;
+    use crate::task::timer::{TimerOutcome, TimerTask};
+    use crate::testing::InMemoryCheckpointStore;
+    use crate::workflow::Workflow;
+    use crate::workflow::test_support::TestState;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    struct DurableTimer {
+        wait_calls: Arc<AtomicUsize>,
+    }
+    #[crate::task::timer]
+    impl TimerTask<TestState> for DurableTimer {
+        async fn wait(&self, _res: &Resources) -> Result<TimerOutcome, CanoError> {
+            self.wait_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(TimerOutcome::Duration(Duration::from_secs(3600)))
+        }
+        async fn after_wait(&self, _res: &Resources) -> Result<TestState, CanoError> {
+            Ok(TestState::Complete)
+        }
+    }
+
+    #[tokio::test]
+    async fn resumed_timer_skips_wait_and_uses_persisted_deadline() {
+        let store = Arc::new(InMemoryCheckpointStore::new());
+        let past_ms = crate::rt::unix_millis_now().saturating_sub(1_000);
+        store
+            .append("tm-run", CheckpointRow::new(0, "Start", "timer"))
+            .await
+            .unwrap();
+        store
+            .append(
+                "tm-run",
+                CheckpointRow::new(1, "Start", "timer").with_timer_deadline(past_ms),
+            )
+            .await
+            .unwrap();
+
+        let wait_calls = Arc::new(AtomicUsize::new(0));
+        let wf = Workflow::bare()
+            .register(
+                TestState::Start,
+                DurableTimer {
+                    wait_calls: Arc::clone(&wait_calls),
+                },
+            )
+            .add_exit_state(TestState::Complete)
+            .with_checkpoint_store(store);
+
+        let started = std::time::Instant::now();
+        assert_eq!(wf.resume_from("tm-run").await.unwrap(), TestState::Complete);
+        assert_eq!(wait_calls.load(Ordering::SeqCst), 0);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    struct ExpiringGate {
+        ttl: Duration,
+    }
+    #[crate::task::suspend]
+    impl SuspendTask<TestState> for ExpiringGate {
+        type Input = bool;
+        fn deadline(&self, _res: &Resources) -> Option<Duration> {
+            Some(self.ttl)
+        }
+        async fn suspend(&self, _res: &Resources) -> Result<(), CanoError> {
+            Ok(())
+        }
+        async fn resume(&self, _res: &Resources, ok: bool) -> Result<TestState, CanoError> {
+            Ok(if ok {
+                TestState::Complete
+            } else {
+                TestState::Process
+            })
+        }
+        async fn on_timeout(&self, _res: &Resources) -> Result<TestState, CanoError> {
+            Ok(TestState::Complete)
+        }
+    }
+
+    #[tokio::test]
+    async fn suspend_deadline_resume_expired_and_sweep_expired() {
+        let store = Arc::new(InMemoryCheckpointStore::new());
+        let past_ms = crate::rt::unix_millis_now().saturating_sub(500);
+        let future_ms = crate::rt::unix_millis_now().saturating_add(60_000);
+        store
+            .append(
+                "expired-1",
+                CheckpointRow::new(0, "Start", "gate").suspended_until(past_ms),
+            )
+            .await
+            .unwrap();
+        store
+            .append(
+                "active-1",
+                CheckpointRow::new(0, "Start", "gate").suspended_until(future_ms),
+            )
+            .await
+            .unwrap();
+
+        let wf = Workflow::bare()
+            .register(
+                TestState::Start,
+                ExpiringGate {
+                    ttl: Duration::from_secs(60),
+                },
+            )
+            .add_exit_state(TestState::Complete)
+            .with_checkpoint_store(store.clone());
+
+        assert_eq!(wf.resume_expired("active-1").await.unwrap(), None);
+        let results = wf.sweep_expired().await.unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].0, "expired-1");
+        assert_eq!(results[0].1.as_ref().unwrap(), &TestState::Complete);
+
+        // Verify fresh park stores deadline_ms on Suspended row.
+        let wf_park = Workflow::bare()
+            .register(
+                TestState::Start,
+                ExpiringGate {
+                    ttl: Duration::from_secs(30),
+                },
+            )
+            .add_exit_state(TestState::Complete)
+            .with_checkpoint_store(store.clone())
+            .with_workflow_id("fresh-park");
+        assert_eq!(
+            wf_park.orchestrate(TestState::Start).await.unwrap(),
+            TestState::Start
+        );
+        let rows = store.load_run("fresh-park").await.unwrap();
+        assert_eq!(rows.last().unwrap().kind, RowKind::Suspended);
+        assert!(rows.last().unwrap().deadline_ms().is_some());
+    }
+
+    struct CompensatedStep {
+        compensated: Arc<AtomicUsize>,
+    }
+    #[crate::saga::task]
+    impl crate::saga::CompensatableTask<TestState> for CompensatedStep {
+        type Output = u32;
+        fn name(&self) -> std::borrow::Cow<'static, str> {
+            std::borrow::Cow::Borrowed("comp_step")
+        }
+        async fn run(&self, _res: &Resources) -> Result<(TestState, u32), CanoError> {
+            Ok((TestState::Process, 7))
+        }
+        async fn compensate(&self, _res: &Resources, _output: u32) -> Result<(), CanoError> {
+            self.compensated.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct DefaultTimeoutGate;
+    #[crate::task::suspend]
+    impl SuspendTask<TestState> for DefaultTimeoutGate {
+        type Input = bool;
+        fn deadline(&self, _res: &Resources) -> Option<Duration> {
+            Some(Duration::from_millis(1))
+        }
+        async fn suspend(&self, _res: &Resources) -> Result<(), CanoError> {
+            Ok(())
+        }
+        async fn resume(&self, _res: &Resources, _ok: bool) -> Result<TestState, CanoError> {
+            Ok(TestState::Complete)
+        }
+    }
+
+    #[tokio::test]
+    async fn suspend_default_on_timeout_drains_compensation_stack_and_clears_log() {
+        let store = Arc::new(InMemoryCheckpointStore::new());
+        let compensated = Arc::new(AtomicUsize::new(0));
+        let wf = Workflow::bare()
+            .register(
+                TestState::Start,
+                CompensatedStep {
+                    compensated: Arc::clone(&compensated),
+                },
+            )
+            .register(TestState::Process, DefaultTimeoutGate)
+            .add_exit_state(TestState::Complete)
+            .with_checkpoint_store(store.clone())
+            .with_workflow_id("expired-saga");
+
+        // Parks at Process with deadline 1ms.
+        assert_eq!(
+            wf.orchestrate(TestState::Start).await.unwrap(),
+            TestState::Process
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        let err = wf.resume_expired("expired-saga").await.unwrap_err();
+        assert_eq!(err.category(), "timeout");
+        assert_eq!(compensated.load(Ordering::SeqCst), 1);
+        assert!(store.load_run("expired-saga").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn checkpoint_metadata_retain_completed_and_prune_older_than() {
+        let store = Arc::new(InMemoryCheckpointStore::new());
+        let seen_meta = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
+
+        struct CaptureMeta(Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>);
+        #[crate::task]
+        impl crate::task::Task<TestState> for CaptureMeta {
+            async fn run(&self, res: &Resources) -> Result<TestState, CanoError> {
+                if let Some(m) = res.metadata() {
+                    *self.0.lock().unwrap() = m.clone();
+                }
+                Ok(TestState::Complete)
+            }
+        }
+
+        let wf = Workflow::bare()
+            .register(TestState::Start, CaptureMeta(Arc::clone(&seen_meta)))
+            .add_exit_state(TestState::Complete)
+            .with_checkpoint_store(store.clone())
+            .with_checkpoint_metadata("service", "billing")
+            .with_checkpoint_metadata("env", "prod")
+            .with_retain_completed_checkpoints(true);
+
+        let opts = crate::RunOptions::new()
+            .with_workflow_id("retained-run")
+            .with_metadata("env", "staging")
+            .with_metadata("trace_id", "tr-42");
+
+        assert_eq!(
+            wf.orchestrate_with(TestState::Start, opts).await.unwrap(),
+            TestState::Complete
+        );
+
+        let captured = seen_meta.lock().unwrap().clone();
+        assert_eq!(captured.get("service").map(String::as_str), Some("billing"));
+        assert_eq!(captured.get("env").map(String::as_str), Some("staging"));
+        assert_eq!(captured.get("trace_id").map(String::as_str), Some("tr-42"));
+
+        let summary = wf.inspect_run("retained-run").await.unwrap().unwrap();
+        assert_eq!(summary.status, crate::checkpoint::RunStatus::Completed);
+
+        let rows = store.load_run("retained-run").await.unwrap();
+        assert!(!rows.is_empty());
+        assert_eq!(
+            rows[0].metadata.get("service").map(String::as_str),
+            Some("billing")
+        );
+        assert_eq!(
+            rows[0].metadata.get("env").map(String::as_str),
+            Some("staging")
+        );
+        assert_eq!(
+            rows[0].metadata.get("trace_id").map(String::as_str),
+            Some("tr-42")
+        );
+
+        // Seed an older completed run and prune it without affecting the newer retained run.
+        store
+            .append(
+                "old-run",
+                CheckpointRow::new(0, "Complete", "").with_created_at_ms(1_000),
+            )
+            .await
+            .unwrap();
+        let pruned = store.prune_older_than(10_000).await.unwrap();
+        assert_eq!(pruned, 1);
+        assert!(store.load_run("old-run").await.unwrap().is_empty());
+        assert!(!store.load_run("retained-run").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn timer_task_retries_after_wait_without_rerunning_wait() {
+        let store = Arc::new(InMemoryCheckpointStore::new());
+        let waits = Arc::new(AtomicUsize::new(0));
+        let after_waits = Arc::new(AtomicUsize::new(0));
+
+        struct RetryingTimer {
+            waits: Arc<AtomicUsize>,
+            after_waits: Arc<AtomicUsize>,
+        }
+        #[crate::task::timer]
+        impl TimerTask<TestState> for RetryingTimer {
+            fn config(&self) -> crate::task::TaskConfig {
+                crate::task::TaskConfig::new().with_fixed_retry(2, Duration::from_millis(1))
+            }
+            async fn wait(&self, _res: &Resources) -> Result<TimerOutcome, CanoError> {
+                self.waits.fetch_add(1, Ordering::SeqCst);
+                Ok(TimerOutcome::Duration(Duration::from_millis(1)))
+            }
+            async fn after_wait(&self, _res: &Resources) -> Result<TestState, CanoError> {
+                let n = self.after_waits.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Err(CanoError::task_execution("transient after_wait"))
+                } else {
+                    Ok(TestState::Complete)
+                }
+            }
+        }
+
+        let wf = Workflow::bare()
+            .register(
+                TestState::Start,
+                RetryingTimer {
+                    waits: Arc::clone(&waits),
+                    after_waits: Arc::clone(&after_waits),
+                },
+            )
+            .add_exit_state(TestState::Complete)
+            .with_checkpoint_store(store.clone())
+            .with_retain_completed_checkpoints(true)
+            .with_workflow_id("timer-retry");
+
+        assert_eq!(
+            wf.orchestrate(TestState::Start).await.unwrap(),
+            TestState::Complete
+        );
+        assert_eq!(waits.load(Ordering::SeqCst), 1, "wait() must run once");
+        assert_eq!(
+            after_waits.load(Ordering::SeqCst),
+            2,
+            "after_wait() must retry"
+        );
+        let timer_rows = store
+            .load_run("timer-retry")
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.kind == RowKind::TimerDeadline)
+            .count();
+        assert_eq!(
+            timer_rows, 1,
+            "only one TimerDeadline row should be written"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_runs_filters_completed_and_in_progress_accurately() {
+        let store = Arc::new(InMemoryCheckpointStore::new());
+        let wf = Workflow::bare()
+            .register(
+                TestState::Start,
+                DurableTimer {
+                    wait_calls: Arc::new(AtomicUsize::new(0)),
+                },
+            )
+            .add_exit_state(TestState::Complete)
+            .with_checkpoint_store(store.clone())
+            .with_retain_completed_checkpoints(true);
+
+        store
+            .append("done-1", CheckpointRow::new(0, "Complete", ""))
+            .await
+            .unwrap();
+        store
+            .append("active-1", CheckpointRow::new(0, "Start", "t"))
+            .await
+            .unwrap();
+
+        let in_prog = wf
+            .list_runs(
+                &crate::checkpoint::RunFilter::new()
+                    .with_status(crate::checkpoint::RunStatus::InProgress),
+            )
+            .await
+            .unwrap();
+        assert_eq!(in_prog.len(), 1);
+        assert_eq!(in_prog[0].workflow_id, "active-1");
+
+        let done = wf
+            .list_runs(
+                &crate::checkpoint::RunFilter::new()
+                    .with_status(crate::checkpoint::RunStatus::Completed),
+            )
+            .await
+            .unwrap();
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].workflow_id, "done-1");
+    }
+
+    #[tokio::test]
+    async fn run_options_metadata_propagates_to_snapshot_and_compensation_rows() {
+        let store = Arc::new(InMemoryCheckpointStore::new());
+        struct WriteBoardAndComp;
+        #[crate::saga::task]
+        impl crate::saga::CompensatableTask<TestState> for WriteBoardAndComp {
+            type Output = u32;
+            fn name(&self) -> std::borrow::Cow<'static, str> {
+                std::borrow::Cow::Borrowed("wb_comp")
+            }
+            async fn run(&self, res: &Resources) -> Result<(TestState, u32), CanoError> {
+                res.get::<crate::blackboard::DurableBlackboard>()?
+                    .put("k", &123u32)?;
+                Ok((TestState::Complete, 42))
+            }
+            async fn compensate(&self, _res: &Resources, _out: u32) -> Result<(), CanoError> {
+                Ok(())
+            }
+        }
+
+        let res = Resources::new().insert(crate::blackboard::DurableBlackboard::new());
+        let wf = Workflow::new(res)
+            .register(TestState::Start, WriteBoardAndComp)
+            .add_exit_state(TestState::Complete)
+            .with_checkpoint_store(store.clone())
+            .with_retain_completed_checkpoints(true);
+
+        let opts = crate::RunOptions::new()
+            .with_workflow_id("meta-all-rows")
+            .with_metadata("req_id", "r-88");
+        assert_eq!(
+            wf.orchestrate_with(TestState::Start, opts).await.unwrap(),
+            TestState::Complete
+        );
+
+        let rows = store.load_run("meta-all-rows").await.unwrap();
+        assert!(
+            rows.iter()
+                .any(|r| r.kind == RowKind::CompensationCompletion)
+        );
+        assert!(rows.iter().any(|r| r.kind == RowKind::StateSnapshot));
+        for row in &rows {
+            assert_eq!(
+                row.metadata.get("req_id").map(String::as_str),
+                Some("r-88"),
+                "row kind {:?} missing RunOptions metadata",
+                row.kind
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_expired_exposes_workflow_id_and_metadata_in_on_timeout() {
+        let store = Arc::new(InMemoryCheckpointStore::new());
+        let past_ms = crate::rt::unix_millis_now().saturating_sub(500);
+        store
+            .append(
+                "exp-ctx",
+                CheckpointRow::new(0, "Start", "g").suspended_until(past_ms),
+            )
+            .await
+            .unwrap();
+
+        let seen_id = Arc::new(std::sync::Mutex::new(None));
+        let seen_meta = Arc::new(std::sync::Mutex::new(None));
+
+        struct CtxGate {
+            seen_id: Arc<std::sync::Mutex<Option<String>>>,
+            seen_meta: Arc<std::sync::Mutex<Option<String>>>,
+        }
+        #[crate::task::suspend]
+        impl SuspendTask<TestState> for CtxGate {
+            type Input = ();
+            async fn suspend(&self, _res: &Resources) -> Result<(), CanoError> {
+                Ok(())
+            }
+            async fn resume(&self, _res: &Resources, _in: ()) -> Result<TestState, CanoError> {
+                Ok(TestState::Complete)
+            }
+            async fn on_timeout(&self, res: &Resources) -> Result<TestState, CanoError> {
+                *self.seen_id.lock().unwrap() = res.workflow_id().map(str::to_string);
+                *self.seen_meta.lock().unwrap() =
+                    res.metadata().and_then(|m| m.get("tenant").cloned());
+                Ok(TestState::Complete)
+            }
+        }
+
+        let wf = Workflow::bare()
+            .register(
+                TestState::Start,
+                CtxGate {
+                    seen_id: Arc::clone(&seen_id),
+                    seen_meta: Arc::clone(&seen_meta),
+                },
+            )
+            .add_exit_state(TestState::Complete)
+            .with_checkpoint_store(store)
+            .with_checkpoint_metadata("tenant", "t-exp");
+
+        assert_eq!(
+            wf.resume_expired("exp-ctx").await.unwrap(),
+            Some(TestState::Complete)
+        );
+        assert_eq!(seen_id.lock().unwrap().as_deref(), Some("exp-ctx"));
+        assert_eq!(seen_meta.lock().unwrap().as_deref(), Some("t-exp"));
     }
 }

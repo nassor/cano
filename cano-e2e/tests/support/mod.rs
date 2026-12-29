@@ -340,9 +340,12 @@ fn nats_url(port: u16) -> String {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// A distinct, cursor-carrying row per sequence.
+/// A distinct, cursor-carrying row per sequence with a deterministic timestamp so
+/// `row(seq)` compares equal across calls in round-trip assertions.
 pub fn row(seq: u64) -> CheckpointRow {
-    CheckpointRow::new(seq, format!("S{seq}"), "t").with_cursor(seq.to_le_bytes().to_vec())
+    CheckpointRow::new(seq, format!("S{seq}"), "t")
+        .with_cursor(seq.to_le_bytes().to_vec())
+        .with_created_at_ms(1_700_000_000_000 + seq)
 }
 
 pub fn rows(sequences: std::ops::Range<u64>) -> Vec<CheckpointRow> {

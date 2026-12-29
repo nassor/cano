@@ -228,7 +228,7 @@ impl ApiClientTask {
 <hr class="section-divider">
 <h2 id="config-reference"><a href="#config-reference" class="anchor-link" aria-hidden="true">#</a>TaskConfig reference</h2>
 <p>
-<code>TaskConfig</code> has three public fields. Each builder takes <code>self</code> and returns it, so calls chain. Each entry below shows the builder and, where one applies, its default.
+<code>TaskConfig</code> has five public fields. Each builder takes <code>self</code> and returns it, so calls chain. Each entry below shows the builder and, where one applies, its default.
 </p>
 
 <dl class="key-list">
@@ -241,8 +241,14 @@ impl ApiClientTask {
 <dt><code>circuit_breaker: Option&lt;CircuitBreaker&gt;</code> <small>default <code>None</code></small></dt>
 <dd>Breaker consulted before every attempt. Share one across tasks by cloning it.</dd>
 
+<dt><code>retry_if: Option&lt;Arc&lt;dyn Fn(&amp;CanoError) -&gt; bool + Send + Sync&gt;&gt;</code> <small>default <code>None</code></small></dt>
+<dd>Optional predicate deciding whether an error should be retried. Returning <code>false</code> stops immediately with the raw error without sleeping or wrapping in <code>CanoError::RetryExhausted</code>. Errors wrapped in <code>CanoError::permanent</code> always short-circuit before the predicate runs.</dd>
+
+<dt><code>respect_retry_after: bool</code> <small>default <code>true</code></small></dt>
+<dd>When <code>true</code>, retries on <code>CanoError::RateLimited</code> sleep for <code>retry_after</code> instead of the retry mode's computed delay.</dd>
+
 <dt><code>TaskConfig::new()</code></dt>
-<dd>One attempt, no retries, no timeout, no breaker. <code>Default::default()</code> returns the same value.</dd>
+<dd>One attempt, no retries, no timeout, no breaker, no predicate, and <code>respect_retry_after: true</code>. <code>Default::default()</code> returns the same value.</dd>
 
 <dt><code>with_retry(RetryMode)</code></dt>
 <dd>Sets the retry mode directly, for example <code>RetryMode::exponential_custom(..)</code>.</dd>
@@ -258,6 +264,12 @@ impl ApiClientTask {
 
 <dt><code>with_circuit_breaker(CircuitBreaker)</code></dt>
 <dd>Takes the breaker by value. Pass <code>breaker.clone()</code> to share state.</dd>
+
+<dt><code>with_retry_if(predicate)</code></dt>
+<dd>Sets a predicate to filter retryable errors.</dd>
+
+<dt><code>with_respect_retry_after(bool)</code></dt>
+<dd>Toggles honoring <code>CanoError::RateLimited::retry_after</code> during retries.</dd>
 </dl>
 
 </div>

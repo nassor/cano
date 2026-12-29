@@ -14,11 +14,12 @@ use futures_util::FutureExt;
 
 use crate::checkpoint::{CheckpointRow, RowKind};
 use crate::error::CanoError;
+use crate::resource::Resources;
 use crate::saga::{CompensationEntry, ErasedCompensatable};
 use crate::task::{ObserverCtx, TaskConfig, run_with_retries_observed};
 use tokio_util::sync::CancellationToken;
 
-use super::{Entry, Workflow, notify_observers, panic_payload_message};
+use super::{Entry, RunOptions, Workflow, notify_observers, panic_payload_message};
 
 #[cfg(feature = "tracing")]
 use tracing::{Instrument, debug, info, info_span};
@@ -68,7 +69,11 @@ pub(super) fn resolve_compensation_deadline(
 pub(super) struct RehydratedRun<TState> {
     pub(super) compensation_stack: Vec<CompensationEntry>,
     pub(super) resume_cursors: HashMap<String, Vec<u8>>,
+    pub(super) resume_deadlines: HashMap<String, u64>,
     pub(super) prior_transitions: Vec<TState>,
+    pub(super) prior_transition_count: usize,
+    pub(super) latest_state_snapshot: Option<Vec<u8>>,
+    pub(super) rollback_original_error: Option<String>,
 }
 
 impl<TState> RehydratedRun<TState>
@@ -100,6 +105,7 @@ where
 
         let mut compensation_stack: Vec<CompensationEntry> = Vec::new();
         let mut resume_cursors: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut resume_deadlines: HashMap<String, u64> = HashMap::new();
         // Buffer of (sequence, &state_label) for StateEntry rows. We defer
         // the resolve_state call until after the walk so we know the final
         // cutoff and can drop rows whose sequence >= cutoff without a second
@@ -107,6 +113,8 @@ where
         let mut state_entries: Vec<(u64, &str)> = Vec::new();
         let mut resume_state_entry_cutoff: Option<u64> = None;
         let mut active_state: Option<&str> = None;
+        let mut latest_state_snapshot: Option<Vec<u8>> = None;
+        let mut rollback_original_error: Option<String> = None;
 
         for r in rows {
             #[cfg(feature = "tracing")]
@@ -128,6 +136,7 @@ where
                     // repeated crash-resumes of that state) preserve `resume_cursors`.
                     if active_state != Some(r.state.as_str()) {
                         resume_cursors.clear();
+                        resume_deadlines.clear();
                         active_state = Some(r.state.as_str());
                     }
                     if r.state == resume_label {
@@ -148,7 +157,34 @@ where
                         compensation_stack.push(CompensationEntry {
                             task_id: Arc::from(r.task_id.as_str()),
                             output_blob: blob.clone(),
+                            completion_sequence: Some(r.sequence),
                         });
+                    }
+                }
+                RowKind::CompensationStarted => {
+                    let msg = r
+                        .output_blob
+                        .as_deref()
+                        .map(|b| String::from_utf8_lossy(b).into_owned())
+                        .unwrap_or_else(|| "rollback resumed after crash".to_string());
+                    rollback_original_error = Some(msg);
+                }
+                RowKind::Compensated => {
+                    let target_seq = r
+                        .output_blob
+                        .as_deref()
+                        .and_then(|b| <[u8; 8]>::try_from(b).ok())
+                        .map(u64::from_le_bytes);
+                    let pos = match target_seq {
+                        Some(seq) => compensation_stack
+                            .iter()
+                            .rposition(|e| e.completion_sequence == Some(seq)),
+                        None => compensation_stack
+                            .iter()
+                            .rposition(|e| e.task_id.as_ref() == r.task_id),
+                    };
+                    if let Some(idx) = pos {
+                        compensation_stack.remove(idx);
                     }
                 }
                 RowKind::StepCursor => {
@@ -156,6 +192,16 @@ where
                     // guarantees the final insert wins for each state.
                     if let Some(blob) = r.output_blob.as_ref() {
                         resume_cursors.insert(r.state.clone(), blob.clone());
+                    }
+                }
+                RowKind::StateSnapshot => {
+                    if let Some(blob) = r.output_blob.as_ref() {
+                        latest_state_snapshot = Some(blob.clone());
+                    }
+                }
+                RowKind::TimerDeadline => {
+                    if let Some(deadline_ms) = r.deadline_ms() {
+                        resume_deadlines.insert(r.state.clone(), deadline_ms);
                     }
                 }
                 RowKind::Suspended | RowKind::ResumeInput => {}
@@ -174,8 +220,10 @@ where
 
         let mut prior_transitions: VecDeque<TState> =
             VecDeque::with_capacity(super::execution::MAX_TRANSITION_PATH);
+        let mut prior_transition_count: usize = 0;
         for (seq, label) in state_entries {
             if seq < cutoff {
+                prior_transition_count = prior_transition_count.saturating_add(1);
                 match resolve_state(label) {
                     Some(state) => {
                         if prior_transitions.len() == super::execution::MAX_TRANSITION_PATH {
@@ -202,7 +250,11 @@ where
         Self {
             compensation_stack,
             resume_cursors,
+            resume_deadlines,
             prior_transitions: prior_transitions.into(),
+            prior_transition_count,
+            latest_state_snapshot,
+            rollback_original_error,
         }
     }
 }
@@ -211,54 +263,44 @@ impl<TState> Workflow<TState>
 where
     TState: Clone + std::fmt::Debug + std::hash::Hash + Eq + Send + Sync + 'static,
 {
-    /// Drain the compensation stack (LIFO) after a terminal workflow failure.
-    ///
-    /// Thin shim over [`run_compensations_bounded`](Self::run_compensations_bounded)
-    /// without a wall-clock deadline — each compensator runs until it returns
-    /// (bounded only by its own `attempt_timeout`).
-    ///
-    /// Each entry's [`compensate`](crate::saga::CompensatableTask::compensate) runs once
-    /// (bounded by the task's [`attempt_timeout`](crate::task::TaskConfig::attempt_timeout)
-    /// if set; a panic inside it is caught) — errors, timeouts and panics are collected and
-    /// the drain never stops early. If every compensation succeeds, `original` is returned
-    /// unchanged and — when a checkpoint store is attached — its log is cleared. If any
-    /// compensation fails (including a stack entry with no matching registered compensator),
-    /// the result is [`CanoError::CompensationFailed`] carrying `original` followed by every
-    /// compensation error in drain (LIFO) order, and the log is left intact for manual
-    /// recovery. An empty stack is a no-op: `original` is returned and nothing is cleared
-    /// (the checkpoint log, if any, is kept so the run can still be resumed).
-    pub(super) async fn run_compensations(
-        &self,
-        workflow_id: Option<&str>,
-        stack: Vec<CompensationEntry>,
-        original: CanoError,
-    ) -> Result<TState, CanoError> {
-        self.run_compensations_bounded(workflow_id, stack, original, None)
-            .await
-    }
-
-    /// Like [`run_compensations`](Self::run_compensations) but bounded by an optional
-    /// wall-clock deadline.
-    ///
-    /// When `comp_deadline` is `Some(d)`, each per-entry compensation future is wrapped in
-    /// [`tokio::time::timeout_at`]. Once the deadline elapses the drain stops short and
-    /// records a single `CanoError::Timeout` naming how many entries were skipped — it
-    /// does *not* iterate the remaining stack with a past deadline (which would produce
-    /// N noisy "exceeded compensation deadline" errors and drop each compensator's body
-    /// after a single poll).
-    ///
-    /// When `comp_deadline` is `None`, behaviour is identical to the previous
-    /// `run_compensations` — only the per-task `attempt_timeout` bounds individual
-    /// compensators.
+    /// Like `run_compensations` but bounded by an optional
+    /// wall-clock deadline and optional durable rollback logging `(next_sequence, state_label, already_rolling_back)`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn run_compensations_bounded(
         &self,
+        resources: &crate::resource::Resources,
         workflow_id: Option<&str>,
         mut stack: Vec<CompensationEntry>,
         original: CanoError,
         comp_deadline: Option<crate::rt::Instant>,
+        mut rollback_log: Option<(u64, &str, bool)>,
     ) -> Result<TState, CanoError> {
         if stack.is_empty() {
             return Err(original);
+        }
+        // Best-effort durable marker before starting rollback so a crash mid-drain
+        // resumes rollback instead of re-running forward tasks.
+        if self.checkpoint_store.is_some()
+            && let Some(wf_id) = workflow_id
+            && let Some((ref mut seq, state_label, already_rolling_back)) = rollback_log
+            && !already_rolling_back
+        {
+            let row = CheckpointRow::new(*seq, state_label, "")
+                .compensation_started(original.to_string())
+                .with_workflow_version(self.workflow_version);
+            if let Err(_e) = self
+                .append_row(
+                    wf_id,
+                    seq,
+                    row,
+                    "compensation started",
+                    resources.metadata(),
+                )
+                .await
+            {
+                #[cfg(feature = "tracing")]
+                tracing::warn!(workflow_id = %wf_id, error = %_e, "failed to record CompensationStarted marker");
+            }
         }
         let mut errors = vec![original];
         while let Some(entry) = stack.pop() {
@@ -285,6 +327,7 @@ where
                 while let Some(CompensationEntry {
                     task_id,
                     output_blob,
+                    ..
                 }) = stack.pop()
                 {
                     #[cfg(feature = "metrics")]
@@ -306,24 +349,33 @@ where
                     let CompensationEntry {
                         task_id,
                         output_blob,
+                        ..
                     } = entry;
                     errors.push(CanoError::orphaned_compensation(task_id, output_blob));
                 }
                 Some(compensator) => {
                     #[cfg(feature = "tracing")]
                     debug!(task_id = %entry.task_id, "compensating");
-                    // Bound each `compensate` with the task's `attempt_timeout` (if it
-                    // configured one) and catch panics: a slow or panicking compensator
-                    // becomes one collected error instead of stalling — or unwinding
-                    // through — the rest of the drain. (`compensate` is contractually
-                    // idempotent, so we don't retry it; surfacing the failure beats an
-                    // unbounded rollback retry storm.)
-                    let attempt_timeout = compensator.config().attempt_timeout;
-                    let compensate_fut =
-                        compensator.compensate(&self.resources, &entry.output_blob);
-                    let inner =
-                        async {
-                            match attempt_timeout {
+                    // Resolve the compensation retry/timeout config (default: no retries).
+                    // Inherit the forward `attempt_timeout` when `compensate_config` leaves
+                    // it unset.
+                    let mut comp_cfg = compensator.compensate_config();
+                    if comp_cfg.attempt_timeout.is_none() {
+                        comp_cfg.attempt_timeout = compensator.config().attempt_timeout;
+                    }
+                    let use_retry_loop =
+                        !matches!(comp_cfg.retry_mode, crate::task::RetryMode::None)
+                            || comp_cfg.circuit_breaker.is_some();
+                    let inner = async {
+                        if use_retry_loop {
+                            run_with_retries_observed(&comp_cfg, None, || {
+                                compensator.compensate(resources, &entry.output_blob)
+                            })
+                            .await
+                        } else {
+                            let compensate_fut =
+                                compensator.compensate(resources, &entry.output_blob);
+                            match comp_cfg.attempt_timeout {
                                 Some(d) => crate::rt::timeout(d, compensate_fut)
                                     .await
                                     .unwrap_or_else(|_| {
@@ -334,7 +386,8 @@ where
                                     }),
                                 None => compensate_fut.await,
                             }
-                        };
+                        }
+                    };
                     let task_id_for_deadline = entry.task_id.clone();
                     let with_deadline = async move {
                         match comp_deadline {
@@ -367,6 +420,22 @@ where
                             false
                         }
                     };
+                    if compensate_ok
+                        && self.checkpoint_store.is_some()
+                        && let Some(wf_id) = workflow_id
+                        && let Some((ref mut seq, state_label, _)) = rollback_log
+                    {
+                        let row = CheckpointRow::new(*seq, state_label, &*entry.task_id)
+                            .compensated(entry.completion_sequence)
+                            .with_workflow_version(self.workflow_version);
+                        if let Err(_e) = self
+                            .append_row(wf_id, seq, row, "compensated", resources.metadata())
+                            .await
+                        {
+                            #[cfg(feature = "tracing")]
+                            tracing::warn!(workflow_id = %wf_id, task_id = %entry.task_id, error = %_e, "failed to record Compensated marker");
+                        }
+                    }
                     #[cfg(feature = "metrics")]
                     crate::metrics::compensation_run(compensate_ok);
                 }
@@ -419,11 +488,12 @@ where
     /// compensate path with the typed output lost.
     pub(super) async fn execute_compensatable_task(
         &self,
+        resources: &crate::resource::Resources,
         task: &dyn ErasedCompensatable<TState>,
         config: &TaskConfig,
         task_name: &str,
     ) -> Result<(TState, Vec<u8>), CanoError> {
-        let obs = ObserverCtx::new(&self.observers, task_name);
+        let obs = ObserverCtx::from_parts(&self.observers, task_name, resources.attempt_counter());
         notify_observers(&self.observers, |o| o.on_task_start(task_name));
 
         #[cfg(feature = "tracing")]
@@ -433,7 +503,6 @@ where
             tracing::Span::none()
         };
 
-        let resources = &*self.resources;
         let run_future = run_with_retries_observed(config, obs.as_ref(), || task.run(resources));
 
         let run = super::catch_panic_to_error(run_future, "Compensatable task");
@@ -645,6 +714,362 @@ where
     /// path between `load_run` and `execute_workflow_from` (e.g. unknown
     /// workflow_id, version mismatch, corrupt log) would leak the
     /// freshly-set-up resources.
+    /// If `workflow_id` is parked at a [`SuspendTask`](crate::SuspendTask) whose
+    /// [`deadline`](crate::SuspendTask::deadline) has elapsed, run its
+    /// [`on_timeout`](crate::SuspendTask::on_timeout) handler and continue the FSM.
+    ///
+    /// Returns `Ok(None)` if the run does not exist, is not parked, has no deadline,
+    /// or has not expired yet.
+    pub async fn resume_expired(
+        &self,
+        workflow_id: impl Into<Arc<str>>,
+    ) -> Result<Option<TState>, CanoError> {
+        let workflow_id = workflow_id.into();
+        let store = self.checkpoint_store.clone().ok_or_else(|| {
+            CanoError::configuration(
+                "resume_expired requires a checkpoint store (call with_checkpoint_store)",
+            )
+        })?;
+        self.validate_cached()?;
+        let mut rows = store.load_run(&workflow_id).await.map_err(|e| {
+            CanoError::checkpoint_store(format!("load checkpoint run {workflow_id:?}: {e}"))
+        })?;
+        rows.sort_by_key(|r| r.sequence);
+        let Some(last) = rows.last() else {
+            return Ok(None);
+        };
+        if last.kind != RowKind::Suspended {
+            return Ok(None);
+        }
+        let Some(deadline_ms) = last.deadline_ms() else {
+            return Ok(None);
+        };
+        if deadline_ms > crate::rt::unix_millis_now() {
+            return Ok(None);
+        }
+        if last.workflow_version != self.workflow_version {
+            return Err(CanoError::workflow_version_mismatch(
+                last.workflow_version,
+                self.workflow_version,
+            ));
+        }
+        let resume_state = self.state_from_label(&last.state).ok_or_else(|| {
+            CanoError::workflow(format!(
+                "checkpoint state {:?} is not a registered or exit state of this workflow",
+                last.state
+            ))
+        })?;
+        let (task, config, name) = match self.states.get(&resume_state).map(|s| &s.entry) {
+            Some(Entry::Suspend { task, config, name }) => (task, config, name),
+            _ => {
+                return Err(CanoError::workflow(format!(
+                    "checkpoint state {:?} has a Suspended row but is not registered as a suspend task",
+                    last.state
+                )));
+            }
+        };
+        let mut sequence = last
+            .sequence
+            .checked_add(1)
+            .ok_or_else(|| CanoError::checkpoint_store("checkpoint sequence overflow"))?;
+        let label_index: HashMap<String, TState> = self
+            .all_states()
+            .map(|s| (format!("{s:?}"), s.clone()))
+            .collect();
+        let RehydratedRun {
+            compensation_stack,
+            resume_cursors,
+            resume_deadlines,
+            prior_transitions,
+            prior_transition_count,
+            latest_state_snapshot,
+            ..
+        } = RehydratedRun::<TState>::from_rows(
+            &rows,
+            &last.state,
+            last.sequence,
+            self.workflow_version,
+            &self.observers,
+            &workflow_id,
+            |label| label_index.get(label).cloned(),
+        );
+
+        self.resources.setup_all().await?;
+        let started: Option<std::time::Instant> =
+            if cfg!(feature = "metrics") || self.total_timeout.is_some() {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
+        let total_budget = started.zip(self.total_timeout);
+        let run_ctx = Arc::new(crate::resource::RunContext::with_metadata(
+            Some(Arc::clone(&workflow_id)),
+            None,
+            total_budget,
+            self.checkpoint_metadata.clone(),
+        ));
+        let run_res = self.resources.with_run_context(run_ctx);
+        notify_observers(&self.observers, |o| {
+            o.on_resume(&workflow_id, last.sequence)
+        });
+        let outcome = async {
+            if let Some(snapshot) = latest_state_snapshot
+                && let Ok(board) = run_res.get::<crate::blackboard::DurableBlackboard>()
+            {
+                board.restore_snapshot(&snapshot)?;
+            }
+            let obs = ObserverCtx::from_parts(&self.observers, name, run_res.attempt_counter());
+            let next_state = match super::catch_panic_to_error(
+                task.on_timeout(&run_res, config, obs),
+                "Suspend task on_timeout",
+            )
+            .await
+            {
+                Ok(s) => s,
+                Err(err) => {
+                    let comp_deadline = total_budget.map(|(_, limit)| {
+                        super::deadline_after(resolve_compensation_deadline(
+                            limit,
+                            self.compensation_timeout,
+                        ))
+                    });
+                    return self
+                        .run_compensations_bounded(
+                            &run_res,
+                            Some(&workflow_id),
+                            compensation_stack,
+                            err,
+                            comp_deadline,
+                            Some((sequence, &last.state, false)),
+                        )
+                        .await;
+                }
+            };
+            self.checkpoint_durable_blackboard(
+                &run_res,
+                &workflow_id,
+                &mut sequence,
+                &last.state,
+                name,
+            )
+            .await?;
+            self.execute_workflow_from(
+                &run_res,
+                next_state,
+                sequence,
+                Some(workflow_id),
+                compensation_stack,
+                resume_cursors,
+                resume_deadlines,
+                None,
+                prior_transitions,
+                prior_transition_count,
+                total_budget,
+                None,
+            )
+            .await
+        }
+        .await;
+        self.record_run_outcome(&outcome, started);
+        let td = self.resources.teardown_all_result().await;
+        match (outcome, td) {
+            (Err(e), _) | (Ok(_), Err(e)) => Err(e),
+            (Ok(s), Ok(())) => Ok(Some(s)),
+        }
+    }
+
+    /// Scan the attached checkpoint store for expired suspended runs and drive
+    /// each through [`resume_expired`](Self::resume_expired).
+    pub async fn sweep_expired(
+        &self,
+    ) -> Result<Vec<(String, Result<TState, CanoError>)>, CanoError> {
+        let store = self.checkpoint_store.as_ref().ok_or_else(|| {
+            CanoError::configuration(
+                "sweep_expired requires a checkpoint store (call with_checkpoint_store)",
+            )
+        })?;
+        let now_ms = crate::rt::unix_millis_now();
+        let filter = crate::checkpoint::RunFilter::new()
+            .with_status(crate::checkpoint::RunStatus::Suspended);
+        let summaries = store.list_runs(&filter).await?;
+        let mut results = Vec::new();
+        for summary in summaries {
+            if summary.suspend_deadline_ms.is_some_and(|d| d <= now_ms) {
+                match self.resume_expired(summary.workflow_id.clone()).await {
+                    Ok(Some(state)) => results.push((summary.workflow_id, Ok(state))),
+                    Ok(None) => {}
+                    Err(e) => results.push((summary.workflow_id, Err(e))),
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    /// Resume a previously checkpointed run using per-run [`RunOptions`].
+    ///
+    /// Note that `options.workflow_id` is ignored in favor of the explicit `workflow_id`
+    /// parameter.
+    pub async fn resume_from_with(
+        &self,
+        workflow_id: impl Into<Arc<str>>,
+        options: RunOptions,
+    ) -> Result<TState, CanoError> {
+        let workflow_id = workflow_id.into();
+        let RunOptions {
+            resources: overlay,
+            fallback_resources,
+            token,
+            total_timeout,
+            base_lifecycle,
+            metadata,
+            ..
+        } = options;
+        let run_base = base_lifecycle.unwrap_or(overlay.is_none());
+
+        #[cfg(feature = "tracing")]
+        let workflow_span = self.tracing_span.clone().unwrap_or_else(|| {
+            if tracing::enabled!(tracing::Level::INFO) {
+                info_span!("workflow_resume", workflow_id = workflow_id.as_ref())
+            } else {
+                tracing::Span::none()
+            }
+        });
+
+        let run = async move {
+            let store = self.checkpoint_store.clone().ok_or_else(|| {
+                CanoError::configuration(
+                    "resume_from requires a checkpoint store (call with_checkpoint_store)",
+                )
+            })?;
+            self.validate_cached()?;
+
+            match (overlay, fallback_resources) {
+                (Some(per_run), _) => {
+                    let effective = Resources::overlay(&self.resources, per_run);
+                    if run_base {
+                        self.resources.setup_all().await?;
+                    }
+                    let result = match effective.setup_all().await {
+                        Ok(()) => {
+                            let meta_view = (!metadata.is_empty()).then(|| {
+                                effective.with_run_context(Arc::new(
+                                    crate::resource::RunContext::with_metadata(
+                                        None,
+                                        None,
+                                        None,
+                                        metadata.clone(),
+                                    ),
+                                ))
+                            });
+                            let run_res = meta_view.as_ref().unwrap_or(&effective);
+                            let r = self
+                                .execute_resume_inner_with(
+                                    run_res,
+                                    workflow_id,
+                                    store,
+                                    None,
+                                    token.as_ref(),
+                                    total_timeout,
+                                )
+                                .await;
+                            let td = effective.teardown_all_result().await;
+                            match (r, td) {
+                                (Err(e), _) | (Ok(_), Err(e)) => Err(e),
+                                (Ok(s), Ok(())) => Ok(s),
+                            }
+                        }
+                        Err(e) => Err(e),
+                    };
+                    if run_base {
+                        let base_td = self.resources.teardown_all_result().await;
+                        match (result, base_td) {
+                            (Err(e), _) | (Ok(_), Err(e)) => Err(e),
+                            (Ok(s), Ok(())) => Ok(s),
+                        }
+                    } else {
+                        result
+                    }
+                }
+                (None, Some(fallback)) => {
+                    let effective = Resources::with_fallback(&self.resources, fallback);
+                    let meta_view = (!metadata.is_empty()).then(|| {
+                        effective.with_run_context(Arc::new(
+                            crate::resource::RunContext::with_metadata(
+                                None,
+                                None,
+                                None,
+                                metadata.clone(),
+                            ),
+                        ))
+                    });
+                    let run_res = meta_view.as_ref().unwrap_or(&effective);
+                    if run_base {
+                        self.with_lifecycle(|| {
+                            self.execute_resume_inner_with(
+                                run_res,
+                                workflow_id,
+                                store,
+                                None,
+                                token.as_ref(),
+                                total_timeout,
+                            )
+                        })
+                        .await
+                    } else {
+                        self.execute_resume_inner_with(
+                            run_res,
+                            workflow_id,
+                            store,
+                            None,
+                            token.as_ref(),
+                            total_timeout,
+                        )
+                        .await
+                    }
+                }
+                (None, None) => {
+                    let meta_view = (!metadata.is_empty()).then(|| {
+                        self.resources.with_run_context(Arc::new(
+                            crate::resource::RunContext::with_metadata(
+                                None,
+                                None,
+                                None,
+                                metadata.clone(),
+                            ),
+                        ))
+                    });
+                    let run_res = meta_view.as_ref().unwrap_or(&self.resources);
+                    if run_base {
+                        self.with_lifecycle(|| {
+                            self.execute_resume_inner_with(
+                                run_res,
+                                workflow_id,
+                                store,
+                                None,
+                                token.as_ref(),
+                                total_timeout,
+                            )
+                        })
+                        .await
+                    } else {
+                        self.execute_resume_inner_with(
+                            run_res,
+                            workflow_id,
+                            store,
+                            None,
+                            token.as_ref(),
+                            total_timeout,
+                        )
+                        .await
+                    }
+                }
+            }
+        };
+        #[cfg(feature = "tracing")]
+        let run = run.instrument(workflow_span);
+        run.await
+    }
+
     async fn execute_resume_inner(
         &self,
         workflow_id: Arc<str>,
@@ -652,18 +1077,32 @@ where
         input: Option<Vec<u8>>,
         token: Option<&CancellationToken>,
     ) -> Result<TState, CanoError> {
+        self.execute_resume_inner_with(&self.resources, workflow_id, store, input, token, None)
+            .await
+    }
+
+    async fn execute_resume_inner_with(
+        &self,
+        resources: &crate::resource::Resources,
+        workflow_id: Arc<str>,
+        store: Arc<dyn crate::checkpoint::CheckpointStore>,
+        input: Option<Vec<u8>>,
+        token: Option<&CancellationToken>,
+        total_timeout_override: Option<std::time::Duration>,
+    ) -> Result<TState, CanoError> {
         let mut rows = store.load_run(&workflow_id).await.map_err(|e| {
             CanoError::checkpoint_store(format!("load checkpoint run {workflow_id:?}: {e}"))
         })?;
-        // Defense in depth against a backend that forgot to sort: the trait
-        // promises ascending-by-sequence and the rehydration logic below relies
-        // on that, but a custom backend (e.g. a Postgres impl that forgot
-        // `ORDER BY sequence`) can silently violate it. Sorting in the engine
-        // is O(N log N) on an already-sorted log so the overhead for compliant
-        // backends is negligible.
         rows.sort_by_key(|r| r.sequence);
-        self.execute_resume_from_rows(workflow_id, rows, input, token)
-            .await
+        self.execute_resume_from_rows_with(
+            resources,
+            workflow_id,
+            rows,
+            input,
+            token,
+            total_timeout_override,
+        )
+        .await
     }
 
     /// Resume a scheduled workflow directly from preloaded, sequence-sorted
@@ -676,16 +1115,39 @@ where
         rows: Vec<CheckpointRow>,
         token: Option<&CancellationToken>,
     ) -> Result<TState, CanoError> {
-        self.execute_resume_from_rows(workflow_id, rows, None, token)
+        self.execute_resume_from_rows_with(&self.resources, workflow_id, rows, None, token, None)
             .await
     }
 
-    async fn execute_resume_from_rows(
+    /// Resume a scheduled workflow with custom resources overlay and optional timeout override.
+    #[cfg(feature = "scheduler")]
+    pub(super) async fn resume_scheduled_from_rows_with(
         &self,
+        resources: &crate::resource::Resources,
+        workflow_id: Arc<str>,
+        rows: Vec<CheckpointRow>,
+        token: Option<&CancellationToken>,
+        total_timeout_override: Option<std::time::Duration>,
+    ) -> Result<TState, CanoError> {
+        self.execute_resume_from_rows_with(
+            resources,
+            workflow_id,
+            rows,
+            None,
+            token,
+            total_timeout_override,
+        )
+        .await
+    }
+
+    async fn execute_resume_from_rows_with(
+        &self,
+        resources: &crate::resource::Resources,
         workflow_id: Arc<str>,
         rows: Vec<CheckpointRow>,
         input: Option<Vec<u8>>,
         token: Option<&CancellationToken>,
+        total_timeout_override: Option<std::time::Duration>,
     ) -> Result<TState, CanoError> {
         let last = rows.last().ok_or_else(|| {
             CanoError::checkpoint_store(format!(
@@ -740,8 +1202,14 @@ where
                 let row = CheckpointRow::new(sequence, last.state.clone(), last.task_id.clone())
                     .with_resume_input(bytes.clone())
                     .with_workflow_version(self.workflow_version);
-                self.append_row(&workflow_id, &mut sequence, row, "resume input")
-                    .await?;
+                self.append_row(
+                    &workflow_id,
+                    &mut sequence,
+                    row,
+                    "resume input",
+                    resources.metadata(),
+                )
+                .await?;
                 Some(bytes)
             }
             (RowKind::ResumeInput, Some(_), None) => {
@@ -782,7 +1250,9 @@ where
                 let label = format!("{resume_state:?}");
                 notify_observers(&self.observers, |o| o.on_state_enter(&label));
             }
-            self.clear_checkpoint_log(Some(&workflow_id)).await;
+            if !self.retain_completed_checkpoints {
+                self.clear_checkpoint_log(Some(&workflow_id)).await;
+            }
             let result = Ok(resume_state);
             self.record_run_outcome(&result, started);
             return result;
@@ -806,7 +1276,11 @@ where
         let RehydratedRun {
             compensation_stack,
             resume_cursors,
+            resume_deadlines,
             prior_transitions,
+            prior_transition_count,
+            latest_state_snapshot,
+            rollback_original_error,
         } = RehydratedRun::<TState>::from_rows(
             &rows,
             &resume_label,
@@ -816,6 +1290,51 @@ where
             &workflow_id,
             |label| label_index.get(label).cloned(),
         );
+
+        if let Some(snapshot) = latest_state_snapshot
+            && let Ok(board) = resources.get::<crate::blackboard::DurableBlackboard>()
+        {
+            board.restore_snapshot(&snapshot)?;
+        }
+
+        // If the log already entered durable rollback, finish draining only the
+        // remaining uncompensated entries instead of re-entering forward execution.
+        if let Some(orig_msg) = rollback_original_error {
+            #[cfg(feature = "metrics")]
+            let _active = crate::metrics::WorkflowActiveGuard::new();
+            let started: Option<std::time::Instant> = if cfg!(feature = "metrics")
+                || total_timeout_override.or(self.total_timeout).is_some()
+            {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
+            notify_observers(&self.observers, |o| {
+                o.on_resume(&workflow_id, last.sequence)
+            });
+            let result = if compensation_stack.is_empty() {
+                self.clear_checkpoint_log(Some(&workflow_id)).await;
+                Err(CanoError::workflow(orig_msg))
+            } else {
+                let comp_deadline = total_timeout_override.or(self.total_timeout).map(|limit| {
+                    super::deadline_after(resolve_compensation_deadline(
+                        limit,
+                        self.compensation_timeout,
+                    ))
+                });
+                self.run_compensations_bounded(
+                    resources,
+                    Some(&workflow_id),
+                    compensation_stack,
+                    CanoError::workflow(orig_msg),
+                    comp_deadline,
+                    Some((sequence, &resume_label, true)),
+                )
+                .await
+            };
+            self.record_run_outcome(&result, started);
+            return result;
+        }
 
         #[cfg(feature = "tracing")]
         info!(workflow_id = %workflow_id, resume_state = ?resume_state, last_sequence = last.sequence, compensation_entries = compensation_stack.len(), cursor_states = resume_cursors.len(), "Resuming workflow from checkpoint");
@@ -828,21 +1347,25 @@ where
         // the call here.
         #[cfg(feature = "metrics")]
         let _active = crate::metrics::WorkflowActiveGuard::new();
+        let effective_timeout = total_timeout_override.or(self.total_timeout);
         let started: Option<std::time::Instant> =
-            if cfg!(feature = "metrics") || self.total_timeout.is_some() {
+            if cfg!(feature = "metrics") || effective_timeout.is_some() {
                 Some(std::time::Instant::now())
             } else {
                 None
             };
-        let total_budget = started.and_then(|s| self.resolve_total_budget(s));
+        let total_budget = started.zip(effective_timeout);
         let exec = self.execute_workflow_from(
+            resources,
             resume_state,
             sequence,
             Some(workflow_id),
             compensation_stack,
             resume_cursors,
+            resume_deadlines,
             resume_input,
             prior_transitions,
+            prior_transition_count,
             total_budget,
             token,
         );
@@ -1735,8 +2258,20 @@ mod tests {
         #[cano_macros::checkpoint_store]
         impl CheckpointStore for FailAfter {
             async fn append(&self, workflow_id: &str, row: CheckpointRow) -> Result<(), CanoError> {
-                if self.ok_appends.fetch_sub(1, Ordering::SeqCst) == 0 {
-                    return Err(CanoError::checkpoint_store("simulated disk failure"));
+                let mut left = self.ok_appends.load(Ordering::SeqCst);
+                loop {
+                    if left == 0 {
+                        return Err(CanoError::checkpoint_store("simulated disk failure"));
+                    }
+                    match self.ok_appends.compare_exchange(
+                        left,
+                        left - 1,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => break,
+                        Err(actual) => left = actual,
+                    }
                 }
                 self.inner.append(workflow_id, row).await
             }
@@ -1972,21 +2507,26 @@ mod tests {
             CompensationEntry {
                 task_id: Arc::from("Fast"),
                 output_blob: serde_json::to_vec(&1u32).unwrap(),
+                completion_sequence: None,
             },
             CompensationEntry {
                 task_id: Arc::from("Slow"),
                 output_blob: serde_json::to_vec(&2u32).unwrap(),
+                completion_sequence: None,
             },
         ];
         let original = CanoError::task_execution("forward boom");
 
         let started = std::time::Instant::now();
+        let res = Resources::new();
         let result = workflow
             .run_compensations_bounded(
+                &res,
                 None,
                 stack,
                 original,
                 Some(tokio::time::Instant::now() + Duration::from_millis(50)),
+                None,
             )
             .await;
         assert!(
@@ -2133,17 +2673,20 @@ mod tests {
             CompensationEntry {
                 task_id: Arc::from("A"),
                 output_blob: serde_json::to_vec(&111u32).unwrap(),
+                completion_sequence: None,
             },
             CompensationEntry {
                 task_id: Arc::from("B"),
                 output_blob: serde_json::to_vec(&222u32).unwrap(),
+                completion_sequence: None,
             },
         ];
         let original = CanoError::task_execution("forward boom");
         // Deadline already in the past — the very first iteration trips it.
         let already_elapsed = tokio::time::Instant::now() - Duration::from_millis(1);
+        let res = Resources::new();
         let result = workflow
-            .run_compensations_bounded(None, stack, original, Some(already_elapsed))
+            .run_compensations_bounded(&res, None, stack, original, Some(already_elapsed), None)
             .await;
         let err = result.unwrap_err();
         let errors = match err {
@@ -4519,5 +5062,168 @@ mod metrics_tests {
             1,
             "expected a clean compensation drain"
         );
+    }
+
+    #[tokio::test]
+    async fn compensate_config_retries_transient_error_and_succeeds() {
+        use std::borrow::Cow;
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+        struct FlakyComp {
+            attempts: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        #[crate::saga::task]
+        impl CompensatableTask<TestState> for FlakyComp {
+            type Output = u32;
+            fn name(&self) -> Cow<'static, str> {
+                Cow::Borrowed("flaky_comp")
+            }
+            fn compensate_config(&self) -> TaskConfig {
+                TaskConfig::new().with_fixed_retry(2, Duration::from_millis(1))
+            }
+            async fn run(&self, _res: &Resources) -> Result<(TestState, u32), CanoError> {
+                Ok((TestState::Process, 10))
+            }
+            async fn compensate(&self, _res: &Resources, _out: u32) -> Result<(), CanoError> {
+                let n = self.attempts.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    return Err(CanoError::task_execution("transient compensate error"));
+                }
+                Ok(())
+            }
+        }
+
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wf = Workflow::bare()
+            .register(
+                TestState::Start,
+                FlakyComp {
+                    attempts: Arc::clone(&attempts),
+                },
+            )
+            .register(TestState::Process, AlwaysFailTask)
+            .add_exit_state(TestState::Complete);
+
+        let err = wf.orchestrate(TestState::Start).await.unwrap_err();
+        assert!(
+            !matches!(err, CanoError::CompensationFailed { .. }),
+            "expected clean rollback after retry, got {err:?}"
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn resume_finishes_interrupted_rollback_without_rerunning_compensated_or_forward() {
+        use std::borrow::Cow;
+        use std::sync::atomic::Ordering;
+        let store = Arc::new(InMemoryCheckpointStore::new());
+        let forward_a = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let forward_b = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let comp_a = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let comp_b = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        struct StepTask {
+            id: &'static str,
+            next: TestState,
+            fwd: Arc<std::sync::atomic::AtomicUsize>,
+            comp: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        #[crate::saga::task]
+        impl CompensatableTask<TestState> for StepTask {
+            type Output = u32;
+            fn name(&self) -> Cow<'static, str> {
+                Cow::Borrowed(self.id)
+            }
+            async fn run(&self, _res: &Resources) -> Result<(TestState, u32), CanoError> {
+                self.fwd.fetch_add(1, Ordering::SeqCst);
+                Ok((self.next.clone(), 1))
+            }
+            async fn compensate(&self, _res: &Resources, _out: u32) -> Result<(), CanoError> {
+                self.comp.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        // Seed log: A and B completed, rollback started, B already compensated, A pending.
+        store
+            .append("rb-1", CheckpointRow::new(0, "Start", "step_a"))
+            .await
+            .unwrap();
+        store
+            .append(
+                "rb-1",
+                CheckpointRow::new(1, "Start", "step_a")
+                    .with_output(serde_json::to_vec(&1u32).unwrap()),
+            )
+            .await
+            .unwrap();
+        store
+            .append("rb-1", CheckpointRow::new(2, "Process", "step_b"))
+            .await
+            .unwrap();
+        store
+            .append(
+                "rb-1",
+                CheckpointRow::new(3, "Process", "step_b")
+                    .with_output(serde_json::to_vec(&1u32).unwrap()),
+            )
+            .await
+            .unwrap();
+        store
+            .append(
+                "rb-1",
+                CheckpointRow::new(4, "Process", "").compensation_started("later boom"),
+            )
+            .await
+            .unwrap();
+        store
+            .append(
+                "rb-1",
+                CheckpointRow::new(5, "Process", "step_b").compensated(Some(3)),
+            )
+            .await
+            .unwrap();
+
+        let rows = store.load_run("rb-1").await.unwrap();
+        let summary = crate::checkpoint::RunSummary::from_rows("rb-1", &rows).unwrap();
+        assert_eq!(summary.status, crate::checkpoint::RunStatus::Compensating);
+
+        let wf = Workflow::bare()
+            .register(
+                TestState::Start,
+                StepTask {
+                    id: "step_a",
+                    next: TestState::Process,
+                    fwd: Arc::clone(&forward_a),
+                    comp: Arc::clone(&comp_a),
+                },
+            )
+            .register(
+                TestState::Process,
+                StepTask {
+                    id: "step_b",
+                    next: TestState::Complete,
+                    fwd: Arc::clone(&forward_b),
+                    comp: Arc::clone(&comp_b),
+                },
+            )
+            .add_exit_state(TestState::Complete)
+            .with_checkpoint_store(store.clone());
+
+        let err = wf.resume_from("rb-1").await.unwrap_err();
+        assert!(err.to_string().contains("later boom"), "got: {err}");
+        assert_eq!(forward_a.load(Ordering::SeqCst), 0);
+        assert_eq!(forward_b.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            comp_b.load(Ordering::SeqCst),
+            0,
+            "B was already compensated"
+        );
+        assert_eq!(
+            comp_a.load(Ordering::SeqCst),
+            1,
+            "A must be compensated on resume"
+        );
+        assert!(store.load_run("rb-1").await.unwrap().is_empty());
     }
 }

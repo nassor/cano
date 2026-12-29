@@ -23,6 +23,7 @@ hedged requests against an SLA. An optional bulkhead caps how many of the tasks 
 <div class="page-toc-title">On this page</div>
 <ol>
 <li><a href="#split-join">Splitting a state</a></li>
+<li><a href="#heterogeneous-tasks">Splitting tasks of different types</a></li>
 <li><a href="#join-strategies">Join strategies</a></li>
 <li><a href="#bulkhead">Bounding concurrency with a bulkhead</a></li>
 <li><a href="#complete-example">Complete example</a></li>
@@ -34,7 +35,9 @@ hedged requests against an SLA. An optional bulkhead caps how many of the tasks 
 <h2 id="split-join"><a href="#split-join" class="anchor-link" aria-hidden="true">#</a>Splitting a state</h2>
 <p>
 <code>register_split(state, tasks, join_config)</code> takes the place of <code>register()</code> for a
-state. <code>tasks</code> is any iterator of one task type, such as a <code>Vec</code> or a mapped range.
+state. <code>tasks</code> is any iterator of one task type, such as a <code>Vec</code>, a mapped range,
+or a <code>SplitTasks</code> builder mixing different task types (<code>Box&lt;dyn Task&lt;S&gt;&gt;</code>
+and <code>Arc&lt;dyn Task&lt;S&gt;&gt;</code> also implement <code>Task&lt;S&gt;</code>).
 Each task keeps its own <code>config()</code>, so retries and attempt timeouts apply per task. A task's
 returned state is discarded: the workflow always continues at the join state.
 </p>
@@ -106,6 +109,142 @@ let workflow = Workflow::new(Resources::new().insert(board))
     .register(State::Aggregate, Aggregator)
     .add_exit_state(State::Complete);
 ```
+</div>
+
+<hr class="section-divider">
+
+<h2 id="heterogeneous-tasks"><a href="#heterogeneous-tasks" class="anchor-link" aria-hidden="true">#</a>Splitting tasks of different types</h2>
+<p>
+<code>register_split</code> accepts any <code>IntoIterator&lt;Item = T&gt;</code> where
+<code>T: Task&lt;TState&gt;</code>. Use an array or <code>Vec</code> when every branch shares the
+same struct type. When branches have different struct types or use different task models, build
+the branch list with <code>SplitTasks</code> (re-exported in <code>cano::prelude::*</code>) without
+writing a wrapper enum.
+</p>
+
+<div class="code-block">
+<span class="code-block-label">Mixing Task and PollTask branches with SplitTasks</span>
+
+```rust
+use cano::prelude::*;
+use std::time::Duration;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ReviewState { Fanout, Aggregate, Done }
+
+struct FetchProfile;
+
+#[task(state = ReviewState)]
+impl FetchProfile {
+    fn config(&self) -> TaskConfig {
+        // Each branch keeps its own retry and timeout policy.
+        TaskConfig::new().with_exponential_retry(2)
+    }
+
+    async fn run(&self, res: &Resources) -> Result<ReviewState, CanoError> {
+        res.get::<Blackboard>()?.put("profile", "verified".to_string());
+        Ok(ReviewState::Aggregate)
+    }
+}
+
+struct CheckCredit { min_score: u32 }
+
+#[task(state = ReviewState)]
+impl CheckCredit {
+    async fn run(&self, res: &Resources) -> Result<ReviewState, CanoError> {
+        let score = 740u32;
+        res.get::<Blackboard>()?.put("credit_ok", score >= self.min_score);
+        Ok(ReviewState::Aggregate)
+    }
+}
+
+struct PollFraudSignals;
+
+#[task::poll(state = ReviewState)]
+impl PollFraudSignals {
+    async fn poll(&self, res: &Resources) -> Result<PollOutcome<ReviewState>, CanoError> {
+        res.get::<Blackboard>()?.put("fraud_clear", true);
+        Ok(PollOutcome::Ready(ReviewState::Aggregate))
+    }
+}
+
+struct Aggregate;
+
+#[task(state = ReviewState)]
+impl Aggregate {
+    async fn run(&self, res: &Resources) -> Result<ReviewState, CanoError> {
+        let board = res.get::<Blackboard>()?;
+        let profile: String = board.get("profile")?;
+        let credit_ok: bool = board.get("credit_ok")?;
+        let fraud_clear: bool = board.get("fraud_clear")?;
+        board.put("approved", profile == "verified" && credit_ok && fraud_clear);
+        Ok(ReviewState::Done)
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), CanoError> {
+    let board = Blackboard::new();
+
+    // Chain different task types and models in one split.
+    let branches = SplitTasks::new()
+        .with(FetchProfile)
+        .with(CheckCredit { min_score: 680 })
+        .with(PollFraudSignals);
+
+    let join_config = JoinConfig::new(JoinStrategy::All, ReviewState::Aggregate)
+        .with_timeout(Duration::from_secs(5));
+
+    let workflow = Workflow::new(Resources::new().insert(board.clone()))
+        .register_split(ReviewState::Fanout, branches, join_config)
+        .register(ReviewState::Aggregate, Aggregate)
+        .add_exit_state(ReviewState::Done);
+
+    let final_state = workflow.orchestrate(ReviewState::Fanout).await?;
+    assert_eq!(final_state, ReviewState::Done);
+    assert!(board.get::<bool>("approved")?);
+    Ok(())
+}
+```
+</div>
+
+<p>
+For conditional or loop-built branch lists, use <code>SplitTasks::push</code> (it borrows
+<code>&amp;mut self</code> and returns <code>()</code>, whereas <code>.with()</code> chains by
+value):
+</p>
+
+<div class="code-block">
+<span class="code-block-label">Dynamic branch list with push()</span>
+
+```rust
+let mut branches = SplitTasks::new();
+branches.push(FetchProfile);
+if require_credit_check {
+    branches.push(CheckCredit { min_score: 680 });
+}
+if require_fraud_poll {
+    branches.push(PollFraudSignals);
+}
+```
+</div>
+
+<p>
+Both <code>Box&lt;dyn Task&lt;TState&gt;&gt;</code> and
+<code>Arc&lt;dyn Task&lt;TState&gt;&gt;</code> also implement <code>Task&lt;TState&gt;</code>, so
+you can pass a <code>Vec&lt;Box&lt;dyn Task&lt;State&gt;&gt;&gt;</code> or
+<code>Vec&lt;Arc&lt;dyn Task&lt;State&gt;&gt;&gt;</code> directly to <code>register_split</code>.
+Use <code>Arc</code> when the same branch instance is shared across multiple workflows or split
+states.
+</p>
+
+<div class="callout callout-info">
+<span class="callout-label">Which task models work in a split</span>
+<ul>
+<li><strong>Supported:</strong> <code>Task</code>, <code>RouterTask</code>, <code>PollTask</code>, <code>TimerTask</code>, <code>BatchTask</code>, <code>SteppedTask</code>, and <code>StreamTask</code> (each macro emits a companion <code>Task</code> impl), plus <code>SubWorkflow</code>.</li>
+<li><strong>Per-branch settings:</strong> Each branch keeps its own <code>config()</code> (retries, attempt timeout, circuit breaker) and <code>name()</code> (used by observers, tracing, and metrics). Its returned state is ignored; <code>JoinConfig</code> selects the next state.</li>
+<li><strong>Caveats:</strong> <code>SteppedTask</code> and <code>StreamTask</code> run in-memory loops inside a split without cursor persistence. <code>SuspendTask</code> and <code>CompensatableTask</code> do not implement <code>Task</code> and cannot be split branches; register them as single states instead.</li>
+</ul>
 </div>
 
 <hr class="section-divider">

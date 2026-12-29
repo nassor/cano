@@ -43,37 +43,37 @@ It fits work where state transitions matter:
 <div class="feature-card animate-in">
 <div class="feature-icon" aria-hidden="true">&#9881;</div>
 <h3>Processing models</h3>
-<p>Eight models in the <a href="task/#task-family"><code>Task</code> family</a>: <code>Task</code>, <code>RouterTask</code>, <code>PollTask</code>, <code>TimerTask</code>, <code>BatchTask</code>, <code>SteppedTask</code>, <code>StreamTask</code> and <code>SuspendTask</code>. Mix them freely in one workflow.</p>
+<p>Eight models in the <a href="task/#task-family"><code>Task</code> family</a>: <code>Task</code>, <code>RouterTask</code>, <code>PollTask</code>, <code>TimerTask</code> (with durable deadlines), <code>BatchTask</code>, <code>SteppedTask</code>, <code>StreamTask</code> and <code>SuspendTask</code> (with expiration deadlines). Mix them freely in one workflow.</p>
 </div>
 <div class="feature-card animate-in">
 <div class="feature-icon secondary" aria-hidden="true">&#9670;</div>
 <h3>State machines</h3>
-<p>Enum-driven state transitions, checked at compile time.</p>
+<p>Enum-driven state transitions checked at compile time, loop guards (<code>with_max_transitions</code>), reusable <code>Arc&lt;Workflow&gt;</code> overlays (<code>orchestrate_with</code>) and hierarchical <a href="workflows/#subworkflows"><code>SubWorkflow</code></a> composition.</p>
 </div>
 <div class="feature-card animate-in">
 <div class="feature-icon accent" aria-hidden="true">&#8635;</div>
 <h3>Retry strategies</h3>
-<p>Opt-in fixed delays or exponential backoff with jitter. A task makes one attempt by default.</p>
+<p>Opt-in fixed delays or exponential backoff with jitter, <code>CanoError::Permanent</code> short-circuits, <code>retry_if</code> predicates and <code>Retry-After</code> hints. A task makes one attempt by default.</p>
 </div>
 <div class="feature-card animate-in">
 <div class="feature-icon" aria-hidden="true">&#9202;</div>
 <h3>Scheduling</h3>
-<p>Intervals, cron schedules and manual triggers, with a bounded graceful stop. Several instances can share one <a href="scheduler/several-instances/">store</a> so each tick runs once.</p>
+<p>Intervals, UTC and timezone-aware cron, one-shot (<code>once_at</code>) and manual triggers (<code>trigger_with</code>), pause/resume, dynamic flows, cluster cancellation and a bounded graceful stop. Several instances can share one <a href="scheduler/several-instances/">store</a> so each tick runs once.</p>
 </div>
 <div class="feature-card animate-in">
 <div class="feature-icon secondary" aria-hidden="true">&#9881;</div>
 <h3>Concurrency</h3>
-<p>Split one state into parallel tasks and join them with a strategy such as <code>All</code>, <code>Quorum</code> or <code>PartialTimeout</code>.</p>
+<p>Split one state into homogeneous or heterogeneous (<code>SplitTasks</code>) parallel tasks and join them with a strategy such as <code>All</code>, <code>Quorum</code> or <code>PartialTimeout</code>.</p>
 </div>
 <div class="feature-card animate-in">
 <div class="feature-icon" aria-hidden="true">&#128190;</div>
 <h3>Crash recovery</h3>
-<p>A pluggable <code>CheckpointStore</code> records state entries. <code>resume_from</code> rehydrates a crashed run and refuses checkpoints whose <code>workflow_version</code> differs from the workflow's. Built-in stores keep the log in an embedded redb file, a PostgreSQL table or a NATS JetStream Key/Value bucket.</p>
+<p>A pluggable <code>CheckpointStore</code> records state entries, timestamps, metadata and <code>DurableBlackboard</code> snapshots. <code>resume_from</code> rehydrates a crashed run and refuses checkpoints whose <code>workflow_version</code> differs from the workflow's. <code>inspect_run</code>, <code>list_runs</code> and <code>prune_older_than</code> handle inspection and retention across redb, PostgreSQL and NATS JetStream stores.</p>
 </div>
 <div class="feature-card animate-in">
 <div class="feature-icon secondary" aria-hidden="true">&#8634;</div>
 <h3>Sagas / Compensation</h3>
-<p>Pair a forward step with a <code>compensate</code> action. A later failure rolls back the completed work in reverse, and the rollback replays after a crash.</p>
+<p>Pair a forward step with a <code>compensate</code> action and optional <code>compensate_config</code> retries. A later failure rolls back completed work in reverse, and interrupted rollbacks resume across crashes.</p>
 </div>
 <div class="feature-card animate-in">
 <div class="feature-icon accent" aria-hidden="true">&#9673;</div>
@@ -199,7 +199,7 @@ Cano enables two features by default: <code>runtime-tokio</code> and <code>store
 <li><code>store-postgres</code>: <a href="recovery/checkpoint-stores/#postgres"><code>PostgresStore</code></a>, a checkpoint and scheduler store in PostgreSQL tables (implies <code>runtime-tokio</code>)</li>
 <li><code>store-nats</code>: <a href="recovery/checkpoint-stores/#nats"><code>NatsStore</code></a>, a checkpoint and scheduler store in NATS JetStream Key/Value buckets (implies <code>runtime-tokio</code>)</li>
 <li><code>metrics</code>: <a href="metrics/"><code>metrics</code>-crate counters, histograms and gauges</a> and the <code>MetricsObserver</code></li>
-<li><code>testing</code>: <a href="testing/">test fixtures</a> (recording observer, in-memory checkpoint and scheduler stores, store contract suites, panic and saga helpers), usually enabled under <code>[dev-dependencies]</code></li>
+<li><code>testing</code>: <a href="testing/">test fixtures</a> (recording observer with Mermaid/DOT export, in-memory and failing checkpoint stores, scheduler store, stub and fail-N-times tasks, store contract suites, panic and saga helpers), usually enabled under <code>[dev-dependencies]</code></li>
 </ul>
 <p>
 On native targets, enable only what you need, for example <code>features = ["scheduler"]</code>, or

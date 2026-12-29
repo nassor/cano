@@ -2,6 +2,63 @@
 
 ## Unreleased
 
+### Added
+
+- `cano::testing` additions (`testing` feature): `FailingCheckpointStore` (fault injection wrapper
+  around any `CheckpointStore`), `StubTask`, `FailNTimesTask`, and
+  `RecordingObserver::to_mermaid` / `RecordingObserver::to_dot` trace exporters.
+- **Breaking:** `CheckpointRow` now includes `metadata: BTreeMap<String, String>`
+  (with `with_metadata` / `with_metadata_map` builders; `store::codec` writes `ROW_TAG_V5`/`V6`
+  while decoding legacy untagged and `V1`..`V4` rows; `PostgresStore` adds a nullable `metadata`
+  column). Propagated via `Workflow::with_checkpoint_metadata`, `RunOptions::with_metadata`, and
+  `RunContext::metadata()` / `Resources::metadata()`. Added
+  `Workflow::with_retain_completed_checkpoints(bool)` and optional
+  `CheckpointStore::prune_older_than(cutoff_ms)` (implemented across `RedbStore`, `PostgresStore`,
+  `NatsStore`, and `InMemoryCheckpointStore`).
+- Scheduler enhancements (`scheduler` feature): timezone-aware `cron_tz`, one-shot `once_at`,
+  `Status::Paused` / `pause_flow` / `resume_flow`, `trigger_with(id, RunOptions)`, cluster-wide
+  `cancel_flow_cluster`, and dynamic `add_every` / `add_cron` / `add_cron_tz` / `add_manual` /
+  `add_once_at` / `remove_flow` on `RunningScheduler`.
+- `SubWorkflow` (`cano::workflow::SubWorkflow`, re-exported at root and prelude) for composing
+  nested `Workflow` instances as standard tasks or split branches with propagated namespaced
+  `workflow_id`, child `CancellationToken`, tightest remaining timeout budget, lifecycle-free
+  resource inheritance, and automatic resume when child checkpoints already exist.
+- Opt-in `CompensatableTask::compensate_config` (defaults to `TaskConfig::new()` with no retries,
+  inheriting `config().attempt_timeout` when unset) and durable saga rollback resume via
+  `RowKind::CompensationStarted` (index `7`) and `RowKind::Compensated` (index `8`), allowing
+  `resume_from` to finish only uncompensated entries without re-running forward tasks and
+  reporting `RunStatus::Compensating` in `RunSummary`.
+- Durable wall-clock `TimerTask` recovery via `RowKind::TimerDeadline` (index `6`) and
+  `TimerOutcome::UntilUnixMillis` (`until_utc` with `scheduler`), plus `SuspendTask::deadline`,
+  `SuspendTask::on_timeout`, `CheckpointRow::suspended_until`, `CheckpointRow::deadline_ms`,
+  `RunSummary::suspend_deadline_ms`, `Workflow::resume_expired`, and `Workflow::sweep_expired`.
+- `DurableBlackboard` (`cano::blackboard::DurableBlackboard`, re-exported at root and prelude) and
+  `RowKind::StateSnapshot` (index `5`) for automatic JSON checkpointing and restore of run state
+  across crashes and `SuspendTask` pauses.
+- **Breaking:** `CheckpointRow` now includes `created_at_ms: u64` (stamped automatically by
+  `CheckpointRow::new` via Unix epoch milliseconds; override with `with_created_at_ms`). Added
+  `RunStatus`, `RunSummary`, `RunFilter`, optional `CheckpointStore::list_runs` (implemented in
+  `RedbStore`, `PostgresStore`, `NatsStore`, and `InMemoryCheckpointStore`),
+  `Workflow::inspect_run`, and `Workflow::list_runs`. `store::codec` writes `ROW_TAG_V3`/`V4`
+  while continuing to decode `V1`/`V2` and legacy untagged rows.
+- `RunOptions`, `Workflow::orchestrate_with`, `Workflow::resume_from_with`,
+  `Workflow::setup_resources`, and `Workflow::teardown_resources` for reusing a single validated
+  `Workflow` across concurrent runs with layered per-run `Resources` overlays. Updated the
+  `workflow_on_request` example to build and share one `Arc<Workflow>`.
+- `RunContext` exposed via `Resources::run_context()` (with shortcut accessors `workflow_id()`,
+  `cancellation_token()`, and `attempt()`) giving tasks read access to the active run id,
+  cooperative cancellation token, 1-based retry attempt (independent per split branch), and
+  remaining `with_total_timeout` budget.
+- `SplitTasks` builder and `Task<TState>` impls for `Box<dyn Task<TState>>` and
+  `Arc<dyn Task<TState>>` so `Workflow::register_split` accepts heterogeneous branches.
+- `Workflow::with_max_transitions` and `CanoError::MaxTransitionsExceeded` to guard against
+  runaway FSM loops (counting prior `StateEntry` rows on resume and draining sagas on trip).
+- `CanoError::Permanent(Box<CanoError>)`, `CanoError::permanent`, `CanoError::is_permanent`, and
+  `CanoError::retry_after` for classifying non-retryable errors and inspecting rate-limit delays.
+- `TaskConfig::with_retry_if` predicate and `TaskConfig::with_respect_retry_after` (defaults to
+  `true`) on task retry loops; `BatchTask` per-item retries also short-circuit on
+  `CanoError::Permanent` and honor `retry_after`.
+
 ### Changed
 
 - **Performance (no API changes):**

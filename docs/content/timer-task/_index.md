@@ -15,7 +15,7 @@ template = "section.html"
 <p>
 A <code>TimerTask</code> decides how long to wait, the engine sleeps once, and then the task decides
 where to go next. There is no loop and no condition re-check: a 30-minute timer schedules one
-runtime sleep (<code>tokio::time::sleep</code> on native, WASI Preview 3 monotonic clock on <code>wasm</code>) and wakes a single time. It is one of the
+runtime sleep (<code>tokio::time::sleep</code> on native, WASI Preview 3 monotonic clock on <code>wasm</code>) and wakes a single time. With a checkpoint store attached, the engine persists the resolved absolute deadline as a <code>RowKind::TimerDeadline</code> row (and <code>TimerOutcome::UntilUnixMillis</code> accepts explicit epoch timestamps), so a resumed run sleeps only the remaining time instead of restarting <code>wait()</code>. It is one of the
 <a href="../task/">Task</a> family of processing models, alongside
 <a href="../router-task/">RouterTask</a>, <a href="../poll-task/">PollTask</a>,
 <a href="../batch-task/">BatchTask</a>, <a href="../stepped-task/">SteppedTask</a>,
@@ -81,7 +81,7 @@ known delay. Use a <a href="../poll-task/">PollTask</a> to re-check a condition 
 <div class="cd-wrap">
 <svg class="cd" viewBox="0 0 726 204" role="img" aria-labelledby="timer-flow-title timer-flow-desc">
 <title id="timer-flow-title">A TimerTask waits exactly once</title>
-<desc id="timer-flow-desc">The task calls wait, which returns a TimerOutcome: either Duration(d) or Until(instant). The engine schedules a single sleep for that duration or until that instant, with one wake-up and no loop. Then after_wait runs, and the state it returns moves the workflow on.</desc>
+<desc id="timer-flow-desc">The task calls wait, which returns a TimerOutcome: Duration(d), Until(instant), or UntilUnixMillis(ms). The engine schedules a single sleep for that duration or until that deadline, with one wake-up and no loop. With a checkpoint store attached, the resolved deadline is stored as a TimerDeadline row so resume sleeps only the remaining time. Then after_wait runs, and the state it returns moves the workflow on.</desc>
 <defs><marker id="timer-flow-ah" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="context-stroke"/></marker></defs>
 <path class="e" d="M130,51 H276" marker-end="url(#timer-flow-ah)"/>
 <text class="t-code" x="205" y="34">TimerOutcome</text>
@@ -91,7 +91,7 @@ known delay. Use a <a href="../poll-task/">PollTask</a> to re-check a condition 
 <text class="t-code" x="78" y="52">wait</text>
 <rect class="n-hot" x="280" y="28" width="160" height="46" rx="10"/>
 <text class="t-strong" x="360" y="52">sleep once</text>
-<text class="t-code t-mut" x="360" y="96">Duration(d) &#183; Until(instant)</text>
+<text class="t-code t-mut" x="360" y="96">Duration &#183; Until &#183; UntilUnixMillis</text>
 <text class="t-mut" x="360" y="116">exactly one wake-up, no loop</text>
 <rect class="n" x="580" y="28" width="120" height="46" rx="10"/>
 <text class="t-code" x="640" y="52">after_wait</text>
@@ -134,6 +134,10 @@ next state. An <code>Err</code> from <code>wait</code> ends the task before any 
 <tr>
 <td><code>Until(instant)</code></td>
 <td>Sleeps until the monotonic <code>instant</code>, then calls <code>after_wait</code>. A past instant fires immediately.</td>
+</tr>
+<tr>
+<td><code>UntilUnixMillis(ms)</code></td>
+<td>Sleeps until the absolute Unix epoch millisecond timestamp <code>ms</code>, then calls <code>after_wait</code>. Construct from a <code>chrono::DateTime&lt;Utc&gt;</code> with <code>TimerOutcome::until_utc(dt)</code> (requires the <code>scheduler</code> feature).</td>
 </tr>
 </tbody>
 </table>
@@ -218,6 +222,12 @@ between phases. <code>Duration::ZERO</code> skips the sleep.</p>
 process-relative clock reading, not a calendar time. An instant already in the past fires
 immediately.</p>
 </div>
+<div class="card">
+<h3><code>TimerOutcome::UntilUnixMillis(ms)</code></h3>
+<p>Waits until an absolute Unix epoch millisecond timestamp. Use
+<code>TimerOutcome::until_utc(dt)</code> (feature <code>scheduler</code>) to build one from a
+<code>chrono::DateTime&lt;Utc&gt;</code>. Survives restarts when a checkpoint store is attached.</p>
+</div>
 </div>
 
 <!-- Section: caps -->
@@ -279,18 +289,15 @@ does not depend on an external condition. If the pause does depend on one, use a
 <a href="../poll-task/">PollTask</a>.
 </p>
 
-<div class="callout callout-warning">
+<div class="callout callout-info">
 <span class="callout-label">Recovery</span>
 <p>
-A <code>TimerTask</code> is a checkpointed single-task state, so a <a href="../recovery/">resumed</a>
-run calls <code>wait()</code> again from the start. A <code>Duration</code> of 30 minutes that
-crashes at minute 29 sleeps the full 30 minutes again. An <code>Until</code> instant built from
-<code>Instant::now()</code> is recomputed against the new "now", so it shifts forward by the
-downtime.
-</p>
-<p>
-For a delay that survives a crash, derive it inside <code>wait()</code> from a timestamp you persist
-in <a href="../resources/">Resources</a> or a checkpoint.
+With a <a href="../recovery/">checkpoint store</a> attached, the engine resolves the outcome
+returned by <code>wait()</code> into an absolute Unix epoch millisecond timestamp and appends a
+<code>RowKind::TimerDeadline</code> row before sleeping. On <code>resume_from</code>, the engine
+skips <code>wait()</code> and sleeps only the remaining time (firing immediately if the deadline
+has already passed). Without a checkpoint store, a crashed timer re-runs <code>wait()</code> from
+scratch.
 </p>
 </div>
 

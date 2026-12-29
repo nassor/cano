@@ -141,18 +141,25 @@
 //! [`Registrable`](workflow::Registrable), which picks the engine path for the model.
 //! They also emit a companion [`Task`] impl, so any model except [`SuspendTask`] can be a
 //! [`Workflow::register_split`] branch (stepped and stream tasks then run in-memory loops
-//! without cursor persistence).
+//! without cursor persistence). Wrap a child `Arc<Workflow>` in [`SubWorkflow`] to compose
+//! hierarchical workflows with propagated `workflow_id`, cancellation tokens, timeout budgets,
+//! metadata, and child-first resource overlays. Use [`RunContext`] (via `res.run_context()` or
+//! `res.workflow_id()`, `res.cancellation_token()`, `res.attempt()`, `res.metadata()`) to inspect
+//! per-run context inside tasks, and pass [`RunOptions`] to [`Workflow::orchestrate_with`] or
+//! [`Workflow::resume_from_with`] to reuse one shared `Arc<Workflow>` across concurrent runs.
 //!
 //! ### Parallel Execution (Split/Join)
 //!
 //! Run tasks concurrently with [`Workflow::register_split`] and join results using
 //! strategies: `All`, `Any`, `Quorum(n)`, `Percentage(f64)`, `PartialResults(min)`,
-//! or `PartialTimeout`.
+//! or `PartialTimeout`. Use [`SplitTasks`] when branches have different task types.
 //!
 //! ### Blackboard
 //!
 //! [`Blackboard`] provides a thread-safe `Arc<RwLock<HashMap>>` for sharing typed data
-//! between states. For custom backends, register a concrete storage resource in [`Resources`].
+//! between states. [`DurableBlackboard`] snapshots JSON mutations to the checkpoint store
+//! as `RowKind::StateSnapshot` rows and restores them automatically on resume. For custom
+//! backends, register a concrete storage resource in [`Resources`].
 //!
 //! ### Observability
 //!
@@ -183,6 +190,12 @@
 //! deploys (added/removed states, cursor schema, compensation output layout) to avoid
 //! silently resuming onto an incompatible workflow definition.
 //!
+//! Stamp shared key-value tags onto rows with [`Workflow::with_checkpoint_metadata`] (or
+//! per-run tags with [`RunOptions::with_metadata`]). Call [`Workflow::inspect_run`] and
+//! [`Workflow::list_runs`] (with [`RunFilter`]) to inspect stored [`RunSummary`] records,
+//! keep completed runs via [`Workflow::with_retain_completed_checkpoints`], and reclaim
+//! old logs with [`CheckpointStore::prune_older_than`].
+//!
 //! ### Sagas & Compensation
 //!
 //! For steps that mutate external systems, implement [`CompensatableTask`] (its `run`
@@ -192,8 +205,11 @@
 //! reverse and runs each `compensate`. A clean rollback returns the original error (and
 //! clears the checkpoint log if one is attached); a failed `compensate` produces
 //! [`CanoError::CompensationFailed`] with the original error plus every compensation
-//! error. With a checkpoint store, outputs are persisted, so a resumed run can still
-//! compensate work done before the crash. See the `saga_payment` example.
+//! error. Override [`CompensatableTask::compensate_config`] to opt into retries or a
+//! separate timeout for `compensate`. With a checkpoint store, outputs plus
+//! `RowKind::CompensationStarted` and `RowKind::Compensated` rows are persisted, so a
+//! resumed run finishes rolling back only the remaining uncompensated entries. See the
+//! `saga_payment` example.
 //!
 //! ## Processing Lifecycle
 //!
@@ -207,19 +223,25 @@
 //! to `TaskConfig::new()` (no retries). Use `config().with_attempt_timeout(dur)` to cap
 //! total wall-clock time; registered with [`Workflow::register`] like any other task.
 //!
-//! **TimerTask**: `wait()` returns a [`TimerOutcome`] and `after_wait()` returns the next state —
-//! the engine schedules a single sleep between them (no polling loop). Defaults to
-//! `TaskConfig::new()`; an `attempt_timeout` caps the wait. Registered with
+//! **TimerTask**: `wait()` returns a [`TimerOutcome`] (`Duration`, `Until`, or
+//! `UntilUnixMillis` / `until_utc`) and `after_wait()` returns the next state —
+//! the engine schedules a single sleep between them (no polling loop) and persists the
+//! resolved deadline as `RowKind::TimerDeadline` when a checkpoint store is attached.
+//! Defaults to `TaskConfig::new()`; an `attempt_timeout` caps the wait. Registered with
 //! [`Workflow::register`] like any other task.
 //!
-//! ### Timeouts
+//! ### Timeouts and Guards
 //!
 //! Two layered budgets bound a run. [`TaskConfig::with_attempt_timeout`](task::TaskConfig::with_attempt_timeout)
 //! caps each individual task attempt. [`Workflow::with_total_timeout`] sets a wall-clock
 //! budget for the entire [`orchestrate`](Workflow::orchestrate) / [`resume_from`](Workflow::resume_from)
 //! call; when it elapses the in-flight task is aborted, the saga compensation stack drains
 //! against its own bounded budget (configurable via [`Workflow::with_compensation_timeout`]),
-//! and the call returns [`CanoError::WorkflowTimeout`]. To stop a run on an external signal rather
+//! and the call returns [`CanoError::WorkflowTimeout`]. [`Workflow::with_max_transitions`]
+//! caps non-exit state dispatches to stop runaway loops with
+//! [`CanoError::MaxTransitionsExceeded`]. For retries, return [`CanoError::Permanent`]
+//! (or set `TaskConfig::with_retry_if`) to stop immediately, and attach hints with
+//! [`CanoError::retry_after`]. To stop a run on an external signal rather
 //! than a deadline, use [cooperative cancellation](#cooperative-cancellation).
 //!
 //! ### Cooperative cancellation
@@ -243,21 +265,22 @@
 //! - [`task::batch`]: The [`BatchTask`] trait — fan-out over data items via `load`/`process_item`/`finish`; registered with [`Workflow::register`] (`since 0.12.0` · **wasm-supported**)
 //! - [`task::stepped`]: The [`SteppedTask`] trait — resumable iterative work via `step()` with a serializable cursor; registered with [`Workflow::register`] (persists the cursor when a checkpoint store is attached) (`since 0.12.0` · **wasm-supported**)
 //! - [`task::stream`]: The [`StreamTask`] trait — a genuine stream-processing model: consume an `impl Stream` continuously, flush per [`StreamWindow`] window, run until the [`CancellationToken`] fires, and resume from a persisted cursor; registered with [`Workflow::register`] (`since 0.15.0` · **wasm-supported**)
-//! - [`task::suspend`]: The [`SuspendTask`] trait — park a run until [`Workflow::resume_with`] delivers a typed input; registered with [`Workflow::register`] (`since 0.17.0` · **wasm-supported**)
+//! - [`task::suspend`]: The [`SuspendTask`] trait — park a run until [`Workflow::resume_with`] delivers a typed input, with optional `deadline()` / `on_timeout()` expiration handled by [`Workflow::resume_expired`] and [`Workflow::sweep_expired`]; registered with [`Workflow::register`] (`since 0.17.0` · **wasm-supported**)
 //! - [`CancellationToken`] — cooperative cancellation for [`orchestrate_with_token`](Workflow::orchestrate_with_token) (`since 0.15.0` · **wasm-supported**)
-//! - [`workflow`]: [`Workflow`] — FSM orchestration (`since 0.1.0`) with Split/Join support (`since 0.7.0`) (**wasm-supported**)
-//! - `scheduler` (requires `scheduler` feature): `Scheduler` (builder, `since 0.2.0`) and `RunningScheduler` (live handle) — cron and interval scheduling (`since 0.6.0` · **not wasm-supported**)
-//! - [`mod@resource`]: [`Resource`] trait, [`Resources`] dictionary (`since 0.10.0`), and [`HealthStatus`] (`since 0.12.0`) — lifecycle-aware resource management and health probes (**wasm-supported**)
+//! - [`workflow`]: [`Workflow`] — FSM orchestration (`since 0.1.0`) with Split/Join and [`SplitTasks`] support (`since 0.7.0`), [`RunOptions`] overlays, and [`SubWorkflow`] composition (**wasm-supported**)
+//! - `scheduler` (requires `scheduler` feature): `Scheduler` (builder, `since 0.2.0`) and `RunningScheduler` (live handle) — interval, cron (`cron` / `cron_tz`), one-shot (`once_at`), and manual (`trigger` / `trigger_with`) scheduling, pause/resume, dynamic `add_*` / `remove_flow`, and `cancel_flow_cluster` (`since 0.6.0` · **not wasm-supported**)
+//! - [`mod@resource`]: [`Resource`] trait, [`Resources`] dictionary (`since 0.10.0`), [`RunContext`], and [`HealthStatus`] (`since 0.12.0`) — lifecycle-aware resource management and health probes (**wasm-supported**)
 //! - [`observer`]: [`WorkflowObserver`] — synchronous lifecycle/failure event hooks (`since 0.12.0`), and [`TracingObserver`] (`tracing` feature) (**wasm-supported**)
 //! - `metrics` (requires `metrics` feature): a `MetricsObserver` plus low-cardinality
 //!   counters / histograms / gauges for workflow, task, retry, split/join, circuit-breaker,
 //!   scheduler, processing-loop, recovery and saga internals — call `cano::metrics::describe()`
 //!   for the full list with help text and units (`since 0.13.0` · **wasm-supported**)
-//! - [`checkpoint`]: [`CheckpointStore`] / [`CheckpointRow`], the append-only checkpoint log behind crash recovery, suspend and resume (`since 0.12.0` · **wasm-supported**)
+//! - [`checkpoint`]: [`CheckpointStore`] / [`CheckpointRow`] / [`RunSummary`] / [`RunFilter`], the append-only checkpoint log behind crash recovery, suspend, resume, inspection, and pruning (`since 0.12.0` · **wasm-supported**)
 //! - [`store`]: the storage backends that implement [`CheckpointStore`]: [`RedbStore`] (`store-redb`, on by default), `PostgresStore` (`store-postgres`) and `NatsStore` (`store-nats`) (`since 0.17.0` · **not wasm-supported**)
-//! - [`saga`]: [`CompensatableTask`] — pair a forward step with a compensating action; failures roll back via [`Workflow::register`] (`since 0.12.0` · **wasm-supported**)
+//! - [`saga`]: [`CompensatableTask`] — pair a forward step with a compensating action (with optional `compensate_config` retries and durable rollback resume); failures roll back via [`Workflow::register`] (`since 0.12.0` · **wasm-supported**)
 //! - [`rate_limit`]: [`RateLimiter`] (`since 0.14.0`) and [`WindowedRateLimiter`] / [`MultiRateLimiter`] (`since 0.15.0`) throttles (**wasm-supported**)
-//! - [`blackboard`]: [`Blackboard`] — a typed in-memory key-value map that implements [`Resource`] (`since 0.17.0` · **wasm-supported**)
+//! - [`blackboard`]: [`Blackboard`] — a typed in-memory key-value map (`since 0.17.0` · **wasm-supported**) and [`DurableBlackboard`] for checkpointed JSON snapshots
+//! - `testing` (requires `testing` feature): test doubles (`InMemoryCheckpointStore`, `FailingCheckpointStore`, `StubTask`, `FailNTimesTask`, `RecordingObserver` with `to_mermaid` / `to_dot`) and contract assertions
 //! - `testing` (requires `testing` feature): batteries-included test fixtures (`since 0.15.0` · **wasm-supported**; scheduler store fixtures are native only). Import explicitly with `use cano::testing::*;` — it is deliberately **not** in the [`prelude`] so production code never picks it up by accident.
 //! - [`error`]: [`CanoError`] variants and the [`CanoResult`] alias (`since 0.1.0` · **wasm-supported**)
 //!
@@ -320,7 +343,7 @@ pub mod scheduler;
 pub mod testing;
 
 // Core public API - simplified imports
-pub use checkpoint::{CheckpointRow, CheckpointStore, RowKind};
+pub use checkpoint::{CheckpointRow, CheckpointStore, RowKind, RunFilter, RunStatus, RunSummary};
 pub use circuit::{CircuitBreaker, CircuitPolicy, CircuitState, Permit as CircuitPermit};
 pub use error::{CanoError, CanoResult};
 pub use observer::WorkflowObserver;
@@ -328,7 +351,7 @@ pub use rate_limit::{
     Meter, MeterStatus, MultiPermit, MultiRateLimiter, Permit as RateLimiterPermit, RateLimiter,
     RateLimiterPolicy, Reservation, Tier, WindowPermit, WindowPolicy, WindowedRateLimiter,
 };
-pub use resource::{HealthStatus, Resource, Resources};
+pub use resource::{HealthStatus, Resource, Resources, RunContext};
 pub use saga::CompensatableTask;
 pub use task::batch::BatchTask;
 pub use task::poll::{PollErrorPolicy, PollOutcome, PollTask};
@@ -339,7 +362,7 @@ pub use task::suspend::SuspendTask;
 pub use task::timer::{TimerOutcome, TimerTask};
 pub use tokio_util::sync::CancellationToken;
 
-pub use blackboard::Blackboard;
+pub use blackboard::{Blackboard, DurableBlackboard};
 #[cfg(feature = "store-nats")]
 pub use store::NatsStore;
 #[cfg(feature = "store-postgres")]
@@ -347,7 +370,7 @@ pub use store::PostgresStore;
 #[cfg(feature = "store-redb")]
 pub use store::RedbStore;
 pub use task::{RetryMode, Task, TaskConfig};
-pub use workflow::{JoinConfig, JoinStrategy, Workflow};
+pub use workflow::{JoinConfig, JoinStrategy, RunOptions, SplitTasks, SubWorkflow, Workflow};
 
 #[cfg(feature = "tracing")]
 pub use observer::TracingObserver;
@@ -428,12 +451,13 @@ pub mod prelude {
     pub use crate::{
         BatchTask, Blackboard, CancellationToken, CanoError, CanoResult, CheckpointRow,
         CheckpointStore, CircuitBreaker, CircuitPermit, CircuitPolicy, CircuitState, CloseReason,
-        CompensatableTask, HealthStatus, JoinConfig, JoinStrategy, Meter, MeterStatus, MultiPermit,
-        MultiRateLimiter, PollErrorPolicy, PollOutcome, PollTask, RateLimiter, RateLimiterPermit,
-        RateLimiterPolicy, Reservation, Resource, Resources, RetryMode, RouterTask, RowKind,
-        StepOutcome, SteppedTask, StreamErrorPolicy, StreamTask, StreamWindow, SuspendTask, Task,
-        TaskConfig, Tier, TimerOutcome, TimerTask, WindowPermit, WindowPolicy, WindowSignal,
-        WindowedRateLimiter, Workflow, WorkflowObserver,
+        CompensatableTask, DurableBlackboard, HealthStatus, JoinConfig, JoinStrategy, Meter,
+        MeterStatus, MultiPermit, MultiRateLimiter, PollErrorPolicy, PollOutcome, PollTask,
+        RateLimiter, RateLimiterPermit, RateLimiterPolicy, Reservation, Resource, Resources,
+        RetryMode, RouterTask, RowKind, RunContext, RunFilter, RunOptions, RunStatus, RunSummary,
+        SplitTasks, StepOutcome, SteppedTask, StreamErrorPolicy, StreamTask, StreamWindow,
+        SubWorkflow, SuspendTask, Task, TaskConfig, Tier, TimerOutcome, TimerTask, WindowPermit,
+        WindowPolicy, WindowSignal, WindowedRateLimiter, Workflow, WorkflowObserver,
     };
 
     #[cfg(feature = "store-redb")]

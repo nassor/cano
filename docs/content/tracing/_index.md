@@ -215,7 +215,11 @@ ERROR ...task_attempt{attempt=4 max_attempts=4}: Task execution failed after all
 <h3 id="workflow-errors"><a href="#workflow-errors" class="anchor-link" aria-hidden="true">#</a>Workflow-level errors</h3>
 <p>The workflow span logs an INFO event when a run starts and when it reaches an exit state. A failed
 run logs no completion event. Its error reaches the caller wrapped in
-<code>CanoError::WithStateContext</code>, which names the state that failed.</p>
+<code>CanoError::WithStateContext</code>, which names the state that failed. Use
+<code>Workflow::with_checkpoint_metadata(key, value)</code> or
+<code>RunOptions::with_metadata(key, value)</code> to propagate correlation keys (such as
+<code>trace_id</code>) into <code>RunContext::metadata()</code> and every appended
+<code>CheckpointRow</code>.</p>
 
 ```text
 INFO workflow_orchestrate: Starting workflow execution initial_state=FetchData

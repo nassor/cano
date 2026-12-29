@@ -16,9 +16,11 @@
 //!   in place. Reconstructing a run is "load every row for this workflow id, in
 //!   sequence order".
 //! - **Pluggable.** Implement [`CheckpointStore`] over any backend (an embedded
-//!   KV store, a database, an HTTP service). The trait is intentionally tiny:
+//!   KV store, a database, an HTTP service). The trait has three required methods:
 //!   [`append`](CheckpointStore::append), [`load_run`](CheckpointStore::load_run),
-//!   [`clear`](CheckpointStore::clear). With the `testing` feature,
+//!   [`clear`](CheckpointStore::clear), plus two optional methods with default
+//!   unsupported errors: [`list_runs`](CheckpointStore::list_runs) and
+//!   [`prune_older_than`](CheckpointStore::prune_older_than). With the `testing` feature,
 //!   `cano::testing::assert_checkpoint_store_contract` checks an implementation against
 //!   the contract below.
 //! - **Built-in backends** are the stores in [`crate::store`], each behind its own feature:
@@ -81,6 +83,8 @@
 //! # }
 //! ```
 
+use std::collections::BTreeMap;
+
 use crate::error::CanoError;
 use cano_macros::checkpoint_store;
 
@@ -105,6 +109,19 @@ pub enum RowKind {
     /// The input delivered by [`Workflow::resume_with`](crate::workflow::Workflow::resume_with),
     /// `serde_json` bytes in `output_blob`.
     ResumeInput,
+    /// A JSON snapshot of a [`DurableBlackboard`](crate::DurableBlackboard),
+    /// written after state mutations and restored on resume.
+    StateSnapshot,
+    /// An absolute Unix epoch millisecond deadline persisted for a `TimerTask`
+    /// so a resumed run sleeps only the remaining time instead of restarting `wait()`.
+    TimerDeadline,
+    /// Marks the start of durable saga rollback for a run. `output_blob` carries
+    /// the original failure message (UTF-8 bytes).
+    CompensationStarted,
+    /// Marks one compensation stack entry as successfully undone during durable rollback.
+    /// `output_blob` optionally carries the 8-byte little-endian sequence of the matching
+    /// [`RowKind::CompensationCompletion`] row.
+    Compensated,
 }
 
 /// One recorded FSM transition.
@@ -129,6 +146,14 @@ pub struct CheckpointRow {
     /// User-declared workflow version stamped at append time. Default `0` for rows
     /// written by a workflow that did not call `Workflow::with_workflow_version`.
     pub workflow_version: u32,
+    /// Unix epoch timestamp in milliseconds when the row was created.
+    /// Defaults to `0` when decoding older rows that predate this field.
+    #[serde(default)]
+    pub created_at_ms: u64,
+    /// Arbitrary string key-value metadata propagated from workflow/run configuration
+    /// (for example trace IDs, tenant IDs, or correlation tags).
+    #[serde(default)]
+    pub metadata: BTreeMap<String, String>,
 }
 
 impl CheckpointRow {
@@ -141,6 +166,8 @@ impl CheckpointRow {
             output_blob: None,
             kind: RowKind::StateEntry,
             workflow_version: 0,
+            created_at_ms: crate::rt::unix_millis_now(),
+            metadata: BTreeMap::new(),
         }
     }
 
@@ -167,10 +194,57 @@ impl CheckpointRow {
     }
 
     /// Mark this row as [`RowKind::Suspended`]: a `SuspendTask` parked the run at this
-    /// state. Builder-style: `CheckpointRow::new(..).suspended()`.
+    /// state with no expiration deadline.
     pub fn suspended(mut self) -> Self {
         self.kind = RowKind::Suspended;
         self
+    }
+
+    /// Mark this row as [`RowKind::Suspended`] with an expiration deadline in Unix epoch
+    /// milliseconds stored in `output_blob`.
+    pub fn suspended_until(mut self, deadline_ms: u64) -> Self {
+        self.kind = RowKind::Suspended;
+        self.output_blob = Some(deadline_ms.to_le_bytes().to_vec());
+        self
+    }
+
+    /// Mark this row as [`RowKind::TimerDeadline`] carrying an absolute Unix epoch
+    /// millisecond deadline in `output_blob`.
+    pub fn with_timer_deadline(mut self, deadline_ms: u64) -> Self {
+        self.kind = RowKind::TimerDeadline;
+        self.output_blob = Some(deadline_ms.to_le_bytes().to_vec());
+        self
+    }
+
+    /// Mark this row as [`RowKind::CompensationStarted`] carrying the original error
+    /// message that triggered saga rollback.
+    pub fn compensation_started(mut self, original_error: impl Into<String>) -> Self {
+        self.kind = RowKind::CompensationStarted;
+        self.output_blob = Some(original_error.into().into_bytes());
+        self
+    }
+
+    /// Mark this row as [`RowKind::Compensated`] for a successfully undone saga entry,
+    /// optionally recording the sequence number of the matching
+    /// [`RowKind::CompensationCompletion`] row.
+    pub fn compensated(mut self, completion_sequence: Option<u64>) -> Self {
+        self.kind = RowKind::Compensated;
+        self.output_blob = completion_sequence.map(|seq| seq.to_le_bytes().to_vec());
+        self
+    }
+
+    /// Decode an 8-byte little-endian Unix epoch millisecond deadline from
+    /// [`RowKind::TimerDeadline`] or [`RowKind::Suspended`] rows.
+    #[must_use]
+    pub fn deadline_ms(&self) -> Option<u64> {
+        match self.kind {
+            RowKind::TimerDeadline | RowKind::Suspended => self
+                .output_blob
+                .as_deref()
+                .and_then(|b| <[u8; 8]>::try_from(b).ok())
+                .map(u64::from_le_bytes),
+            _ => None,
+        }
     }
 
     /// Attach a `SuspendTask` input blob and mark the row as [`RowKind::ResumeInput`].
@@ -181,12 +255,195 @@ impl CheckpointRow {
         self
     }
 
+    /// Attach a [`DurableBlackboard`](crate::DurableBlackboard) JSON snapshot blob
+    /// and mark the row as [`RowKind::StateSnapshot`].
+    pub fn with_state_snapshot(mut self, snapshot_blob: Vec<u8>) -> Self {
+        self.output_blob = Some(snapshot_blob);
+        self.kind = RowKind::StateSnapshot;
+        self
+    }
+
     /// Stamp this row with the workflow's user-declared version. Chained with `new`
     /// (and optionally `with_output` / `with_cursor`) at append time so each row carries
     /// the version of the workflow definition that produced it.
     pub fn with_workflow_version(mut self, version: u32) -> Self {
         self.workflow_version = version;
         self
+    }
+
+    /// Override the row's Unix epoch timestamp in milliseconds.
+    pub fn with_created_at_ms(mut self, created_at_ms: u64) -> Self {
+        self.created_at_ms = created_at_ms;
+        self
+    }
+
+    /// Attach a metadata key-value pair to this row.
+    pub fn with_metadata(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.metadata.insert(key.into(), value.into());
+        self
+    }
+
+    /// Merge all entries from `metadata` into this row's metadata map.
+    pub fn with_metadata_map(mut self, metadata: BTreeMap<String, String>) -> Self {
+        self.metadata.extend(metadata);
+        self
+    }
+}
+
+/// High-level status of a checkpointed workflow run derived from its log rows.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum RunStatus {
+    /// The run has persisted rows and is unfinished (neither suspended nor completed).
+    InProgress,
+    /// The run is parked at a `SuspendTask` waiting for `Workflow::resume_with`.
+    Suspended,
+    /// A resume input has been recorded but `SuspendTask::resume` has not finished.
+    ResumePending,
+    /// The run reached a terminal exit state (classified by `Workflow::inspect_run` / `list_runs`).
+    Completed,
+    /// The run entered saga rollback and has not finished draining.
+    Compensating,
+}
+
+/// Summary metadata for a single checkpointed workflow run.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RunSummary {
+    /// Identifier of the workflow run.
+    pub workflow_id: String,
+    /// Highest recorded sequence number in the run's log.
+    pub last_sequence: u64,
+    /// State label of the highest-sequence row.
+    pub last_state: String,
+    /// Kind of the highest-sequence row.
+    pub last_kind: RowKind,
+    /// Workflow version stamped on the highest-sequence row.
+    pub workflow_version: u32,
+    /// Earliest `created_at_ms` timestamp recorded in the run's log.
+    pub created_at_ms: u64,
+    /// Latest `created_at_ms` timestamp recorded in the run's log.
+    pub updated_at_ms: u64,
+    /// Total number of rows currently stored for this run.
+    pub row_count: usize,
+    /// Derived status of the run.
+    pub status: RunStatus,
+    /// Optional expiration deadline (Unix epoch ms) when parked at a `SuspendTask`.
+    pub suspend_deadline_ms: Option<u64>,
+}
+
+impl RunSummary {
+    /// Compute a [`RunSummary`] from a run's rows. Returns `None` if `rows` is empty.
+    #[must_use]
+    pub fn from_rows(workflow_id: impl Into<String>, rows: &[CheckpointRow]) -> Option<Self> {
+        let first = rows.first()?;
+        let mut last = first;
+        let mut created_at_ms = first.created_at_ms;
+        let mut updated_at_ms = first.created_at_ms;
+        for row in &rows[1..] {
+            if row.sequence >= last.sequence {
+                last = row;
+            }
+            if row.created_at_ms > 0 && (created_at_ms == 0 || row.created_at_ms < created_at_ms) {
+                created_at_ms = row.created_at_ms;
+            }
+            if row.created_at_ms > updated_at_ms {
+                updated_at_ms = row.created_at_ms;
+            }
+        }
+        let status = match last.kind {
+            RowKind::Suspended => RunStatus::Suspended,
+            RowKind::ResumeInput => RunStatus::ResumePending,
+            RowKind::CompensationStarted | RowKind::Compensated => RunStatus::Compensating,
+            _ => RunStatus::InProgress,
+        };
+        let suspend_deadline_ms = if last.kind == RowKind::Suspended {
+            last.deadline_ms()
+        } else {
+            None
+        };
+        Some(Self {
+            workflow_id: workflow_id.into(),
+            last_sequence: last.sequence,
+            last_state: last.state.clone(),
+            last_kind: last.kind,
+            workflow_version: last.workflow_version,
+            created_at_ms,
+            updated_at_ms,
+            row_count: rows.len(),
+            status,
+            suspend_deadline_ms,
+        })
+    }
+}
+
+/// Filter criteria passed to [`CheckpointStore::list_runs`] and
+/// [`Workflow::list_runs`](crate::workflow::Workflow::list_runs).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunFilter {
+    /// Match only runs with this status.
+    pub status: Option<RunStatus>,
+    /// Match only runs whose `workflow_id` starts with this prefix.
+    pub prefix: Option<String>,
+    /// Match only runs whose `updated_at_ms` is strictly less than this cutoff.
+    pub older_than_ms: Option<u64>,
+    /// Maximum number of summaries to return.
+    pub limit: Option<usize>,
+}
+
+impl RunFilter {
+    /// Create an empty filter that matches every run.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Filter to runs with the given [`RunStatus`].
+    #[must_use]
+    pub fn with_status(mut self, status: RunStatus) -> Self {
+        self.status = Some(status);
+        self
+    }
+
+    /// Filter to runs whose `workflow_id` starts with `prefix`.
+    #[must_use]
+    pub fn with_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.prefix = Some(prefix.into());
+        self
+    }
+
+    /// Filter to runs whose `updated_at_ms` is strictly less than `cutoff_ms`.
+    #[must_use]
+    pub fn with_older_than_ms(mut self, cutoff_ms: u64) -> Self {
+        self.older_than_ms = Some(cutoff_ms);
+        self
+    }
+
+    /// Cap the number of returned summaries.
+    #[must_use]
+    pub fn with_limit(mut self, limit: usize) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+
+    /// Whether `summary` satisfies `prefix`, `older_than_ms`, and `status`.
+    #[must_use]
+    pub fn matches(&self, summary: &RunSummary) -> bool {
+        if let Some(prefix) = &self.prefix
+            && !summary.workflow_id.starts_with(prefix)
+        {
+            return false;
+        }
+        if let Some(cutoff) = self.older_than_ms
+            && summary.updated_at_ms >= cutoff
+        {
+            return false;
+        }
+        if let Some(status) = self.status
+            && summary.status != status
+        {
+            return false;
+        }
+        true
     }
 }
 
@@ -225,6 +482,27 @@ pub trait CheckpointStore: Send + Sync + 'static {
 
     /// Remove all rows for `workflow_id`. No-op if the id is unknown.
     async fn clear(&self, workflow_id: &str) -> Result<(), CanoError>;
+
+    /// List summaries of stored runs matching `filter`, ordered by `workflow_id`.
+    ///
+    /// Backends that do not override this method return a `CanoError::CheckpointStore`
+    /// explaining that `list_runs` is unsupported.
+    async fn list_runs(&self, _filter: &RunFilter) -> Result<Vec<RunSummary>, CanoError> {
+        Err(CanoError::checkpoint_store(
+            "list_runs is not implemented by this CheckpointStore",
+        ))
+    }
+
+    /// Delete every stored run whose latest row timestamp is strictly older than
+    /// `cutoff_ms` (Unix epoch milliseconds). Returns the number of pruned runs.
+    ///
+    /// Backends that do not override this method return a `CanoError::CheckpointStore`
+    /// explaining that `prune_older_than` is unsupported.
+    async fn prune_older_than(&self, _cutoff_ms: u64) -> Result<u64, CanoError> {
+        Err(CanoError::checkpoint_store(
+            "prune_older_than is not implemented by this CheckpointStore",
+        ))
+    }
 }
 
 #[cfg(all(test, feature = "runtime-tokio"))]
@@ -393,9 +671,11 @@ mod tests {
     #[test]
     fn with_output_then_with_workflow_version_is_order_independent() {
         let a = CheckpointRow::new(0, "S", "t")
+            .with_created_at_ms(1000)
             .with_output(vec![7])
             .with_workflow_version(5);
         let b = CheckpointRow::new(0, "S", "t")
+            .with_created_at_ms(1000)
             .with_workflow_version(5)
             .with_output(vec![7]);
         assert_eq!(a, b);

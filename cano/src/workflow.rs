@@ -92,12 +92,14 @@ use tracing::{Instrument, Span, info_span};
 mod compensation;
 mod execution;
 mod join;
+mod subworkflow;
 #[cfg(all(test, feature = "runtime-tokio"))]
 pub(crate) mod test_support;
 
 pub use execution::StateEntry;
 use execution::{Entry, SplitBranch, StateSlot};
-pub use join::{JoinConfig, JoinStrategy};
+pub use join::{JoinConfig, JoinStrategy, SplitTasks};
+pub use subworkflow::SubWorkflow;
 
 /// A task that [`Workflow::register`] accepts.
 ///
@@ -219,6 +221,74 @@ where
     }
 }
 
+/// Per-run overrides passed to [`Workflow::orchestrate_with`] or
+/// [`Workflow::resume_from_with`] so a single built and validated `Workflow`
+/// can execute many concurrent runs with isolated state.
+#[must_use]
+#[derive(Default)]
+pub struct RunOptions {
+    pub(crate) workflow_id: Option<Arc<str>>,
+    pub(crate) resources: Option<Resources>,
+    pub(crate) fallback_resources: Option<Resources>,
+    pub(crate) token: Option<CancellationToken>,
+    pub(crate) total_timeout: Option<Duration>,
+    pub(crate) base_lifecycle: Option<bool>,
+    pub(crate) metadata: std::collections::BTreeMap<String, String>,
+}
+
+impl RunOptions {
+    /// Create empty run options (inherits everything from the `Workflow`).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Override the workflow id for this run.
+    pub fn with_workflow_id(mut self, workflow_id: impl Into<Arc<str>>) -> Self {
+        self.workflow_id = Some(workflow_id.into());
+        self
+    }
+
+    /// Attach per-run overlay resources. Lookups check these first and fall back
+    /// to the workflow's shared base resources without cloning them.
+    ///
+    /// When overlay resources are provided, the workflow's base resource lifecycle
+    /// (`setup_all` / `teardown_all`) is skipped by default so shared pools stay
+    /// alive across concurrent runs; call [`Workflow::setup_resources`] /
+    /// [`Workflow::teardown_resources`] at service startup/shutdown, or override
+    /// with [`with_base_lifecycle`](Self::with_base_lifecycle).
+    pub fn with_resources(mut self, resources: Resources) -> Self {
+        self.resources = Some(resources);
+        self
+    }
+
+    /// Attach a cooperative [`CancellationToken`] for this run.
+    pub fn with_token(mut self, token: CancellationToken) -> Self {
+        self.token = Some(token);
+        self
+    }
+
+    /// Override the workflow's total wall-clock timeout for this run.
+    pub fn with_total_timeout(mut self, timeout: Duration) -> Self {
+        self.total_timeout = Some(timeout);
+        self
+    }
+
+    /// Explicitly control whether base workflow resources run `setup` / `teardown`
+    /// around this call. Defaults to `false` when overlay resources are provided
+    /// and `true` otherwise.
+    pub fn with_base_lifecycle(mut self, run: bool) -> Self {
+        self.base_lifecycle = Some(run);
+        self
+    }
+
+    /// Attach a metadata key-value pair for this run (merged on top of
+    /// [`Workflow::with_checkpoint_metadata`]).
+    pub fn with_metadata(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.metadata.insert(key.into(), value.into());
+        self
+    }
+}
+
 /// State machine workflow orchestration with split/join support.
 ///
 /// **Availability:** since `0.1.0` (Split/Join since `0.7.0`) · **wasm-supported**
@@ -238,6 +308,9 @@ where
     /// [`compensation_timeout`](Self::compensation_timeout) (or a sensible default).
     /// `None` by default — workflows without this budget keep their zero-cost behavior.
     pub(crate) total_timeout: Option<Duration>,
+    /// Optional cap on non-exit state dispatches per run (guards against cyclic
+    /// FSM loops). `None` by default — zero overhead when unset.
+    max_transitions: Option<usize>,
     /// Optional bound on the saga compensation drain after a total-timeout trip.
     /// When unset, the engine derives a default from the remaining wall-clock budget.
     pub(crate) compensation_timeout: Option<Duration>,
@@ -272,6 +345,11 @@ where
     /// [`resume_from`](Self::resume_from) replays a run. Defaults to `0`; set via
     /// [`with_workflow_version`](Self::with_workflow_version).
     workflow_version: u32,
+    /// Metadata stamped onto every [`CheckpointRow`] and exposed via [`RunContext::metadata`].
+    checkpoint_metadata: std::collections::BTreeMap<String, String>,
+    /// When `true`, completed runs keep their checkpoint rows instead of clearing them,
+    /// so `inspect_run` / `list_runs` report `RunStatus::Completed`.
+    retain_completed_checkpoints: bool,
     /// Optional tracing span
     #[cfg(feature = "tracing")]
     tracing_span: Option<Span>,
@@ -287,6 +365,7 @@ where
             states: FxHashMap::default(),
             resources: Arc::new(resources),
             total_timeout: None,
+            max_transitions: None,
             compensation_timeout: None,
             exit_states: Vec::new(),
             exit_labels: Vec::new(),
@@ -296,6 +375,8 @@ where
             checkpoint_store: None,
             workflow_id: None,
             workflow_version: 0,
+            checkpoint_metadata: std::collections::BTreeMap::new(),
+            retain_completed_checkpoints: false,
             #[cfg(feature = "tracing")]
             tracing_span: None,
         }
@@ -388,6 +469,22 @@ where
         self
     }
 
+    /// Cap the number of non-exit state dispatches allowed in a single run.
+    ///
+    /// Guards cyclic workflows (or AI agent loops) from running indefinitely.
+    /// When the limit is exceeded, the engine drains the saga compensation stack
+    /// and returns [`CanoError::MaxTransitionsExceeded`] wrapped in
+    /// [`CanoError::WithStateContext`]. On [`resume_from`](Self::resume_from),
+    /// prior persisted `StateEntry` rows count toward the same limit.
+    ///
+    /// `limit` must be greater than `0`; [`validate`](Self::validate) rejects `0`
+    /// with [`CanoError::Configuration`].
+    pub fn with_max_transitions(mut self, limit: usize) -> Self {
+        self.max_transitions = Some(limit);
+        self.validated = OnceLock::new();
+        self
+    }
+
     /// Override the wall-clock budget for the saga compensation drain after a
     /// failure under [`with_total_timeout`](Self::with_total_timeout). Defaults
     /// to `min(total_timeout / 2, 30s)` — half of the user's configured total,
@@ -468,9 +565,12 @@ where
     /// Register multiple tasks that execute in parallel with a join configuration.
     ///
     /// `tasks` accepts any [`IntoIterator`] (a `Vec`, an array, a `(0..n).map(…)` chain,
-    /// etc.); the tasks are collected eagerly at registration time. Every task model's
-    /// macro emits a [`Task`] impl, so stepped, stream and other model tasks run their
-    /// in-memory loops here (no cursor persistence).
+    /// etc.); the tasks are collected eagerly at registration time. To mix different task
+    /// types or task models in one split, pass a [`SplitTasks`] builder (or a collection of
+    /// `Box<dyn Task<TState>>` / `Arc<dyn Task<TState>>`). Every task model's macro except
+    /// `SuspendTask` and `CompensatableTask` emits a [`Task`] impl (and [`SubWorkflow`]
+    /// implements [`Task`]), so stepped, stream and other model tasks run their in-memory
+    /// loops here (no cursor persistence).
     pub fn register_split<T>(
         mut self,
         state: TState,
@@ -678,6 +778,114 @@ where
         self
     }
 
+    /// Attach a metadata key-value pair stamped onto every appended
+    /// [`CheckpointRow`](crate::checkpoint::CheckpointRow) and exposed inside tasks
+    /// via [`RunContext::metadata`](crate::RunContext::metadata).
+    pub fn with_checkpoint_metadata(
+        mut self,
+        key: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Self {
+        self.checkpoint_metadata.insert(key.into(), value.into());
+        self
+    }
+
+    /// Retain checkpoint rows after normal completion instead of clearing them.
+    ///
+    /// When enabled, [`inspect_run`](Self::inspect_run) and [`list_runs`](Self::list_runs)
+    /// report completed runs as [`RunStatus::Completed`](crate::checkpoint::RunStatus::Completed).
+    /// Pair with [`CheckpointStore::prune_older_than`](crate::checkpoint::CheckpointStore::prune_older_than)
+    /// for retention cleanup.
+    pub fn with_retain_completed_checkpoints(mut self, retain: bool) -> Self {
+        self.retain_completed_checkpoints = retain;
+        self
+    }
+
+    /// Inspect the persisted checkpoint summary for `workflow_id`.
+    ///
+    /// Returns `Ok(None)` when no rows exist for `workflow_id`. Runs whose latest
+    /// row is a terminal exit state are reported as [`RunStatus::Completed`].
+    pub async fn inspect_run(
+        &self,
+        workflow_id: &str,
+    ) -> Result<Option<crate::checkpoint::RunSummary>, CanoError> {
+        let store = self.checkpoint_store.as_ref().ok_or_else(|| {
+            CanoError::configuration(
+                "inspect_run requires a checkpoint store (call with_checkpoint_store)",
+            )
+        })?;
+        let mut rows = store.load_run(workflow_id).await.map_err(|e| {
+            CanoError::checkpoint_store(format!("load checkpoint run {workflow_id:?}: {e}"))
+        })?;
+        rows.sort_by_key(|r| r.sequence);
+        let Some(mut summary) = crate::checkpoint::RunSummary::from_rows(workflow_id, &rows) else {
+            return Ok(None);
+        };
+        if !matches!(
+            summary.last_kind,
+            crate::checkpoint::RowKind::Suspended
+                | crate::checkpoint::RowKind::ResumeInput
+                | crate::checkpoint::RowKind::CompensationStarted
+                | crate::checkpoint::RowKind::Compensated
+        ) && self
+            .state_from_label(&summary.last_state)
+            .is_some_and(|s| self.exit_states.contains(&s))
+        {
+            summary.status = crate::checkpoint::RunStatus::Completed;
+        }
+        Ok(Some(summary))
+    }
+
+    /// List summaries of checkpointed runs matching `filter`.
+    ///
+    /// Upgrades runs whose latest row matches one of this workflow's exit states
+    /// to [`RunStatus::Completed`].
+    pub async fn list_runs(
+        &self,
+        filter: &crate::checkpoint::RunFilter,
+    ) -> Result<Vec<crate::checkpoint::RunSummary>, CanoError> {
+        let store = self.checkpoint_store.as_ref().ok_or_else(|| {
+            CanoError::configuration(
+                "list_runs requires a checkpoint store (call with_checkpoint_store)",
+            )
+        })?;
+        let store_filter = if matches!(
+            filter.status,
+            Some(
+                crate::checkpoint::RunStatus::Completed | crate::checkpoint::RunStatus::InProgress
+            )
+        ) {
+            crate::checkpoint::RunFilter {
+                status: None,
+                limit: None,
+                prefix: filter.prefix.clone(),
+                older_than_ms: filter.older_than_ms,
+            }
+        } else {
+            filter.clone()
+        };
+        let mut summaries = store.list_runs(&store_filter).await?;
+        for summary in &mut summaries {
+            if !matches!(
+                summary.last_kind,
+                crate::checkpoint::RowKind::Suspended
+                    | crate::checkpoint::RowKind::ResumeInput
+                    | crate::checkpoint::RowKind::CompensationStarted
+                    | crate::checkpoint::RowKind::Compensated
+            ) && self
+                .state_from_label(&summary.last_state)
+                .is_some_and(|s| self.exit_states.contains(&s))
+            {
+                summary.status = crate::checkpoint::RunStatus::Completed;
+            }
+        }
+        summaries.retain(|s| filter.matches(s));
+        if let Some(limit) = filter.limit {
+            summaries.truncate(limit);
+        }
+        Ok(summaries)
+    }
+
     /// Set a tracing span for this workflow (requires "tracing" feature)
     #[cfg(feature = "tracing")]
     pub fn with_tracing_span(mut self, span: Span) -> Self {
@@ -757,6 +965,11 @@ where
     /// assert!(workflow.validate().is_ok());
     /// ```
     pub fn validate(&self) -> Result<(), CanoError> {
+        if self.max_transitions == Some(0) {
+            return Err(CanoError::configuration(
+                "max_transitions must be greater than 0",
+            ));
+        }
         if self.states.is_empty() {
             return Err(CanoError::configuration(
                 "Workflow has no registered state handlers",
@@ -855,6 +1068,167 @@ where
             )));
         }
         Ok(())
+    }
+
+    /// Explicitly run `setup` on the workflow's base resources.
+    ///
+    /// Use at startup when sharing one `Workflow` across concurrent
+    /// [`orchestrate_with`](Self::orchestrate_with) calls carrying per-run overlay
+    /// resources.
+    pub async fn setup_resources(&self) -> Result<(), CanoError> {
+        self.resources.setup_all().await
+    }
+
+    /// Explicitly run `teardown` on the workflow's base resources in reverse order.
+    pub async fn teardown_resources(&self) -> Result<(), CanoError> {
+        self.resources.teardown_all_result().await
+    }
+
+    /// Drive the workflow FSM from `initial_state` using per-run [`RunOptions`].
+    ///
+    /// Lets services build and validate a single `Workflow` (wrapped in `Arc`) once
+    /// at startup and execute concurrent isolated runs with distinct `Blackboard`s,
+    /// `workflow_id`s, cancellation tokens, or timeouts.
+    pub async fn orchestrate_with(
+        &self,
+        initial_state: TState,
+        options: RunOptions,
+    ) -> Result<TState, CanoError> {
+        let RunOptions {
+            workflow_id,
+            resources: overlay,
+            fallback_resources,
+            token,
+            total_timeout,
+            base_lifecycle,
+            metadata,
+        } = options;
+        let run_base = base_lifecycle.unwrap_or(overlay.is_none());
+        let wf_id = workflow_id.or_else(|| self.workflow_id.clone());
+        let timeout_override = total_timeout;
+
+        #[cfg(feature = "tracing")]
+        let workflow_span = self.tracing_span.clone().unwrap_or_else(|| {
+            if tracing::enabled!(tracing::Level::INFO) {
+                info_span!("workflow_orchestrate", workflow_id = wf_id.as_deref())
+            } else {
+                tracing::Span::none()
+            }
+        });
+
+        let run = async move {
+            self.validate_cached()?;
+            self.validate_initial_state(&initial_state)?;
+
+            let with_meta = |base: &Resources| {
+                if metadata.is_empty() {
+                    None
+                } else {
+                    Some(base.with_run_context(Arc::new(
+                        crate::resource::RunContext::with_metadata(
+                            None,
+                            None,
+                            None,
+                            metadata.clone(),
+                        ),
+                    )))
+                }
+            };
+
+            match (overlay, fallback_resources) {
+                (Some(per_run), _) => {
+                    let effective = Resources::overlay(&self.resources, per_run);
+                    if run_base {
+                        self.resources.setup_all().await?;
+                    }
+                    let setup_res = effective.setup_all().await;
+                    let result = match setup_res {
+                        Ok(()) => {
+                            let meta_view = with_meta(&effective);
+                            let run_res = meta_view.as_ref().unwrap_or(&effective);
+                            let r = self
+                                .run_workflow_with_opts(
+                                    run_res,
+                                    initial_state,
+                                    wf_id,
+                                    token.as_ref(),
+                                    timeout_override,
+                                )
+                                .await;
+                            let td = effective.teardown_all_result().await;
+                            match (r, td) {
+                                (Err(e), _) | (Ok(_), Err(e)) => Err(e),
+                                (Ok(s), Ok(())) => Ok(s),
+                            }
+                        }
+                        Err(e) => Err(e),
+                    };
+                    if run_base {
+                        let base_td = self.resources.teardown_all_result().await;
+                        match (result, base_td) {
+                            (Err(e), _) | (Ok(_), Err(e)) => Err(e),
+                            (Ok(s), Ok(())) => Ok(s),
+                        }
+                    } else {
+                        result
+                    }
+                }
+                (None, Some(fallback)) => {
+                    let effective = Resources::with_fallback(&self.resources, fallback);
+                    let meta_view = with_meta(&effective);
+                    let run_res = meta_view.as_ref().unwrap_or(&effective);
+                    if run_base {
+                        self.with_lifecycle(|| {
+                            self.run_workflow_with_opts(
+                                run_res,
+                                initial_state,
+                                wf_id,
+                                token.as_ref(),
+                                timeout_override,
+                            )
+                        })
+                        .await
+                    } else {
+                        self.run_workflow_with_opts(
+                            run_res,
+                            initial_state,
+                            wf_id,
+                            token.as_ref(),
+                            timeout_override,
+                        )
+                        .await
+                    }
+                }
+                (None, None) => {
+                    let meta_view = with_meta(&self.resources);
+                    let run_res = meta_view.as_ref().unwrap_or(&self.resources);
+                    if run_base {
+                        self.with_lifecycle(|| {
+                            self.run_workflow_with_opts(
+                                run_res,
+                                initial_state,
+                                wf_id,
+                                token.as_ref(),
+                                timeout_override,
+                            )
+                        })
+                        .await
+                    } else {
+                        self.run_workflow_with_opts(
+                            run_res,
+                            initial_state,
+                            wf_id,
+                            token.as_ref(),
+                            timeout_override,
+                        )
+                        .await
+                    }
+                }
+            }
+        };
+        #[cfg(feature = "tracing")]
+        let run = run.instrument(workflow_span);
+        run.await
     }
 
     /// Drive the workflow FSM from `initial_state` until an exit state is reached.
@@ -1004,6 +1378,8 @@ where
                         last.kind,
                         crate::checkpoint::RowKind::Suspended
                             | crate::checkpoint::RowKind::ResumeInput
+                            | crate::checkpoint::RowKind::CompensationStarted
+                            | crate::checkpoint::RowKind::Compensated
                     )
                     && self
                         .state_from_label(&last.state)
@@ -1022,6 +1398,117 @@ where
             return run.instrument(span).await;
         }
         run.await
+    }
+
+    /// Like [`run_once`](Self::run_once), applying per-run [`RunOptions`] overlays
+    /// without repeating base resource `setup`/`teardown` (owned by the scheduler).
+    #[cfg(feature = "scheduler")]
+    pub(crate) async fn run_once_with(
+        &self,
+        initial_state: TState,
+        fallback_workflow_id: &str,
+        token: Option<&CancellationToken>,
+        options: RunOptions,
+    ) -> Result<TState, CanoError> {
+        let RunOptions {
+            workflow_id: wf_id_override,
+            resources: overlay,
+            fallback_resources: _,
+            token: opt_token,
+            total_timeout,
+            metadata,
+            ..
+        } = options;
+        let effective_token = opt_token.as_ref().or(token);
+        if overlay.is_none()
+            && total_timeout.is_none()
+            && wf_id_override.is_none()
+            && metadata.is_empty()
+        {
+            return self
+                .run_once(initial_state, fallback_workflow_id, effective_token)
+                .await;
+        }
+        self.validate_cached()?;
+        self.validate_initial_state(&initial_state)?;
+        let wf_id = wf_id_override
+            .or_else(|| self.workflow_id.clone())
+            .or_else(|| {
+                self.checkpoint_store
+                    .as_ref()
+                    .map(|_| Arc::from(fallback_workflow_id))
+            });
+        let has_overlay = overlay.is_some();
+        let effective = match overlay {
+            Some(per_run) => {
+                let eff = Resources::overlay(&self.resources, per_run);
+                eff.setup_all().await?;
+                Some(eff)
+            }
+            None => None,
+        };
+        let base = effective.as_ref().unwrap_or(&self.resources);
+        let meta_view = (!metadata.is_empty()).then(|| {
+            base.with_run_context(Arc::new(crate::resource::RunContext::with_metadata(
+                None,
+                None,
+                None,
+                metadata.clone(),
+            )))
+        });
+        let run_res = meta_view.as_ref().unwrap_or(base);
+        let outcome = async {
+            if let (Some(store), Some(id)) = (self.checkpoint_store.as_ref(), wf_id.as_ref()) {
+                let mut rows = store.load_run(id).await.map_err(|e| {
+                    CanoError::checkpoint_store(format!("load checkpoint run {id:?}: {e}"))
+                })?;
+                rows.sort_by_key(|r| r.sequence);
+                if let Some(last) = rows.last() {
+                    let is_completed_exit = last.workflow_version == self.workflow_version
+                        && !matches!(
+                            last.kind,
+                            crate::checkpoint::RowKind::Suspended
+                                | crate::checkpoint::RowKind::ResumeInput
+                                | crate::checkpoint::RowKind::CompensationStarted
+                                | crate::checkpoint::RowKind::Compensated
+                        )
+                        && self
+                            .state_from_label(&last.state)
+                            .is_some_and(|s| self.exit_states.contains(&s));
+                    if is_completed_exit {
+                        store.clear(id).await?;
+                    } else {
+                        return self
+                            .resume_scheduled_from_rows_with(
+                                run_res,
+                                Arc::clone(id),
+                                rows,
+                                effective_token,
+                                total_timeout,
+                            )
+                            .await;
+                    }
+                }
+            }
+            self.run_workflow_with_opts(
+                run_res,
+                initial_state,
+                wf_id,
+                effective_token,
+                total_timeout,
+            )
+            .await
+        }
+        .await;
+        if has_overlay && let Some(eff) = effective {
+            let td = eff.teardown_all_result().await;
+            match (outcome, td) {
+                (Err(e), _) | (Ok(_), Err(e)) => Err(e),
+                (Ok(s), Ok(())) => Ok(s),
+            }
+        } else {
+            outcome
+        }
     }
 
     /// `validate()`, computed once and cached: the workflow shape is immutable post-build.
@@ -1048,24 +1535,44 @@ where
         workflow_id: Option<Arc<str>>,
         token: Option<&CancellationToken>,
     ) -> Result<TState, CanoError> {
+        self.run_workflow_with_opts(&self.resources, initial_state, workflow_id, token, None)
+            .await
+    }
+
+    async fn run_workflow_with_opts(
+        &self,
+        resources: &Resources,
+        initial_state: TState,
+        workflow_id: Option<Arc<str>>,
+        token: Option<&CancellationToken>,
+        total_timeout_override: Option<Duration>,
+    ) -> Result<TState, CanoError> {
         #[cfg(feature = "metrics")]
         let _active = crate::metrics::WorkflowActiveGuard::new();
+        let effective_timeout = total_timeout_override.or(self.total_timeout);
         let started: Option<std::time::Instant> =
-            if cfg!(feature = "metrics") || self.total_timeout.is_some() {
+            if cfg!(feature = "metrics") || effective_timeout.is_some() {
                 Some(std::time::Instant::now())
             } else {
                 None
             };
-        let total_budget = started.and_then(|s| self.resolve_total_budget(s));
+        let total_budget = started.and_then(|s| {
+            total_timeout_override
+                .map(|d| (s, d))
+                .or_else(|| self.resolve_total_budget(s))
+        });
         let result = self
             .execute_workflow_from(
+                resources,
                 initial_state,
                 0,
                 workflow_id,
                 Vec::new(),
                 std::collections::HashMap::new(),
+                std::collections::HashMap::new(),
                 None,
                 Vec::new(),
+                0,
                 total_budget,
                 token,
             )
@@ -1127,6 +1634,7 @@ where
             states: self.states.clone(),
             resources: Arc::clone(&self.resources),
             total_timeout: self.total_timeout,
+            max_transitions: self.max_transitions,
             compensation_timeout: self.compensation_timeout,
             exit_states: self.exit_states.clone(),
             exit_labels: self.exit_labels.clone(),
@@ -1136,6 +1644,8 @@ where
             checkpoint_store: self.checkpoint_store.clone(),
             workflow_id: self.workflow_id.clone(),
             workflow_version: self.workflow_version,
+            checkpoint_metadata: self.checkpoint_metadata.clone(),
+            retain_completed_checkpoints: self.retain_completed_checkpoints,
             #[cfg(feature = "tracing")]
             tracing_span: self.tracing_span.clone(),
         }
@@ -1151,6 +1661,7 @@ where
             .field("states", &format!("{} states", self.states.len()))
             .field("exit_states", &self.exit_states)
             .field("total_timeout", &self.total_timeout)
+            .field("max_transitions", &self.max_transitions)
             .field("compensation_timeout", &self.compensation_timeout)
             .field("workflow_id", &self.workflow_id)
             .field("workflow_version", &self.workflow_version)

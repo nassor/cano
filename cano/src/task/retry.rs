@@ -198,6 +198,9 @@ impl Default for RetryMode {
     }
 }
 
+/// Shared predicate deciding whether a failed attempt should be retried.
+pub type RetryPredicate = Arc<dyn Fn(&CanoError) -> bool + Send + Sync>;
+
 /// Task configuration for retry behavior and parameters
 ///
 /// **Availability:** since `0.1.4` (`attempt_timeout` since `0.10.3`) · **wasm-supported**
@@ -205,7 +208,7 @@ impl Default for RetryMode {
 /// This struct provides configuration for task execution behavior,
 /// including retry logic and custom parameters.
 #[must_use]
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct TaskConfig {
     /// Retry strategy for failed executions
     pub retry_mode: RetryMode,
@@ -221,6 +224,29 @@ pub struct TaskConfig {
     /// retry slot. Share one breaker across multiple tasks to make a trip from
     /// any caller protect every caller.
     pub circuit_breaker: Option<CircuitBreaker>,
+    /// Optional predicate deciding whether a failure should be retried.
+    ///
+    /// When set, returning `false` stops the retry loop immediately with the
+    /// raw error (no retry sleep, no [`CanoError::RetryExhausted`] wrapper).
+    /// Errors marked with [`CanoError::permanent`] always short-circuit before
+    /// this predicate is consulted.
+    pub retry_if: Option<RetryPredicate>,
+    /// Whether to sleep for [`CanoError::RateLimited::retry_after`] instead of
+    /// the retry mode's computed delay when retrying a rate-limited error.
+    /// Defaults to `true`.
+    pub respect_retry_after: bool,
+}
+
+impl Default for TaskConfig {
+    fn default() -> Self {
+        Self {
+            retry_mode: RetryMode::None,
+            attempt_timeout: None,
+            circuit_breaker: None,
+            retry_if: None,
+            respect_retry_after: true,
+        }
+    }
 }
 
 impl TaskConfig {
@@ -295,6 +321,27 @@ impl TaskConfig {
         self.circuit_breaker = Some(breaker);
         self
     }
+
+    /// Retry only errors for which `predicate` returns `true`.
+    ///
+    /// Returning `false` stops the retry loop immediately and returns the raw
+    /// error without sleeping or wrapping it in [`CanoError::RetryExhausted`].
+    /// [`CanoError::Permanent`] errors always stop immediately before `predicate`
+    /// is called.
+    pub fn with_retry_if<F>(mut self, predicate: F) -> Self
+    where
+        F: Fn(&CanoError) -> bool + Send + Sync + 'static,
+    {
+        self.retry_if = Some(Arc::new(predicate));
+        self
+    }
+
+    /// Control whether retries sleep for [`CanoError::RateLimited::retry_after`]
+    /// instead of the configured backoff delay. Enabled (`true`) by default.
+    pub fn with_respect_retry_after(mut self, respect: bool) -> Self {
+        self.respect_retry_after = respect;
+        self
+    }
 }
 
 /// The workflow's observers plus the name of the task being retried, notified of
@@ -303,18 +350,21 @@ impl TaskConfig {
 pub(crate) struct ObserverCtx<'a> {
     pub(crate) observers: &'a [Arc<dyn WorkflowObserver>],
     pub(crate) task_name: &'a str,
+    pub(crate) attempt_counter: Option<&'a std::sync::atomic::AtomicU32>,
 }
 
 impl<'a> ObserverCtx<'a> {
-    /// `None` when there is nobody to notify, so the retry loop skips the fan-out.
+    /// `None` when there is neither an observer to notify nor an attempt counter to update.
     #[inline]
-    pub(crate) fn new(
+    pub(crate) fn from_parts(
         observers: &'a [Arc<dyn WorkflowObserver>],
         task_name: &'a str,
+        attempt_counter: Option<&'a std::sync::atomic::AtomicU32>,
     ) -> Option<Self> {
-        (!observers.is_empty()).then_some(Self {
+        (!observers.is_empty() || attempt_counter.is_some()).then_some(Self {
             observers,
             task_name,
+            attempt_counter,
         })
     }
 }
@@ -324,6 +374,8 @@ impl<'a> ObserverCtx<'a> {
 /// Generic rather than an `Option` argument so the public [`run_with_retries`]
 /// passes `()`, which compiles away: the retry future carries no observer state.
 pub(crate) trait RetryHooks {
+    /// Called immediately before each attempt with its 1-based attempt number.
+    fn on_attempt(&self, _attempt: u32) {}
     /// A failed attempt is about to be retried; `failed_attempts` counts it.
     fn on_retry(&self, failed_attempts: u32);
     /// The circuit breaker refused the call.
@@ -340,15 +392,27 @@ impl RetryHooks for () {
 /// Fans out through the workflow's `notify_observers`, so an observer panic is
 /// isolated like everywhere else.
 impl RetryHooks for Option<&ObserverCtx<'_>> {
+    #[inline]
+    fn on_attempt(&self, attempt: u32) {
+        if let Some(ctx) = self
+            && let Some(counter) = ctx.attempt_counter
+        {
+            counter.store(attempt, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
     fn on_retry(&self, failed_attempts: u32) {
-        if let Some(ctx) = self {
+        if let Some(ctx) = self
+            && !ctx.observers.is_empty()
+        {
             crate::workflow::notify_observers(ctx.observers, |o| {
                 o.on_retry(ctx.task_name, failed_attempts)
             });
         }
     }
     fn on_circuit_open(&self) {
-        if let Some(ctx) = self {
+        if let Some(ctx) = self
+            && !ctx.observers.is_empty()
+        {
             crate::workflow::notify_observers(ctx.observers, |o| o.on_circuit_open(ctx.task_name));
         }
     }
@@ -368,8 +432,11 @@ pub(crate) enum RetryStep<T> {
     /// The attempt was refused before it ran (an open circuit breaker): report it
     /// through the loop's `on_rejected` hook and return this error.
     Rejected(CanoError),
-    /// The attempt failed retryably — back off (per `RetryMode`) and run again.
-    Retry(CanoError),
+    /// The attempt failed retryably — back off (per `delay_override` or `RetryMode`) and run again.
+    Retry {
+        error: CanoError,
+        delay_override: Option<Duration>,
+    },
 }
 
 /// Drive a retry loop shared by `run_with_retries` and the batch task's per-item
@@ -404,7 +471,10 @@ where
                 on_rejected();
                 return Err(e);
             }
-            RetryStep::Retry(e) => {
+            RetryStep::Retry {
+                error: e,
+                delay_override,
+            } => {
                 attempt += 1;
                 if attempt >= max_attempts {
                     return Err(e);
@@ -412,7 +482,8 @@ where
                 on_retry(u32::try_from(attempt).unwrap_or(u32::MAX));
                 // `delay_for_attempt` takes the 0-based index of the attempt
                 // that just failed — `attempt - 1` after the increment above.
-                if let Some(delay) = retry_mode.delay_for_attempt(attempt - 1)
+                let delay = delay_override.or_else(|| retry_mode.delay_for_attempt(attempt - 1));
+                if let Some(delay) = delay
                     && !delay.is_zero()
                 {
                     crate::rt::sleep(delay).await;
@@ -471,6 +542,7 @@ where
     );
 
     let breaker = config.circuit_breaker.as_ref();
+    obs.on_attempt(1);
     let attempt_future = async move {
         #[cfg(feature = "tracing")]
         debug!(attempt = 1usize, "Executing task attempt");
@@ -569,6 +641,7 @@ where
             "Starting task execution with retry logic"
         );
         let attempt_future = async move {
+            obs.on_attempt(1);
             #[cfg(feature = "tracing")]
             debug!(attempt = 1usize, "Executing task attempt");
             let outcome = run_fn().await;
@@ -617,6 +690,7 @@ where
             // closure cannot move non-Copy captures out). `breaker` is a Copy
             // `Option<&Arc<_>>`, captured directly by the async block.
             let run_fn = &run_fn;
+            obs.on_attempt(u32::try_from(attempt + 1).unwrap_or(u32::MAX));
             let attempt_future = async move {
                 #[cfg(feature = "tracing")]
                 debug!(attempt = attempt + 1, "Executing task attempt");
@@ -663,6 +737,18 @@ where
                         RetryStep::Done(Ok(result))
                     }
                     Err(e) => {
+                        if e.is_permanent()
+                            || config.retry_if.as_ref().is_some_and(|pred| !pred(&e))
+                        {
+                            #[cfg(feature = "tracing")]
+                            warn!(
+                                error = %e,
+                                attempt = attempt + 1,
+                                "Non-retryable error; stopping retry loop immediately"
+                            );
+                            return RetryStep::Done(Err(e));
+                        }
+
                         // `attempt` is 0-based, so the 1-based count of attempts made
                         // so far (including this failure) is `attempt + 1`.
                         let attempts_made = attempt + 1;
@@ -695,14 +781,24 @@ where
                                 )
                             }));
                         }
+                        let delay_override = if config.respect_retry_after {
+                            e.retry_after()
+                        } else {
+                            None
+                        };
                         #[cfg(feature = "tracing")]
-                        if let Some(delay) = config.retry_mode.delay_for_attempt(attempt) {
+                        if let Some(delay) =
+                            delay_override.or_else(|| config.retry_mode.delay_for_attempt(attempt))
+                        {
                             debug!(delay_ms = delay.as_millis(), "Waiting before retry");
                         }
                         // Guard zero delays (a legitimately configured zero base delay,
                         // possibly collapsed by jitter) so the loop doesn't re-register a
                         // timer for nothing — `run_retry_loop` applies that guard.
-                        RetryStep::Retry(e)
+                        RetryStep::Retry {
+                            error: e,
+                            delay_override,
+                        }
                     }
                 }
             };
@@ -1648,5 +1744,107 @@ mod metrics_tests {
             ),
             None
         );
+    }
+}
+
+#[cfg(all(test, feature = "runtime-tokio"))]
+mod error_classification_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn permanent_error_stops_immediately_without_retry_exhausted() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let config = TaskConfig::new().with_fixed_retry(5, Duration::from_millis(10));
+
+        let err = run_with_retries::<(), _, _>(&config, || {
+            let calls_ref = Arc::clone(&calls_ref);
+            async move {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                Err(CanoError::permanent(CanoError::task_execution(
+                    "invalid payload",
+                )))
+            }
+        })
+        .await
+        .unwrap_err();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(err.is_permanent());
+        assert_eq!(err.category(), "task_execution");
+        assert!(!matches!(err, CanoError::RetryExhausted { .. }));
+    }
+
+    #[tokio::test]
+    async fn retry_if_retries_matching_and_stops_on_non_matching() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let config = TaskConfig::new()
+            .with_fixed_retry(5, Duration::from_millis(1))
+            .with_retry_if(|err| err.message().contains("transient"));
+
+        let err = run_with_retries::<(), _, _>(&config, || {
+            let calls_ref = Arc::clone(&calls_ref);
+            async move {
+                let n = calls_ref.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Err(CanoError::task_execution("transient timeout"))
+                } else {
+                    Err(CanoError::task_execution("400 bad request"))
+                }
+            }
+        })
+        .await
+        .unwrap_err();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(err.message(), "400 bad request");
+        assert!(!matches!(err, CanoError::RetryExhausted { .. }));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn respect_retry_after_overrides_backoff_delay() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let start = tokio::time::Instant::now();
+        let config = TaskConfig::new().with_fixed_retry(1, Duration::from_secs(10));
+
+        let res = run_with_retries::<u8, _, _>(&config, || {
+            let calls_ref = Arc::clone(&calls_ref);
+            async move {
+                if calls_ref.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err(CanoError::rate_limited("api", Duration::from_millis(50)))
+                } else {
+                    Ok(42)
+                }
+            }
+        })
+        .await;
+
+        assert_eq!(res.unwrap(), 42);
+        assert_eq!(start.elapsed(), Duration::from_millis(50));
+
+        // When disabled, uses configured fixed backoff delay (10s).
+        calls.store(0, Ordering::SeqCst);
+        let start = tokio::time::Instant::now();
+        let config_ignore = TaskConfig::new()
+            .with_fixed_retry(1, Duration::from_secs(10))
+            .with_respect_retry_after(false);
+        let res = run_with_retries::<u8, _, _>(&config_ignore, || {
+            let calls_ref = Arc::clone(&calls_ref);
+            async move {
+                if calls_ref.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err(CanoError::rate_limited("api", Duration::from_millis(50)))
+                } else {
+                    Ok(7)
+                }
+            }
+        })
+        .await;
+
+        assert_eq!(res.unwrap(), 7);
+        assert_eq!(start.elapsed(), Duration::from_secs(10));
     }
 }
