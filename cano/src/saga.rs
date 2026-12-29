@@ -109,6 +109,15 @@ where
         TaskConfig::new()
     }
 
+    /// Retry / timeout / circuit configuration for [`compensate`](Self::compensate).
+    /// Defaults to [`TaskConfig::new()`]: one attempt, no retries.
+    ///
+    /// When `attempt_timeout` is unset here, the drain falls back to
+    /// [`config`](Self::config)'s `attempt_timeout`.
+    fn compensate_config(&self) -> TaskConfig {
+        TaskConfig::new()
+    }
+
     /// Stable identifier for this task: the compensation-stack key, and what shows up in
     /// observer events. Defaults to [`std::any::type_name`] of the implementing type.
     fn name(&self) -> Cow<'static, str> {
@@ -165,6 +174,9 @@ pub(crate) struct CompensationEntry {
     pub task_id: Arc<str>,
     /// The serialized output, replayed into [`CompensatableTask::compensate`].
     pub output_blob: Vec<u8>,
+    /// Sequence number of the persisted [`RowKind::CompensationCompletion`] row when a
+    /// checkpoint store is attached, used to match [`RowKind::Compensated`] markers on resume.
+    pub completion_sequence: Option<u64>,
 }
 
 /// Object-safe, type-erased view of a [`CompensatableTask`].
@@ -180,6 +192,8 @@ where
 {
     /// The forward task's retry / timeout configuration.
     fn config(&self) -> TaskConfig;
+    /// The compensation action's retry / timeout configuration.
+    fn compensate_config(&self) -> TaskConfig;
     /// Run the forward action; on success return the next state and the
     /// `serde_json`-serialized output.
     fn run<'a>(&'a self, res: &'a Resources) -> ForwardRunFuture<'a, TState>;
@@ -283,6 +297,10 @@ where
 {
     fn config(&self) -> TaskConfig {
         self.0.config()
+    }
+
+    fn compensate_config(&self) -> TaskConfig {
+        self.0.compensate_config()
     }
 
     fn run<'a>(&'a self, res: &'a Resources) -> ForwardRunFuture<'a, TState> {

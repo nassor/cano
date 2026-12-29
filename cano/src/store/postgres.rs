@@ -402,6 +402,7 @@ impl PostgresStore {
             let status = match last_kind {
                 RowKind::Suspended => RunStatus::Suspended,
                 RowKind::ResumeInput => RunStatus::ResumePending,
+                RowKind::CompensationStarted | RowKind::Compensated => RunStatus::Compensating,
                 _ => RunStatus::InProgress,
             };
             let summary = RunSummary {
@@ -1173,6 +1174,8 @@ fn kind_to_db(kind: RowKind) -> i16 {
         RowKind::ResumeInput => 4,
         RowKind::StateSnapshot => 5,
         RowKind::TimerDeadline => 6,
+        RowKind::CompensationStarted => 7,
+        RowKind::Compensated => 8,
     }
 }
 
@@ -1185,6 +1188,8 @@ fn kind_from_db(kind: i16) -> Option<RowKind> {
         4 => RowKind::ResumeInput,
         5 => RowKind::StateSnapshot,
         6 => RowKind::TimerDeadline,
+        7 => RowKind::CompensationStarted,
+        8 => RowKind::Compensated,
         _ => return None,
     })
 }
@@ -1365,6 +1370,10 @@ mod tests {
             RowKind::StepCursor,
             RowKind::Suspended,
             RowKind::ResumeInput,
+            RowKind::StateSnapshot,
+            RowKind::TimerDeadline,
+            RowKind::CompensationStarted,
+            RowKind::Compensated,
         ] {
             assert_eq!(kind_from_db(kind_to_db(kind)), Some(kind));
         }

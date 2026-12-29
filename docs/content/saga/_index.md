@@ -91,13 +91,20 @@ when they do not read resources.
 </p>
 
 <p>
-<code>config()</code> and <code>name()</code> have the same defaults as <code>Task</code>:
+<code>config()</code>, <code>compensate_config()</code>, and <code>name()</code> default to
 <code>TaskConfig::new()</code> (one attempt, no retries) and the type name. Override
 <code>config()</code> to add a retry or timeout policy for the forward run, for example
-<code>TaskConfig::new().with_exponential_retry(3)</code>. Override <code>name()</code> to give the task
-a stable id. The name is the compensation-stack key, so two compensatable states that share a name make
-<code>validate()</code> return a configuration error; override <code>name()</code> on one of them.
-<code>Output</code> can be <code>()</code> when a task needs no data to undo itself.
+<code>TaskConfig::new().with_exponential_retry(3)</code>. Override <code>compensate_config()</code>
+to opt into retries or a separate timeout for <code>compensate</code>; if its
+<code>attempt_timeout</code> is unset, it inherits <code>config().attempt_timeout</code>. Override
+<code>name()</code> to give the task a stable id. The name is the compensation-stack key, so two
+compensatable states that share a name make <code>validate()</code> return a configuration error;
+override <code>name()</code> on one of them. <code>Output</code> can be <code>()</code> when a
+task needs no data to undo itself. With a checkpoint store attached, the drain appends
+<code>RowKind::CompensationStarted</code> before starting rollback and
+<code>RowKind::Compensated</code> after each clean compensation, so <code>resume_from</code>
+finishes only the remaining uncompensated entries and <code>RunSummary</code> reports
+<code>RunStatus::Compensating</code> while rollback is unfinished.
 </p>
 
 <div class="callout callout-warning">

@@ -12,7 +12,7 @@ const MODEL: Model = Model {
     attr: "saga::task",
     trait_ident: "CompensatableTask",
     required: &["run", "compensate"],
-    optional: &["config", "name"],
+    optional: &["config", "compensate_config", "name"],
     assoc: &["Output"],
     res_first: &[("run", 1), ("compensate", 2)],
     infer_assoc,

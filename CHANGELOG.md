@@ -4,6 +4,11 @@
 
 ### Added
 
+- Opt-in `CompensatableTask::compensate_config` (defaults to `TaskConfig::new()` with no retries,
+  inheriting `config().attempt_timeout` when unset) and durable saga rollback resume via
+  `RowKind::CompensationStarted` (index `7`) and `RowKind::Compensated` (index `8`), allowing
+  `resume_from` to finish only uncompensated entries without re-running forward tasks and
+  reporting `RunStatus::Compensating` in `RunSummary`.
 - Durable wall-clock `TimerTask` recovery via `RowKind::TimerDeadline` (index `6`) and
   `TimerOutcome::UntilUnixMillis` (`until_utc` with `scheduler`), plus `SuspendTask::deadline`,
   `SuspendTask::on_timeout`, `CheckpointRow::suspended_until`, `CheckpointRow::deadline_ms`,

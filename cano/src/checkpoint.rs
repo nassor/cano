@@ -111,6 +111,13 @@ pub enum RowKind {
     /// An absolute Unix epoch millisecond deadline persisted for a `TimerTask`
     /// so a resumed run sleeps only the remaining time instead of restarting `wait()`.
     TimerDeadline,
+    /// Marks the start of durable saga rollback for a run. `output_blob` carries
+    /// the original failure message (UTF-8 bytes).
+    CompensationStarted,
+    /// Marks one compensation stack entry as successfully undone during durable rollback.
+    /// `output_blob` optionally carries the 8-byte little-endian sequence of the matching
+    /// [`RowKind::CompensationCompletion`] row.
+    Compensated,
 }
 
 /// One recorded FSM transition.
@@ -197,6 +204,23 @@ impl CheckpointRow {
     pub fn with_timer_deadline(mut self, deadline_ms: u64) -> Self {
         self.kind = RowKind::TimerDeadline;
         self.output_blob = Some(deadline_ms.to_le_bytes().to_vec());
+        self
+    }
+
+    /// Mark this row as [`RowKind::CompensationStarted`] carrying the original error
+    /// message that triggered saga rollback.
+    pub fn compensation_started(mut self, original_error: impl Into<String>) -> Self {
+        self.kind = RowKind::CompensationStarted;
+        self.output_blob = Some(original_error.into().into_bytes());
+        self
+    }
+
+    /// Mark this row as [`RowKind::Compensated`] for a successfully undone saga entry,
+    /// optionally recording the sequence number of the matching
+    /// [`RowKind::CompensationCompletion`] row.
+    pub fn compensated(mut self, completion_sequence: Option<u64>) -> Self {
+        self.kind = RowKind::Compensated;
+        self.output_blob = completion_sequence.map(|seq| seq.to_le_bytes().to_vec());
         self
     }
 
@@ -308,6 +332,7 @@ impl RunSummary {
         let status = match last.kind {
             RowKind::Suspended => RunStatus::Suspended,
             RowKind::ResumeInput => RunStatus::ResumePending,
+            RowKind::CompensationStarted | RowKind::Compensated => RunStatus::Compensating,
             _ => RunStatus::InProgress,
         };
         let suspend_deadline_ms = if last.kind == RowKind::Suspended {

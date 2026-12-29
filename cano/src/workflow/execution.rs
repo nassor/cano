@@ -460,6 +460,7 @@ where
                         transitions_so_far.as_slice(),
                         CanoError::cancelled(),
                         total_budget,
+                        Some(sequence),
                     )
                     .await;
             }
@@ -551,6 +552,7 @@ where
                             transitions_so_far.as_slice(),
                             err,
                             total_budget,
+                            Some(sequence),
                         )
                         .await;
                 };
@@ -571,6 +573,7 @@ where
                             transitions_so_far.as_slice(),
                             err,
                             total_budget,
+                            Some(sequence),
                         )
                         .await;
                 }
@@ -598,6 +601,7 @@ where
                         transitions_so_far.as_slice(),
                         err,
                         total_budget,
+                        Some(sequence),
                     )
                     .await;
             };
@@ -615,6 +619,7 @@ where
                         transitions_so_far.as_slice(),
                         err,
                         total_budget,
+                        Some(sequence),
                     )
                     .await;
             }
@@ -727,9 +732,11 @@ where
                         Ok((next_state, output_blob)) => {
                             // Persist a completion row carrying the output so a resumed
                             // run rehydrates this compensation entry.
+                            let mut completion_sequence = None;
                             if self.checkpoint_store.is_some()
                                 && let Some(wf_id) = workflow_id.as_deref()
                             {
+                                let comp_seq = sequence;
                                 let label = state_label.as_deref().unwrap_or_default();
                                 let row = CheckpointRow::new(sequence, label, &**name)
                                     .with_output(output_blob.clone())
@@ -746,6 +753,7 @@ where
                                     compensation_stack.push(CompensationEntry {
                                         task_id: Arc::clone(name),
                                         output_blob,
+                                        completion_sequence: None,
                                     });
                                     return self
                                         .wrap_and_drain(
@@ -756,13 +764,16 @@ where
                                             transitions_so_far.as_slice(),
                                             err,
                                             total_budget,
+                                            Some(sequence),
                                         )
                                         .await;
                                 }
+                                completion_sequence = Some(comp_seq);
                             }
                             compensation_stack.push(CompensationEntry {
                                 task_id: Arc::clone(name),
                                 output_blob,
+                                completion_sequence,
                             });
                             Ok(next_state)
                         }
@@ -1007,6 +1018,7 @@ where
                                 transitions_so_far.as_slice(),
                                 err,
                                 total_budget,
+                                Some(sequence),
                             )
                             .await;
                     }
@@ -1033,6 +1045,7 @@ where
                             transitions_so_far.as_slice(),
                             e,
                             total_budget,
+                            Some(sequence),
                         )
                         .await;
                 }
@@ -1162,6 +1175,7 @@ where
         transitions_so_far: &[TState],
         err: CanoError,
         total_budget: Option<(std::time::Instant, std::time::Duration)>,
+        rollback_seq: Option<u64>,
     ) -> Result<TState, CanoError> {
         // Format the transition path into `Vec<String>` here so the FSM loop
         // can keep its tracker as `Vec<TState>` and skip per-iteration String
@@ -1174,6 +1188,7 @@ where
             .iter()
             .map(|s| format!("{s:?}"))
             .collect();
+        let state_label = format!("{current_state:?}");
         // Derive the attempt count from the error itself. Pre-dispatch failures
         // (missing id/handler, checkpoint-append) are first-attempt by
         // construction (`attempts_from_error` returns 1 for them); the
@@ -1182,8 +1197,8 @@ where
         // `with_state_context` ignores this for already-wrapped or
         // `CompensationFailed` errors, so it only takes effect on a fresh wrap.
         let attempt = Self::attempts_from_error(&err);
-        let wrapped =
-            CanoError::with_state_context(format!("{current_state:?}"), attempt, path, err);
+        let wrapped = CanoError::with_state_context(state_label.clone(), attempt, path, err);
+        let rollback_log = rollback_seq.map(|seq| (seq, state_label.as_str(), false));
         match total_budget {
             Some((_, limit)) => {
                 let comp_budget = resolve_compensation_deadline(limit, self.compensation_timeout);
@@ -1194,12 +1209,20 @@ where
                     compensation_stack,
                     wrapped,
                     Some(comp_deadline),
+                    rollback_log,
                 )
                 .await
             }
             None => {
-                self.run_compensations(resources, workflow_id, compensation_stack, wrapped)
-                    .await
+                self.run_compensations_bounded(
+                    resources,
+                    workflow_id,
+                    compensation_stack,
+                    wrapped,
+                    None,
+                    rollback_log,
+                )
+                .await
             }
         }
     }
@@ -3360,6 +3383,7 @@ mod wrap_and_drain_tests {
                 &[TestState::Start],
                 CanoError::task_execution("boom"),
                 None,
+                None,
             )
             .await
             .expect_err("empty stack with err returns err");
@@ -3398,6 +3422,7 @@ mod wrap_and_drain_tests {
                 &[TestState::Start],
                 CanoError::task_execution("boom-bounded"),
                 total_budget,
+                None,
             )
             .await
             .expect_err("empty stack returns the wrapped err");
@@ -3425,6 +3450,7 @@ mod wrap_and_drain_tests {
                 &TestState::Start,
                 &[TestState::Start],
                 already,
+                None,
                 None,
             )
             .await
@@ -3458,6 +3484,7 @@ mod wrap_and_drain_tests {
                 &TestState::Start,
                 &[TestState::Start],
                 envelope,
+                None,
                 None,
             )
             .await
@@ -3494,6 +3521,7 @@ mod wrap_and_drain_tests {
         let stack = vec![CompensationEntry {
             task_id: Arc::from("UnknownTask"),
             output_blob: b"forty-two".to_vec(),
+            completion_sequence: None,
         }];
         let err = w
             .wrap_and_drain(
@@ -3503,6 +3531,7 @@ mod wrap_and_drain_tests {
                 &TestState::Start,
                 &[TestState::Start],
                 CanoError::task_execution("trigger"),
+                None,
                 None,
             )
             .await
