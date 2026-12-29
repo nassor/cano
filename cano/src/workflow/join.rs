@@ -9,6 +9,93 @@
 
 use std::time::Duration;
 
+use crate::task::Task;
+
+/// Builder for a heterogeneous list of parallel branches passed to
+/// [`Workflow::register_split`](crate::workflow::Workflow::register_split).
+///
+/// Accepts different concrete [`Task`] types (including `PollTask`, `TimerTask`,
+/// `BatchTask`, `RouterTask`, `SteppedTask`, and `StreamTask` via their companion
+/// `Task` impls) without needing a manual enum wrapper. Each branch preserves its
+/// own [`Task::config`] and [`Task::name`].
+///
+/// # Example
+///
+/// ```rust,ignore
+/// let branches = SplitTasks::new()
+///     .with(FetchProfile)
+///     .with(FetchCreditScore)
+///     .with(PollFraudSignals);
+/// let wf = Workflow::new(res)
+///     .register_split(State::Fanout, branches, JoinConfig::new(JoinStrategy::All, State::Join))
+///     .add_exit_state(State::Done);
+/// ```
+pub struct SplitTasks<TState>(Vec<Box<dyn Task<TState>>>)
+where
+    TState: Clone + std::fmt::Debug + Send + Sync + 'static;
+
+impl<TState> Default for SplitTasks<TState>
+where
+    TState: Clone + std::fmt::Debug + Send + Sync + 'static,
+{
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<TState> SplitTasks<TState>
+where
+    TState: Clone + std::fmt::Debug + Send + Sync + 'static,
+{
+    /// Create an empty heterogeneous split task list.
+    #[must_use]
+    pub fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    /// Append a task branch and return `self` for chaining.
+    #[must_use]
+    pub fn with<T>(mut self, task: T) -> Self
+    where
+        T: Task<TState> + 'static,
+    {
+        self.0.push(Box::new(task));
+        self
+    }
+
+    /// Append a task branch in place.
+    pub fn push<T>(&mut self, task: T)
+    where
+        T: Task<TState> + 'static,
+    {
+        self.0.push(Box::new(task));
+    }
+
+    /// Number of branches currently added.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether no branches have been added yet.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl<TState> IntoIterator for SplitTasks<TState>
+where
+    TState: Clone + std::fmt::Debug + Send + Sync + 'static,
+{
+    type Item = Box<dyn Task<TState>>;
+    type IntoIter = std::vec::IntoIter<Box<dyn Task<TState>>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
 /// Strategy for joining parallel tasks
 ///
 /// **Availability:** since `0.7.0` · **wasm-supported**

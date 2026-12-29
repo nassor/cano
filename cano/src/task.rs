@@ -199,6 +199,64 @@ where
     async fn run(&self, res: &Resources) -> Result<TState, CanoError>;
 }
 
+impl<TState> Task<TState> for Box<dyn Task<TState>>
+where
+    TState: Clone + fmt::Debug + Send + Sync + 'static,
+{
+    fn config(&self) -> TaskConfig {
+        (**self).config()
+    }
+
+    fn name(&self) -> Cow<'static, str> {
+        (**self).name()
+    }
+
+    fn run<'life0: 'async_trait, 'life1: 'async_trait, 'async_trait>(
+        &'life0 self,
+        res: &'life1 Resources,
+    ) -> ::core::pin::Pin<
+        ::std::boxed::Box<
+            dyn ::core::future::Future<Output = Result<TState, CanoError>>
+                + ::core::marker::Send
+                + 'async_trait,
+        >,
+    >
+    where
+        Self: Sync + 'async_trait,
+    {
+        (**self).run(res)
+    }
+}
+
+impl<TState> Task<TState> for std::sync::Arc<dyn Task<TState>>
+where
+    TState: Clone + fmt::Debug + Send + Sync + 'static,
+{
+    fn config(&self) -> TaskConfig {
+        (**self).config()
+    }
+
+    fn name(&self) -> Cow<'static, str> {
+        (**self).name()
+    }
+
+    fn run<'life0: 'async_trait, 'life1: 'async_trait, 'async_trait>(
+        &'life0 self,
+        res: &'life1 Resources,
+    ) -> ::core::pin::Pin<
+        ::std::boxed::Box<
+            dyn ::core::future::Future<Output = Result<TState, CanoError>>
+                + ::core::marker::Send
+                + 'async_trait,
+        >,
+    >
+    where
+        Self: Sync + 'async_trait,
+    {
+        (**self).run(res)
+    }
+}
+
 #[cfg(all(test, feature = "runtime-tokio"))]
 mod tests {
     use super::*;

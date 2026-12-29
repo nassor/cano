@@ -347,7 +347,7 @@ pub use store::PostgresStore;
 #[cfg(feature = "store-redb")]
 pub use store::RedbStore;
 pub use task::{RetryMode, Task, TaskConfig};
-pub use workflow::{JoinConfig, JoinStrategy, Workflow};
+pub use workflow::{JoinConfig, JoinStrategy, SplitTasks, Workflow};
 
 #[cfg(feature = "tracing")]
 pub use observer::TracingObserver;
@@ -431,9 +431,9 @@ pub mod prelude {
         CompensatableTask, HealthStatus, JoinConfig, JoinStrategy, Meter, MeterStatus, MultiPermit,
         MultiRateLimiter, PollErrorPolicy, PollOutcome, PollTask, RateLimiter, RateLimiterPermit,
         RateLimiterPolicy, Reservation, Resource, Resources, RetryMode, RouterTask, RowKind,
-        StepOutcome, SteppedTask, StreamErrorPolicy, StreamTask, StreamWindow, SuspendTask, Task,
-        TaskConfig, Tier, TimerOutcome, TimerTask, WindowPermit, WindowPolicy, WindowSignal,
-        WindowedRateLimiter, Workflow, WorkflowObserver,
+        SplitTasks, StepOutcome, SteppedTask, StreamErrorPolicy, StreamTask, StreamWindow,
+        SuspendTask, Task, TaskConfig, Tier, TimerOutcome, TimerTask, WindowPermit, WindowPolicy,
+        WindowSignal, WindowedRateLimiter, Workflow, WorkflowObserver,
     };
 
     #[cfg(feature = "store-redb")]

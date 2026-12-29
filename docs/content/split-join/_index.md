@@ -34,7 +34,9 @@ hedged requests against an SLA. An optional bulkhead caps how many of the tasks 
 <h2 id="split-join"><a href="#split-join" class="anchor-link" aria-hidden="true">#</a>Splitting a state</h2>
 <p>
 <code>register_split(state, tasks, join_config)</code> takes the place of <code>register()</code> for a
-state. <code>tasks</code> is any iterator of one task type, such as a <code>Vec</code> or a mapped range.
+state. <code>tasks</code> is any iterator of one task type, such as a <code>Vec</code>, a mapped range,
+or a <code>SplitTasks</code> builder mixing different task types (<code>Box&lt;dyn Task&lt;S&gt;&gt;</code>
+and <code>Arc&lt;dyn Task&lt;S&gt;&gt;</code> also implement <code>Task&lt;S&gt;</code>).
 Each task keeps its own <code>config()</code>, so retries and attempt timeouts apply per task. A task's
 returned state is discarded: the workflow always continues at the join state.
 </p>

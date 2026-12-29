@@ -97,7 +97,7 @@ pub(crate) mod test_support;
 
 pub use execution::StateEntry;
 use execution::{Entry, SplitBranch, StateSlot};
-pub use join::{JoinConfig, JoinStrategy};
+pub use join::{JoinConfig, JoinStrategy, SplitTasks};
 
 /// A task that [`Workflow::register`] accepts.
 ///

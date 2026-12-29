@@ -4,6 +4,8 @@
 
 ### Added
 
+- `SplitTasks` builder and `Task<TState>` impls for `Box<dyn Task<TState>>` and
+  `Arc<dyn Task<TState>>` so `Workflow::register_split` accepts heterogeneous branches.
 - `Workflow::with_max_transitions` and `CanoError::MaxTransitionsExceeded` to guard against
   runaway FSM loops (counting prior `StateEntry` rows on resume and draining sagas on trip).
 - `CanoError::Permanent(Box<CanoError>)`, `CanoError::permanent`, `CanoError::is_permanent`, and

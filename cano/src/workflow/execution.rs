@@ -4314,3 +4314,123 @@ mod max_transitions_tests {
         assert!(undone.load(Ordering::SeqCst), "saga must drain on trip");
     }
 }
+
+#[cfg(all(test, feature = "runtime-tokio"))]
+mod heterogeneous_split_tests {
+    use crate::error::CanoError;
+    use crate::resource::Resources;
+    use crate::task::{Task, TaskConfig};
+    use crate::testing::RecordingObserver;
+    use crate::workflow::test_support::TestState;
+    use crate::workflow::{JoinConfig, JoinStrategy, SplitTasks, Workflow};
+    use std::borrow::Cow;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    struct AlphaTask(Arc<AtomicBool>);
+    #[crate::task]
+    impl Task<TestState> for AlphaTask {
+        fn name(&self) -> Cow<'static, str> {
+            "alpha".into()
+        }
+        async fn run(&self) -> Result<TestState, CanoError> {
+            self.0.store(true, Ordering::SeqCst);
+            Ok(TestState::Complete)
+        }
+    }
+
+    struct FlakyBetaTask(Arc<AtomicUsize>);
+    #[crate::task]
+    impl Task<TestState> for FlakyBetaTask {
+        fn name(&self) -> Cow<'static, str> {
+            "beta".into()
+        }
+        fn config(&self) -> TaskConfig {
+            TaskConfig::new().with_fixed_retry(1, Duration::from_millis(1))
+        }
+        async fn run(&self) -> Result<TestState, CanoError> {
+            if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                Err(CanoError::task_execution("transient"))
+            } else {
+                Ok(TestState::Complete)
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn split_tasks_runs_mixed_task_types_preserving_config_and_names() {
+        let alpha_ran = Arc::new(AtomicBool::new(false));
+        let beta_calls = Arc::new(AtomicUsize::new(0));
+        let observer = Arc::new(RecordingObserver::new());
+
+        let branches = SplitTasks::new()
+            .with(AlphaTask(Arc::clone(&alpha_ran)))
+            .with(FlakyBetaTask(Arc::clone(&beta_calls)));
+        assert_eq!(branches.len(), 2);
+        assert!(!branches.is_empty());
+
+        let wf = Workflow::new(Resources::new())
+            .with_observer(observer.clone())
+            .register_split(
+                TestState::Start,
+                branches,
+                JoinConfig::new(JoinStrategy::All, TestState::Complete),
+            )
+            .add_exit_state(TestState::Complete);
+
+        assert_eq!(
+            wf.orchestrate(TestState::Start).await.unwrap(),
+            TestState::Complete
+        );
+        assert!(alpha_ran.load(Ordering::SeqCst));
+        assert_eq!(beta_calls.load(Ordering::SeqCst), 2);
+        let events = observer.events();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            crate::testing::RecordedEvent::TaskSucceeded { state } if state == "alpha[0]"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            crate::testing::RecordedEvent::TaskSucceeded { state } if state == "beta[1]"
+        )));
+    }
+
+    #[tokio::test]
+    async fn box_and_arc_dyn_task_work_in_register_split() {
+        let a = Arc::new(AtomicBool::new(false));
+        let b = Arc::new(AtomicUsize::new(1));
+        let tasks: Vec<Box<dyn Task<TestState>>> = vec![
+            Box::new(AlphaTask(Arc::clone(&a))),
+            Box::new(FlakyBetaTask(Arc::clone(&b))),
+        ];
+        let wf = Workflow::bare()
+            .register_split(
+                TestState::Start,
+                tasks,
+                JoinConfig::new(JoinStrategy::All, TestState::Complete),
+            )
+            .add_exit_state(TestState::Complete);
+        assert_eq!(
+            wf.orchestrate(TestState::Start).await.unwrap(),
+            TestState::Complete
+        );
+        assert!(a.load(Ordering::SeqCst));
+        assert_eq!(b.load(Ordering::SeqCst), 2);
+
+        let a2 = Arc::new(AtomicBool::new(false));
+        let arc_tasks: Vec<Arc<dyn Task<TestState>>> = vec![Arc::new(AlphaTask(Arc::clone(&a2)))];
+        let wf2 = Workflow::bare()
+            .register_split(
+                TestState::Start,
+                arc_tasks,
+                JoinConfig::new(JoinStrategy::All, TestState::Complete),
+            )
+            .add_exit_state(TestState::Complete);
+        assert_eq!(
+            wf2.orchestrate(TestState::Start).await.unwrap(),
+            TestState::Complete
+        );
+        assert!(a2.load(Ordering::SeqCst));
+    }
+}
