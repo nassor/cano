@@ -339,7 +339,7 @@ pub use task::suspend::SuspendTask;
 pub use task::timer::{TimerOutcome, TimerTask};
 pub use tokio_util::sync::CancellationToken;
 
-pub use blackboard::Blackboard;
+pub use blackboard::{Blackboard, DurableBlackboard};
 #[cfg(feature = "store-nats")]
 pub use store::NatsStore;
 #[cfg(feature = "store-postgres")]
@@ -428,13 +428,13 @@ pub mod prelude {
     pub use crate::{
         BatchTask, Blackboard, CancellationToken, CanoError, CanoResult, CheckpointRow,
         CheckpointStore, CircuitBreaker, CircuitPermit, CircuitPolicy, CircuitState, CloseReason,
-        CompensatableTask, HealthStatus, JoinConfig, JoinStrategy, Meter, MeterStatus, MultiPermit,
-        MultiRateLimiter, PollErrorPolicy, PollOutcome, PollTask, RateLimiter, RateLimiterPermit,
-        RateLimiterPolicy, Reservation, Resource, Resources, RetryMode, RouterTask, RowKind,
-        RunContext, RunFilter, RunOptions, RunStatus, RunSummary, SplitTasks, StepOutcome,
-        SteppedTask, StreamErrorPolicy, StreamTask, StreamWindow, SuspendTask, Task, TaskConfig,
-        Tier, TimerOutcome, TimerTask, WindowPermit, WindowPolicy, WindowSignal,
-        WindowedRateLimiter, Workflow, WorkflowObserver,
+        CompensatableTask, DurableBlackboard, HealthStatus, JoinConfig, JoinStrategy, Meter,
+        MeterStatus, MultiPermit, MultiRateLimiter, PollErrorPolicy, PollOutcome, PollTask,
+        RateLimiter, RateLimiterPermit, RateLimiterPolicy, Reservation, Resource, Resources,
+        RetryMode, RouterTask, RowKind, RunContext, RunFilter, RunOptions, RunStatus, RunSummary,
+        SplitTasks, StepOutcome, SteppedTask, StreamErrorPolicy, StreamTask, StreamWindow,
+        SuspendTask, Task, TaskConfig, Tier, TimerOutcome, TimerTask, WindowPermit, WindowPolicy,
+        WindowSignal, WindowedRateLimiter, Workflow, WorkflowObserver,
     };
 
     #[cfg(feature = "store-redb")]

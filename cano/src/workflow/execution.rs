@@ -846,26 +846,37 @@ where
                             {
                                 Err(e) => Err(e),
                                 Ok(()) => {
-                                    // Park: record the `Suspended` row and return the state.
-                                    // The log and the compensation stack are kept (its
-                                    // entries are already persisted and are rehydrated on
-                                    // resume).
+                                    // Park: snapshot dirty DurableBlackboard BEFORE
+                                    // writing `Suspended` so the last row stays `Suspended`.
                                     let appended = match workflow_id.as_deref() {
                                         Some(wf_id) => {
-                                            let row = CheckpointRow::new(
-                                                sequence,
-                                                state_label.as_deref().unwrap_or_default(),
-                                                &**name,
-                                            )
-                                            .suspended()
-                                            .with_workflow_version(self.workflow_version);
-                                            self.append_row(
-                                                wf_id,
-                                                &mut sequence,
-                                                row,
-                                                "suspend checkpoint",
-                                            )
-                                            .await
+                                            if let Err(e) = self
+                                                .checkpoint_durable_blackboard(
+                                                    &run_resources,
+                                                    wf_id,
+                                                    &mut sequence,
+                                                    state_label.as_deref().unwrap_or_default(),
+                                                    name,
+                                                )
+                                                .await
+                                            {
+                                                Err(e)
+                                            } else {
+                                                let row = CheckpointRow::new(
+                                                    sequence,
+                                                    state_label.as_deref().unwrap_or_default(),
+                                                    &**name,
+                                                )
+                                                .suspended()
+                                                .with_workflow_version(self.workflow_version);
+                                                self.append_row(
+                                                    wf_id,
+                                                    &mut sequence,
+                                                    row,
+                                                    "suspend checkpoint",
+                                                )
+                                                .await
+                                            }
                                         }
                                         None => Err(CanoError::checkpoint_store(
                                             "checkpointing requires a workflow id (call with_workflow_id)",
@@ -916,7 +927,33 @@ where
             }
 
             current_state = match step {
-                Ok(s) => s,
+                Ok(s) => {
+                    if self.checkpoint_store.is_some()
+                        && let Some(wf_id) = workflow_id.as_deref()
+                        && let Err(err) = self
+                            .checkpoint_durable_blackboard(
+                                &run_resources,
+                                wf_id,
+                                &mut sequence,
+                                state_label.as_deref().unwrap_or_default(),
+                                entry.task_id(),
+                            )
+                            .await
+                    {
+                        return self
+                            .wrap_and_drain(
+                                &run_resources,
+                                workflow_id.as_deref(),
+                                compensation_stack,
+                                &current_state,
+                                transitions_so_far.as_slice(),
+                                err,
+                                total_budget,
+                            )
+                            .await;
+                    }
+                    s
+                }
                 Err(e) => {
                     // `on_cancelled` for a mid-task cancel already fired inside
                     // `dispatch_with_budget` (the between-state case fires in the
@@ -1171,6 +1208,29 @@ where
             Err(e) => notify_observers(&self.observers, |o| o.on_task_failure(task_name, e)),
         }
         outcome
+    }
+
+    /// Append a [`RowKind::StateSnapshot`] row when a [`DurableBlackboard`] is
+    /// registered in `resources` and was mutated since the last snapshot.
+    pub(super) async fn checkpoint_durable_blackboard(
+        &self,
+        resources: &Resources,
+        workflow_id: &str,
+        sequence: &mut u64,
+        state_label: &str,
+        task_name: &str,
+    ) -> Result<(), CanoError> {
+        let Ok(board) = resources.get::<crate::blackboard::DurableBlackboard>() else {
+            return Ok(());
+        };
+        let Some(bytes) = board.take_dirty_snapshot()? else {
+            return Ok(());
+        };
+        let row = CheckpointRow::new(*sequence, state_label, task_name)
+            .with_state_snapshot(bytes)
+            .with_workflow_version(self.workflow_version);
+        self.append_row(workflow_id, sequence, row, "state snapshot")
+            .await
     }
 
     /// Append `row` to the checkpoint log, then fire `on_checkpoint` and advance
@@ -4768,5 +4828,120 @@ mod run_discovery_tests {
             .unwrap();
         assert_eq!(completed.len(), 1);
         assert_eq!(completed[0].workflow_id, "done");
+    }
+}
+
+#[cfg(all(test, feature = "runtime-tokio"))]
+mod durable_blackboard_tests {
+    use crate::blackboard::DurableBlackboard;
+    use crate::checkpoint::{CheckpointStore, RowKind};
+    use crate::error::CanoError;
+    use crate::resource::Resources;
+    use crate::task::Task;
+    use crate::testing::InMemoryCheckpointStore;
+    use crate::workflow::Workflow;
+    use crate::workflow::test_support::TestState;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct WriteStep;
+    #[crate::task]
+    impl Task<TestState> for WriteStep {
+        async fn run(&self, res: &Resources) -> Result<TestState, CanoError> {
+            res.get::<DurableBlackboard>()?.put("order_id", &"ord-99")?;
+            res.get::<DurableBlackboard>()?.put("total", &125u32)?;
+            Ok(TestState::Process)
+        }
+    }
+
+    struct CrashOnceThenRead(Arc<AtomicBool>);
+    #[crate::task]
+    impl Task<TestState> for CrashOnceThenRead {
+        async fn run(&self, res: &Resources) -> Result<TestState, CanoError> {
+            if !self.0.swap(true, Ordering::SeqCst) {
+                return Err(CanoError::task_execution("simulated crash"));
+            }
+            let board = res.get::<DurableBlackboard>()?;
+            assert_eq!(board.get::<String>("order_id")?, "ord-99");
+            assert_eq!(board.get::<u32>("total")?, 125);
+            Ok(TestState::Complete)
+        }
+    }
+
+    #[tokio::test]
+    async fn durable_blackboard_survives_crash_and_resume() {
+        let store = Arc::new(InMemoryCheckpointStore::new());
+        let flag = Arc::new(AtomicBool::new(false));
+        let wf1 = Workflow::new(Resources::new().insert(DurableBlackboard::new()))
+            .register(TestState::Start, WriteStep)
+            .register(TestState::Process, CrashOnceThenRead(Arc::clone(&flag)))
+            .add_exit_state(TestState::Complete)
+            .with_checkpoint_store(store.clone())
+            .with_workflow_id("db-run");
+
+        assert!(wf1.orchestrate(TestState::Start).await.is_err());
+        assert!(
+            store
+                .load_run("db-run")
+                .await
+                .unwrap()
+                .iter()
+                .any(|r| r.kind == RowKind::StateSnapshot)
+        );
+
+        // Resume with a brand-new empty DurableBlackboard.
+        let wf2 = Workflow::new(Resources::new().insert(DurableBlackboard::new()))
+            .register(TestState::Start, WriteStep)
+            .register(TestState::Process, CrashOnceThenRead(flag))
+            .add_exit_state(TestState::Complete)
+            .with_checkpoint_store(store);
+        assert_eq!(
+            wf2.resume_from("db-run").await.unwrap(),
+            TestState::Complete
+        );
+    }
+
+    #[tokio::test]
+    async fn durable_blackboard_survives_suspend_and_resume_with() {
+        struct Gate;
+        #[crate::task::suspend]
+        impl crate::task::suspend::SuspendTask<TestState> for Gate {
+            type Input = bool;
+            async fn suspend(&self, res: &Resources) -> Result<(), CanoError> {
+                res.get::<DurableBlackboard>()?
+                    .put("note", &"before-park")?;
+                Ok(())
+            }
+            async fn resume(&self, res: &Resources, ok: bool) -> Result<TestState, CanoError> {
+                assert!(ok);
+                assert_eq!(
+                    res.get::<DurableBlackboard>()?.get::<String>("note")?,
+                    "before-park"
+                );
+                Ok(TestState::Complete)
+            }
+        }
+
+        let store = Arc::new(InMemoryCheckpointStore::new());
+        let wf1 = Workflow::new(Resources::new().insert(DurableBlackboard::new()))
+            .register(TestState::Start, Gate)
+            .add_exit_state(TestState::Complete)
+            .with_checkpoint_store(store.clone())
+            .with_workflow_id("db-susp");
+        assert_eq!(
+            wf1.orchestrate(TestState::Start).await.unwrap(),
+            TestState::Start
+        );
+        let rows = store.load_run("db-susp").await.unwrap();
+        assert_eq!(rows.last().unwrap().kind, RowKind::Suspended);
+
+        let wf2 = Workflow::new(Resources::new().insert(DurableBlackboard::new()))
+            .register(TestState::Start, Gate)
+            .add_exit_state(TestState::Complete)
+            .with_checkpoint_store(store);
+        assert_eq!(
+            wf2.resume_with("db-susp", &true).await.unwrap(),
+            TestState::Complete
+        );
     }
 }

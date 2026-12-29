@@ -71,6 +71,7 @@ pub(super) struct RehydratedRun<TState> {
     pub(super) resume_cursors: HashMap<String, Vec<u8>>,
     pub(super) prior_transitions: Vec<TState>,
     pub(super) prior_transition_count: usize,
+    pub(super) latest_state_snapshot: Option<Vec<u8>>,
 }
 
 impl<TState> RehydratedRun<TState>
@@ -109,6 +110,7 @@ where
         let mut state_entries: Vec<(u64, &str)> = Vec::new();
         let mut resume_state_entry_cutoff: Option<u64> = None;
         let mut active_state: Option<&str> = None;
+        let mut latest_state_snapshot: Option<Vec<u8>> = None;
 
         for r in rows {
             #[cfg(feature = "tracing")]
@@ -160,6 +162,11 @@ where
                         resume_cursors.insert(r.state.clone(), blob.clone());
                     }
                 }
+                RowKind::StateSnapshot => {
+                    if let Some(blob) = r.output_blob.as_ref() {
+                        latest_state_snapshot = Some(blob.clone());
+                    }
+                }
                 RowKind::Suspended | RowKind::ResumeInput => {}
             }
         }
@@ -208,6 +215,7 @@ where
             resume_cursors,
             prior_transitions: prior_transitions.into(),
             prior_transition_count,
+            latest_state_snapshot,
         }
     }
 }
@@ -934,6 +942,7 @@ where
             resume_cursors,
             prior_transitions,
             prior_transition_count,
+            latest_state_snapshot,
         } = RehydratedRun::<TState>::from_rows(
             &rows,
             &resume_label,
@@ -943,6 +952,12 @@ where
             &workflow_id,
             |label| label_index.get(label).cloned(),
         );
+
+        if let Some(snapshot) = latest_state_snapshot
+            && let Ok(board) = resources.get::<crate::blackboard::DurableBlackboard>()
+        {
+            board.restore_snapshot(&snapshot)?;
+        }
 
         #[cfg(feature = "tracing")]
         info!(workflow_id = %workflow_id, resume_state = ?resume_state, last_sequence = last.sequence, compensation_entries = compensation_stack.len(), cursor_states = resume_cursors.len(), "Resuming workflow from checkpoint");

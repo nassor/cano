@@ -105,6 +105,9 @@ pub enum RowKind {
     /// The input delivered by [`Workflow::resume_with`](crate::workflow::Workflow::resume_with),
     /// `serde_json` bytes in `output_blob`.
     ResumeInput,
+    /// A JSON snapshot of a [`DurableBlackboard`](crate::DurableBlackboard),
+    /// written after state mutations and restored on resume.
+    StateSnapshot,
 }
 
 /// One recorded FSM transition.
@@ -183,6 +186,14 @@ impl CheckpointRow {
     pub fn with_resume_input(mut self, input_blob: Vec<u8>) -> Self {
         self.output_blob = Some(input_blob);
         self.kind = RowKind::ResumeInput;
+        self
+    }
+
+    /// Attach a [`DurableBlackboard`](crate::DurableBlackboard) JSON snapshot blob
+    /// and mark the row as [`RowKind::StateSnapshot`].
+    pub fn with_state_snapshot(mut self, snapshot_blob: Vec<u8>) -> Self {
+        self.output_blob = Some(snapshot_blob);
+        self.kind = RowKind::StateSnapshot;
         self
     }
 

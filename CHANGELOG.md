@@ -4,6 +4,9 @@
 
 ### Added
 
+- `DurableBlackboard` (`cano::blackboard::DurableBlackboard`, re-exported at root and prelude) and
+  `RowKind::StateSnapshot` (index `5`) for automatic JSON checkpointing and restore of run state
+  across crashes and `SuspendTask` pauses.
 - **Breaking:** `CheckpointRow` now includes `created_at_ms: u64` (stamped automatically by
   `CheckpointRow::new` via Unix epoch milliseconds; override with `with_created_at_ms`). Added
   `RunStatus`, `RunSummary`, `RunFilter`, optional `CheckpointStore::list_runs` (implemented in

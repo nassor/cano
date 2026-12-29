@@ -15,7 +15,10 @@ template = "section.html"
 <p>
 The blackboard is the shared scratch space between workflow stages. Tasks write values as they run and read the values
 produced upstream. <code>Blackboard</code> is an <code>Arc&lt;RwLock&lt;HashMap&gt;&gt;</code>
-that is safe to clone and share across async tasks. A custom variant is a typed <code>Resource</code> read by its concrete type.
+that is safe to clone and share across async tasks. For state that must survive crashes or
+<code>SuspendTask</code> pauses, use <code>DurableBlackboard</code>, which snapshots JSON mutations
+into <code>RowKind::StateSnapshot</code> checkpoint rows and restores them on resume. A custom
+variant is a typed <code>Resource</code> read by its concrete type.
 </p>
 
 <p>

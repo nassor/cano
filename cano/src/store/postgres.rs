@@ -1162,6 +1162,7 @@ fn kind_to_db(kind: RowKind) -> i16 {
         RowKind::StepCursor => 2,
         RowKind::Suspended => 3,
         RowKind::ResumeInput => 4,
+        RowKind::StateSnapshot => 5,
     }
 }
 
@@ -1172,6 +1173,7 @@ fn kind_from_db(kind: i16) -> Option<RowKind> {
         2 => RowKind::StepCursor,
         3 => RowKind::Suspended,
         4 => RowKind::ResumeInput,
+        5 => RowKind::StateSnapshot,
         _ => return None,
     })
 }

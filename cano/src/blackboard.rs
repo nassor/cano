@@ -74,11 +74,13 @@
 //! Handle missing keys gracefully with sensible defaults. Use patterns like
 //! `board.get("key").unwrap_or_default()` for robust pipeline behavior.
 
+pub mod durable;
 pub mod error;
 pub mod memory;
 
 /// Type alias for blackboard operation results
 pub type BlackboardResult<TState> = Result<TState, error::BlackboardError>;
 
+pub use durable::DurableBlackboard;
 pub use error::BlackboardError;
 pub use memory::Blackboard;
