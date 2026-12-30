@@ -167,7 +167,6 @@ pub const DEFAULT_OPERATION_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Clone)]
 pub struct NatsStore {
     client: async_nats::Client,
-    #[cfg(feature = "scheduler")]
     jetstream: async_nats::jetstream::Context,
     kv: kv::Store,
     #[cfg(feature = "scheduler")]
@@ -325,6 +324,44 @@ impl NatsStore {
                 Some(failure) => Err(failure),
             },
         }
+    }
+
+    /// Fetch the authoritative server timestamp (Unix epoch milliseconds) from
+    /// `STREAM.INFO.<stream>` on the JetStream stream leader.
+    async fn server_now_ms_once(
+        &self,
+        stream_name: &str,
+        op: &str,
+        make_error: fn(String) -> CanoError,
+    ) -> Result<u64, Failure> {
+        #[derive(serde::Deserialize)]
+        struct StreamInfoTime {
+            #[serde(default)]
+            ts: Option<String>,
+            #[serde(default)]
+            error: Option<async_nats::jetstream::Error>,
+        }
+        self.ensure_connected(op, make_error)?;
+        let subject = format!("STREAM.INFO.{stream_name}");
+        let resp: StreamInfoTime =
+            self.jetstream
+                .request(subject, &())
+                .await
+                .map_err(|e| Failure {
+                    error: make_error(format!("nats {op}: {e}")),
+                    transient: !has_fatal_source(&e),
+                })?;
+        if let Some(js_err) = resp.error {
+            return Err(Failure {
+                error: make_error(format!("nats {op}: {js_err}")),
+                transient: !is_fatal_jetstream_error(&js_err),
+            });
+        }
+        let ts = resp
+            .ts
+            .ok_or_else(|| Failure::fatal(make_error(format!("nats {op}: missing ts field"))))?;
+        parse_rfc3339_millis(&ts)
+            .ok_or_else(|| Failure::fatal(make_error(format!("nats {op}: invalid ts {ts:?}"))))
     }
 
     async fn append_once(
@@ -926,6 +963,19 @@ impl CheckpointStore for NatsStore {
         .await
     }
 
+    async fn now_ms(&self) -> Result<u64, CanoError> {
+        let stream_name = self.kv.stream.cached_info().config.name.clone();
+        let stream_name = stream_name.as_str();
+        retry::run(&self.retry, |_| {
+            retry::bounded(
+                "nats now_ms",
+                self.operation_timeout,
+                self.server_now_ms_once(stream_name, "now_ms", CanoError::checkpoint_store),
+            )
+        })
+        .await
+    }
+
     async fn list_runs(&self, filter: &RunFilter) -> Result<Vec<RunSummary>, CanoError> {
         retry::run(&self.retry, |_| {
             retry::bounded(
@@ -982,6 +1032,39 @@ impl SchedulerStore for NatsStore {
         .await
     }
 
+    async fn load_stamped(
+        &self,
+        flow_id: &str,
+    ) -> Result<
+        (
+            Option<VersionedRecord>,
+            Option<chrono::DateTime<chrono::Utc>>,
+        ),
+        CanoError,
+    > {
+        let key = encode_id(flow_id);
+        let key = key.as_str();
+        let stream_name = self.scheduler_kv.stream.cached_info().config.name.clone();
+        let stream_name = stream_name.as_str();
+        retry::run(&self.retry, |_| {
+            scheduler_bounded("nats scheduler load", self.operation_timeout, async {
+                let (rec, ms) = tokio::try_join!(
+                    self.load_flow_once(key),
+                    self.server_now_ms_once(
+                        stream_name,
+                        "scheduler load",
+                        CanoError::scheduler_store
+                    )
+                )?;
+                let server_now = i64::try_from(ms)
+                    .ok()
+                    .and_then(chrono::DateTime::from_timestamp_millis);
+                Ok((rec, server_now))
+            })
+        })
+        .await
+    }
+
     async fn compare_and_swap(
         &self,
         flow_id: &str,
@@ -1001,6 +1084,38 @@ impl SchedulerStore for NatsStore {
                 self.operation_timeout,
                 self.swap_once(key, expected, value, write_id_hex, target_rev, sent_target),
             )
+        })
+        .await
+    }
+
+    async fn compare_and_swap_stamped(
+        &self,
+        flow_id: &str,
+        expected: Option<u64>,
+        value: Vec<u8>,
+    ) -> Result<(CasOutcome, Option<chrono::DateTime<chrono::Utc>>), CanoError> {
+        let key = encode_id(flow_id);
+        let (key, value) = (key.as_str(), &Bytes::from(value));
+        let write_id_hex = format!("{:032x}", rand::random::<u128>());
+        let write_id_hex = write_id_hex.as_str();
+        let target_rev = AtomicU64::new(expected.unwrap_or(0));
+        let sent_target = AtomicBool::new(false);
+        let (target_rev, sent_target) = (&target_rev, &sent_target);
+        let stream_name = self.scheduler_kv.stream.cached_info().config.name.clone();
+        let stream_name = stream_name.as_str();
+        retry::run(&self.retry, move |_| {
+            scheduler_bounded("nats scheduler swap", self.operation_timeout, async move {
+                let outcome = self
+                    .swap_once(key, expected, value, write_id_hex, target_rev, sent_target)
+                    .await?;
+                let ms = self
+                    .server_now_ms_once(stream_name, "scheduler swap", CanoError::scheduler_store)
+                    .await?;
+                let server_now = i64::try_from(ms)
+                    .ok()
+                    .and_then(chrono::DateTime::from_timestamp_millis);
+                Ok((outcome, server_now))
+            })
         })
         .await
     }
@@ -1228,7 +1343,6 @@ impl NatsStoreBuilder {
         .await?;
         Ok(NatsStore {
             client: context.client(),
-            #[cfg(feature = "scheduler")]
             jetstream: context,
             kv,
             #[cfg(feature = "scheduler")]
@@ -1719,6 +1833,90 @@ fn decode_id(encoded: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// Parse an RFC3339 timestamp (as returned by JetStream `STREAM.INFO`'s `ts` field)
+/// into Unix epoch milliseconds without requiring `chrono`.
+fn parse_rfc3339_millis(s: &str) -> Option<u64> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 20 || bytes[4] != b'-' || bytes[7] != b'-' || bytes[10] != b'T' {
+        return None;
+    }
+    let parse_u64 = |range: std::ops::Range<usize>| -> Option<u64> {
+        std::str::from_utf8(bytes.get(range)?).ok()?.parse().ok()
+    };
+    let year = i64::try_from(parse_u64(0..4)?).ok()?;
+    let month = parse_u64(5..7)?;
+    let day = parse_u64(8..10)?;
+    let hour = parse_u64(11..13)?;
+    let min = parse_u64(14..16)?;
+    let sec = parse_u64(17..19)?;
+    if bytes[13] != b':'
+        || bytes[16] != b':'
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || min > 59
+        || sec > 60
+    {
+        return None;
+    }
+    let mut idx = 19;
+    let mut millis = 0u64;
+    if bytes.get(idx) == Some(&b'.') {
+        idx += 1;
+        let start = idx;
+        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        if idx == start {
+            return None;
+        }
+        let frac = &bytes[start..idx];
+        let mut factor = 100u64;
+        for &d in frac.iter().take(3) {
+            millis += u64::from(d - b'0') * factor;
+            factor /= 10;
+        }
+    }
+    let tz_offset_secs: i64 = match bytes.get(idx)? {
+        b'Z' | b'z' => {
+            if idx + 1 != bytes.len() {
+                return None;
+            }
+            0
+        }
+        sign @ (b'+' | b'-') => {
+            if idx + 6 != bytes.len() || bytes[idx + 3] != b':' {
+                return None;
+            }
+            let oh = i64::try_from(parse_u64(idx + 1..idx + 3)?).ok()?;
+            let om = i64::try_from(parse_u64(idx + 4..idx + 6)?).ok()?;
+            if oh > 23 || om > 59 {
+                return None;
+            }
+            let secs = oh * 3600 + om * 60;
+            if *sign == b'+' { secs } else { -secs }
+        }
+        _ => return None,
+    };
+    // Howard Hinnant's civil-from-days inverse.
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = i64::try_from(month).ok()?;
+    let d = i64::try_from(day).ok()?;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let total_secs = days
+        .checked_mul(86_400)?
+        .checked_add(i64::try_from(hour * 3600 + min * 60 + sec).ok()?)?
+        .checked_sub(tz_offset_secs)?;
+    let total_ms = total_secs
+        .checked_mul(1_000)?
+        .checked_add(i64::try_from(millis).ok()?)?;
+    u64::try_from(total_ms).ok()
+}
+
 /// The stream subject filter matching every row of one run.
 fn run_filter(prefix: &str, encoded_id: &str) -> String {
     format!("{prefix}{encoded_id}.*")
@@ -2041,5 +2239,23 @@ mod tests {
             classify_last_raw_message_error("load", &other, CanoError::checkpoint_store)
                 .expect("other must be an error");
         assert!(other_fail.transient);
+    }
+
+    #[test]
+    fn parse_rfc3339_millis_handles_utc_fractions_and_offsets() {
+        assert_eq!(parse_rfc3339_millis("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            parse_rfc3339_millis("2026-12-30T18:00:00.123456789Z"),
+            Some(1_798_653_600_123)
+        );
+        assert_eq!(
+            parse_rfc3339_millis("1970-01-01T01:00:00.5+01:00"),
+            Some(500)
+        );
+        assert_eq!(
+            parse_rfc3339_millis("1969-12-31T23:59:59-00:01"),
+            Some(59_000)
+        );
+        assert_eq!(parse_rfc3339_millis("not-a-timestamp"), None);
     }
 }

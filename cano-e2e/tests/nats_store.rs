@@ -786,3 +786,33 @@ async fn compare_and_swap_swap_lost_ack_overwritten_is_indeterminate() {
         "expected indeterminate error, got: {err}"
     );
 }
+
+#[tokio::test]
+async fn server_clock_now_ms_and_stamped_scheduler_ops() {
+    let nats = NatsFixture::start().await;
+    let store = NatsStore::connect(nats.direct_url()).await.unwrap();
+
+    let now_ms = store.now_ms().await.expect("now_ms must return server ts");
+    let local_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    assert!(
+        now_ms.abs_diff(local_ms) < 60_000,
+        "server now_ms {now_ms} too far from local {local_ms}"
+    );
+
+    let (loaded, load_ts) = store.load_stamped("clock-key").await.unwrap();
+    assert!(loaded.is_none());
+    assert!(load_ts.is_some(), "load_stamped must return server_now");
+
+    let (outcome, swap_ts) = store
+        .compare_and_swap_stamped("clock-key", None, b"v1".to_vec())
+        .await
+        .unwrap();
+    assert!(matches!(outcome, CasOutcome::Written(_)));
+    assert!(
+        swap_ts.is_some(),
+        "compare_and_swap_stamped must return server_now"
+    );
+}
