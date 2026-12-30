@@ -23,6 +23,8 @@ const MIN_POLL: Duration = Duration::from_millis(10);
 pub(super) enum Refused {
     /// A run is in flight on this instance.
     Running,
+    /// The flow is being removed or has been removed.
+    Removed,
     /// The flow is tripped, or another instance holds the lease, or it is not due.
     Refusal(Refusal),
     /// The shared store failed.
@@ -34,6 +36,9 @@ impl Refused {
     pub(super) fn into_error(self, id: &str) -> CanoError {
         match self {
             Refused::Running => CanoError::workflow(format!("Flow '{id}' is already running")),
+            Refused::Removed => {
+                CanoError::workflow(format!("No workflow registered with id '{id}'"))
+            }
             Refused::Refusal(Refusal::Tripped) => CanoError::workflow(format!(
                 "Flow '{id}' is tripped — call reset_flow before triggering"
             )),
@@ -80,6 +85,10 @@ fn reserve(
     let standalone = rt.coordinator.is_none();
     let mut outcome = Err(Refused::Running);
     rt.cell.send_if_modified(|cell| {
+        if cell.removed {
+            outcome = Err(Refused::Removed);
+            return false;
+        }
         if cell.claiming || cell.info.status == Status::Running {
             return false;
         }
@@ -253,8 +262,9 @@ pub(super) async fn acquire(
         sent_lease: Arc::clone(&sent_lease),
         armed: true,
     };
+    let policy = rt.policy.read().clone();
     match coord
-        .claim(&flow_id, lease_id, &rt.policy, due, shutdown, &sent_lease)
+        .claim(&flow_id, lease_id, &policy, due, shutdown, &sent_lease)
         .await
     {
         Ok(Some(Claim::Won(held))) => {
@@ -423,10 +433,11 @@ pub(super) async fn run_reserved_with(
         apply_outcome(&rt, result);
         return;
     };
+    let policy = rt.policy.read().clone();
     let record = match lease_state {
         RunLease::Standalone => unreachable!("coordinator requires a held lease"),
         RunLease::Lost(record) => record,
-        RunLease::Held(held) => match coord.release(&flow_id, &held, &rt.policy, &result).await {
+        RunLease::Held(held) => match coord.release(&flow_id, &held, &policy, &result).await {
             Release::Written(record) => Some(record),
             Release::NotHeld(record) => {
                 #[cfg(feature = "tracing")]
@@ -466,7 +477,14 @@ async fn run_with_lease(
                 "scheduler cluster cancel requested; cancelling run"
             );
             token.cancel();
-            (run.await, RunLease::Held(held))
+            // Keep renewing the lease while the cancelled run drains compensations so
+            // another instance cannot take over mid-rollback.
+            tokio::select! {
+                outcome = &mut run => (outcome, RunLease::Held(held)),
+                record = coord.keep_alive_after_cancel(flow_id, &mut held) => {
+                    (run.await, RunLease::Lost(record.map(|b| *b)))
+                }
+            }
         }
         Err(KeepAliveEnd::Lost(record)) => {
             #[cfg(feature = "tracing")]
@@ -524,8 +542,9 @@ fn apply_outcome(rt: &FlowRuntime, result: CanoResult<()>) {
             Err(e) => {
                 let last_error: Arc<str> = Arc::from(super::lease::truncate_error(&e.to_string()));
                 cell.last_error = Some(Arc::clone(&last_error));
+                let policy = rt.policy.read().clone();
                 let (streak, until) =
-                    super::lease::after_failure(&rt.policy, info.failure_streak, Utc::now());
+                    super::lease::after_failure(&policy, info.failure_streak, Utc::now());
                 info.failure_streak = streak;
                 info.next_eligible = until;
                 if let Some(until) = until {
@@ -688,13 +707,59 @@ pub(super) async fn once_at_loop(
             }
             continue;
         }
-        if rt.cell.borrow().info.status == Status::Paused || rt.cell.borrow().paused {
-            if !sleep_or_shutdown(MIN_POLL.max(Duration::from_millis(50)), &shutdown).await {
-                return;
+        if rt.coordinator.is_none() {
+            // Standalone: block on the watch channel instead of polling at 50ms when
+            // paused, tripped, running, or waiting for a backoff window.
+            let wait_dur = {
+                let cell = rt.cell.borrow();
+                if cell.paused
+                    || matches!(
+                        cell.info.status,
+                        Status::Paused | Status::Tripped { .. } | Status::Running
+                    )
+                {
+                    None
+                } else if let Some(eligible) = cell.info.next_eligible {
+                    let cur = Utc::now();
+                    if eligible > cur {
+                        Some((eligible - cur).to_std().unwrap_or(Duration::ZERO))
+                    } else {
+                        Some(Duration::ZERO)
+                    }
+                } else {
+                    Some(Duration::ZERO)
+                }
+            };
+            if let Some(dur) = wait_dur {
+                if !dur.is_zero() {
+                    if !sleep_or_shutdown(dur, &shutdown).await {
+                        return;
+                    }
+                    continue;
+                }
+            } else {
+                let mut rx = rt.cell.subscribe();
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => return,
+                    res = rx.wait_for(|cell| {
+                        !cell.paused
+                            && !matches!(
+                                cell.info.status,
+                                Status::Paused | Status::Tripped { .. } | Status::Running
+                            )
+                    }) => {
+                        if res.is_err() {
+                            return;
+                        }
+                    }
+                }
+                continue;
             }
-            continue;
         }
         match dispatch(&rt, &shutdown, &cancel_runs, Due::OnceAt(run_at)).await {
+            Tick::Ran | Tick::Stopped => return,
+            Tick::Refused(Refused::Removed) => return,
             Tick::Refused(Refused::Store(_)) => {
                 let retry_wait = rt.coordinator.as_ref().map_or(Duration::from_secs(1), |c| {
                     (c.ttl() / 3).clamp(Duration::from_millis(50), Duration::from_secs(5))
@@ -702,9 +767,49 @@ pub(super) async fn once_at_loop(
                 if !sleep_or_shutdown(retry_wait, &shutdown).await {
                     return;
                 }
-                continue;
             }
-            _ => return,
+            Tick::Refused(Refused::Refusal(super::lease::Refusal::Elsewhere {
+                lease_expires,
+                ..
+            })) => {
+                let wait = (lease_expires - Utc::now())
+                    .to_std()
+                    .unwrap_or(MIN_POLL)
+                    .max(MIN_POLL);
+                if !sleep_or_shutdown(wait, &shutdown).await {
+                    return;
+                }
+            }
+            Tick::Refused(Refused::Refusal(super::lease::Refusal::NotDue)) => {
+                let (done, backoff_wait) = {
+                    let cell = rt.cell.borrow();
+                    let done = cell
+                        .mirrored
+                        .as_ref()
+                        .and_then(|r| r.once_ran_at)
+                        .is_some_and(|ran| ran >= run_at);
+                    let wait = cell
+                        .info
+                        .next_eligible
+                        .map(|e| (e - Utc::now()).to_std().unwrap_or(MIN_POLL).max(MIN_POLL));
+                    (done, wait)
+                };
+                if done {
+                    return;
+                }
+                let sleep_for = backoff_wait.unwrap_or(Duration::from_millis(200));
+                if !sleep_or_shutdown(sleep_for, &shutdown).await {
+                    return;
+                }
+            }
+            Tick::Refused(_) => {
+                let poll = rt.coordinator.as_ref().map_or(Duration::from_secs(1), |c| {
+                    (c.ttl() / 3).clamp(Duration::from_millis(100), Duration::from_secs(5))
+                });
+                if !sleep_or_shutdown(poll, &shutdown).await {
+                    return;
+                }
+            }
         }
     }
 }
@@ -726,6 +831,10 @@ async fn cron_loop_with(
             // No future cron firing — exit the loop cleanly.
             break;
         };
+        if next <= after_ref {
+            // Defensive guard against misbehaving custom TimeZone impls.
+            break;
+        }
         let wait = (next - now).to_std().unwrap_or(Duration::ZERO);
         if !sleep_or_shutdown(wait, &shutdown).await {
             break;
@@ -743,7 +852,7 @@ async fn cron_loop_with(
         }
         last_tick = Some(next);
 
-        if rt.cell.borrow().info.status == Status::Paused {
+        if rt.coordinator.is_none() && rt.cell.borrow().info.status == Status::Paused {
             continue;
         }
 
@@ -844,7 +953,9 @@ fn shared_wait(rt: &FlowRuntime, interval: Duration, last_tick: &Tick) -> Durati
         wake = wake.max(eligible);
     }
     match &info.status {
-        Status::Tripped { .. } | Status::Running => wake = wake.max(plus(now, interval)),
+        Status::Tripped { .. } | Status::Running | Status::Paused => {
+            wake = wake.max(plus(now, interval))
+        }
         Status::RunningElsewhere { lease_expires, .. } => {
             if wake <= now {
                 wake = plus(now, interval);

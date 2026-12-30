@@ -225,7 +225,7 @@ pub fn describe() {
     describe_histogram!(
         TASK_DURATION_SECONDS,
         Unit::Seconds,
-        "Duration of a state-handler dispatch including retries, by state and kind (single|router|split|compensatable|stepped)"
+        "Duration of a state-handler dispatch including retries, by state and kind (single|router|split|compensatable|stepped|stream|timer|suspend|subworkflow)"
     );
     describe_counter!(
         TASK_ATTEMPTS_TOTAL,

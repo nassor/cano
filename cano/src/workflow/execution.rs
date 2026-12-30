@@ -30,6 +30,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::compensation::resolve_compensation_deadline;
 use super::join::{JoinConfig, JoinStrategy};
+use super::subworkflow::{ErasedSubWorkflow, SubWorkflow};
 use super::{Workflow, notify_observers, panic_payload_message};
 
 #[cfg(feature = "tracing")]
@@ -182,6 +183,14 @@ pub(crate) enum Entry<TState> {
         config: TaskConfig,
         name: Cow<'static, str>,
     },
+    /// A nested child [`Workflow`] dispatched cooperatively so parent cancellation and
+    /// total-timeout propagate into the child without dropping an in-flight saga, stream
+    /// flush, or resource teardown.
+    SubWorkflow {
+        task: Arc<dyn ErasedSubWorkflow<TState>>,
+        config: TaskConfig,
+        name: Cow<'static, str>,
+    },
 }
 
 #[doc(hidden)]
@@ -255,7 +264,21 @@ where
                 ..task.config()
             },
             name: Arc::from(task.name()),
-            task: Arc::new(CompensatableAdapter(Arc::new(task))),
+            task: Arc::new(CompensatableAdapter::new(Arc::new(task))),
+        })
+    }
+
+    /// A nested sub-workflow task with cooperative cancellation and budget propagation.
+    pub fn subworkflow<TChildState, F>(sub: SubWorkflow<TState, TChildState, F>) -> Self
+    where
+        TState: std::hash::Hash + Eq,
+        TChildState: Clone + std::fmt::Debug + std::hash::Hash + Eq + Send + Sync + 'static,
+        F: Fn(TChildState) -> Result<TState, CanoError> + Send + Sync + 'static,
+    {
+        Self(Entry::SubWorkflow {
+            config: Task::config(&sub),
+            name: Task::name(&sub),
+            task: Arc::new(sub),
         })
     }
 }
@@ -268,7 +291,8 @@ impl<TState> Entry<TState> {
             | Entry::Stepped { name, .. }
             | Entry::Stream { name, .. }
             | Entry::Timer { name, .. }
-            | Entry::Suspend { name, .. } => name,
+            | Entry::Suspend { name, .. }
+            | Entry::SubWorkflow { name, .. } => name,
             Entry::Compensatable { name, .. } => name,
             Entry::Split { .. } => "",
         }
@@ -282,10 +306,12 @@ where
     TState: Clone + std::fmt::Debug + std::hash::Hash + Eq + Send + Sync + 'static,
 {
     workflow: &'a Workflow<TState>,
+    resources: &'a Resources,
     workflow_id: &'a str,
     state_label: &'a str,
     task_name: &'a str,
     sequence: &'a mut u64,
+    board_version: &'a mut u64,
     metadata: Option<&'a std::collections::BTreeMap<String, String>>,
 }
 
@@ -295,6 +321,16 @@ where
 {
     fn save<'a>(&'a mut self, cursor_json: Vec<u8>) -> BoxFuture<'a, Result<(), CanoError>> {
         Box::pin(async move {
+            self.workflow
+                .checkpoint_durable_blackboard(
+                    self.resources,
+                    self.workflow_id,
+                    self.sequence,
+                    self.board_version,
+                    self.state_label,
+                    self.task_name,
+                )
+                .await?;
             let row = CheckpointRow::new(*self.sequence, self.state_label, self.task_name)
                 .with_cursor(cursor_json)
                 .with_workflow_version(self.workflow.workflow_version);
@@ -384,6 +420,8 @@ where
         // writes no `StateEntry` row so the log keeps ending in the `ResumeInput` row
         // until the next state's row is written.
         mut resume_input: Option<Vec<u8>>,
+        // When `true`, re-entering a `Suspend` state runs `on_timeout` instead of `suspend`.
+        mut resume_expired: bool,
         // States visited *before* this call entered the FSM. Empty on a fresh
         // `orchestrate`; on `resume_from` it carries the pre-crash path (every
         // `RowKind::StateEntry` recorded for this run, ascending by sequence) so
@@ -394,6 +432,8 @@ where
         // call (uncapped; unlike `prior_transitions` which is bounded at
         // `MAX_TRANSITION_PATH` for error reporting).
         prior_transition_count: usize,
+        // Last `DurableBlackboard` mutation version already persisted (or `0` on fresh run).
+        mut board_version: u64,
         // Wall-clock budget for the entire FSM call: `(start_instant, limit)`.
         // When `Some`, each per-iteration step future is wrapped in
         // `tokio::time::timeout_at(start + limit, ...)` and a trip surfaces as
@@ -408,17 +448,22 @@ where
         let mut current_state = initial_state;
         let mut sequence = start_sequence;
         let mut transitions = prior_transition_count;
-        let mut effective_metadata = self.checkpoint_metadata.clone();
-        if let Some(extra) = resources.metadata() {
-            effective_metadata.extend(extra.iter().map(|(k, v)| (k.clone(), v.clone())));
-        }
+        let effective_metadata = match resources.run_context() {
+            None => Arc::new(self.checkpoint_metadata.clone()),
+            Some(ctx) if self.checkpoint_metadata.is_empty() => Arc::clone(ctx.metadata_arc()),
+            Some(ctx) => {
+                let mut merged = self.checkpoint_metadata.clone();
+                merged.extend(ctx.metadata().iter().map(|(k, v)| (k.clone(), v.clone())));
+                Arc::new(merged)
+            }
+        };
         let run_ctx = Arc::new(RunContext::with_metadata(
             workflow_id.clone(),
             token.cloned(),
             total_budget,
             effective_metadata,
         ));
-        let run_resources = Arc::new(resources.with_run_context(Arc::clone(&run_ctx)));
+        let run_resources = resources.with_run_context(Arc::clone(&run_ctx));
         // Path of states entered so far (one push per loop iteration, including
         // router states and the terminal exit state). Kept inline on the stack
         // for `<= 8` transitions and promoted to a bounded `VecDeque` ring buffer
@@ -429,25 +474,10 @@ where
         #[cfg(feature = "tracing")]
         info!(initial_state = ?current_state, "Starting workflow execution");
 
-        // Optional absolute deadline shared by every in-flight task, bundled with
-        // the `(start, limit)` context needed to report a timeout. Loop-invariant
-        // (it derives only from `total_budget`), so it's resolved once here rather
-        // than rebuilt every iteration. When `total_budget` is `None` (the common
-        // path) every branch awaits its dispatch directly — same scheduling
-        // behavior as before. Carrying all three values together makes the
-        // "deadline implies budget" invariant structural so the branches below
-        // don't need an `.expect` to recover it.
-        //
-        // `start.checked_add(limit)` guards against `std::time::Instant + Duration`
-        // panicking on overflow (e.g. `with_total_timeout(Duration::MAX)`); on
-        // overflow we synthesize a far-future deadline so the `timeout_at` simply
-        // never fires, rather than aborting the orchestrate task with a panic.
-        // `u32::MAX` seconds (~136 years) is comfortably below the representable
-        // range of `tokio::time::Instant` on every supported platform.
         let step_budget: Option<(std::time::Instant, std::time::Duration, crate::rt::Instant)> =
             total_budget.map(|(start, limit)| (start, limit, super::deadline_after(limit)));
 
-        let mut skip_entry_row = resume_input.is_some();
+        let mut skip_entry_row = resume_input.is_some() || resume_expired;
         loop {
             // Cooperative cancellation observed at a state boundary: stop before
             // entering this state, fire `on_cancelled` once, and drain whatever
@@ -466,6 +496,29 @@ where
                         &current_state,
                         transitions_so_far.as_slice(),
                         CanoError::cancelled(),
+                        total_budget,
+                        Some(sequence),
+                    )
+                    .await;
+            }
+
+            // Total-timeout budget check at state boundary: catches chains of
+            // CompensatableTask (which skip `timeout_at` for saga safety) and
+            // synchronous Single tasks that return `Poll::Ready` on first poll.
+            if let Some((start, limit, deadline)) = step_budget
+                && crate::rt::is_elapsed(deadline)
+                && !self.exit_states.contains(&current_state)
+            {
+                let elapsed = start.elapsed();
+                notify_observers(&self.observers, |o| o.on_workflow_timeout(elapsed, limit));
+                return self
+                    .wrap_and_drain(
+                        &run_resources,
+                        workflow_id.as_deref(),
+                        compensation_stack,
+                        &current_state,
+                        transitions_so_far.as_slice(),
+                        CanoError::workflow_timeout(elapsed, limit),
                         total_budget,
                         Some(sequence),
                     )
@@ -811,6 +864,7 @@ where
                         workflow_id.as_deref(),
                         state_label.as_deref().unwrap_or_default(),
                         &mut sequence,
+                        &mut board_version,
                         resume_cursor,
                     );
                     Self::dispatch_with_budget(
@@ -845,6 +899,7 @@ where
                         workflow_id.as_deref(),
                         state_label.as_deref().unwrap_or_default(),
                         &mut sequence,
+                        &mut board_version,
                         resume_cursor,
                         token,
                         step_budget,
@@ -863,6 +918,7 @@ where
                         workflow_id.as_deref(),
                         state_label.as_deref().unwrap_or_default(),
                         &mut sequence,
+                        &mut board_version,
                         resume_deadline,
                     );
                     Self::dispatch_with_budget(
@@ -877,6 +933,35 @@ where
                     )
                     .await
                 }
+                Entry::SubWorkflow { task, config, name } => {
+                    let obs = ObserverCtx::from_parts(
+                        &self.observers,
+                        name,
+                        run_resources.attempt_counter(),
+                    );
+                    notify_observers(&self.observers, |o| o.on_task_start(name));
+                    let res_ref = &run_resources;
+                    let sub_fut = run_with_retries_observed(config, obs.as_ref(), || {
+                        task.run_with_budget(res_ref, token, total_budget)
+                    });
+                    let outcome = super::catch_panic_to_error(sub_fut, "SubWorkflow task").await;
+                    match &outcome {
+                        Ok(_) => notify_observers(&self.observers, |o| o.on_task_success(name)),
+                        Err(e) => {
+                            notify_observers(&self.observers, |o| o.on_task_failure(name, e));
+                            if e.is_cancelled() {
+                                let label = state_label.as_deref().unwrap_or_default();
+                                notify_observers(&self.observers, |o| o.on_cancelled(label));
+                            } else if let CanoError::WorkflowTimeout { elapsed, limit } = e.inner()
+                            {
+                                notify_observers(&self.observers, |o| {
+                                    o.on_workflow_timeout(*elapsed, *limit)
+                                });
+                            }
+                        }
+                    }
+                    outcome
+                }
                 Entry::Suspend { task, config, name } => {
                     let obs = ObserverCtx::from_parts(
                         &self.observers,
@@ -886,103 +971,130 @@ where
                     let fan = |o: &dyn crate::observer::WorkflowObserver, err: &CanoError| {
                         o.on_task_failure(name, err);
                     };
-                    match resume_input.take() {
-                        Some(input) => {
-                            let fut = self.execute_suspend_call(
-                                name,
-                                task.resume(&run_resources, config, obs, &input),
-                            );
-                            Self::dispatch_with_budget(
-                                step_budget,
-                                token,
-                                state_label.as_deref(),
-                                &self.observers,
-                                fut,
-                                fan,
-                            )
-                            .await
-                        }
-                        None => {
-                            let fut = self.execute_suspend_call(
-                                name,
-                                task.suspend(&run_resources, config, obs),
-                            );
-                            match Self::dispatch_with_budget(
-                                step_budget,
-                                token,
-                                state_label.as_deref(),
-                                &self.observers,
-                                fut,
-                                fan,
-                            )
-                            .await
-                            {
-                                Err(e) => Err(e),
-                                Ok(()) => {
-                                    // Park: snapshot dirty DurableBlackboard BEFORE
-                                    // writing `Suspended` so the last row stays `Suspended`.
-                                    let appended = match workflow_id.as_deref() {
-                                        Some(wf_id) => {
-                                            if let Err(e) = self
-                                                .checkpoint_durable_blackboard(
-                                                    &run_resources,
-                                                    wf_id,
-                                                    &mut sequence,
-                                                    state_label.as_deref().unwrap_or_default(),
-                                                    name,
-                                                )
-                                                .await
-                                            {
-                                                Err(e)
-                                            } else {
-                                                let base = CheckpointRow::new(
-                                                    sequence,
-                                                    state_label.as_deref().unwrap_or_default(),
-                                                    &**name,
-                                                )
-                                                .with_workflow_version(self.workflow_version);
-                                                let row = match task.deadline(&run_resources) {
-                                                    Some(d) => {
-                                                        let deadline_ms =
-                                                            crate::rt::unix_millis_now()
-                                                                .saturating_add(
-                                                                    u64::try_from(d.as_millis())
+                    if let Some(input) = resume_input.take() {
+                        let fut = self.execute_suspend_call(
+                            name,
+                            task.resume(&run_resources, config, obs, &input),
+                        );
+                        Self::dispatch_with_budget(
+                            step_budget,
+                            token,
+                            state_label.as_deref(),
+                            &self.observers,
+                            fut,
+                            fan,
+                        )
+                        .await
+                    } else if std::mem::take(&mut resume_expired) {
+                        let fut = self.execute_suspend_call(
+                            name,
+                            task.on_timeout(&run_resources, config, obs),
+                        );
+                        Self::dispatch_with_budget(
+                            step_budget,
+                            token,
+                            state_label.as_deref(),
+                            &self.observers,
+                            fut,
+                            fan,
+                        )
+                        .await
+                    } else {
+                        let fut = self
+                            .execute_suspend_call(name, task.suspend(&run_resources, config, obs));
+                        match Self::dispatch_with_budget(
+                            step_budget,
+                            token,
+                            state_label.as_deref(),
+                            &self.observers,
+                            fut,
+                            fan,
+                        )
+                        .await
+                        {
+                            Err(e) => Err(e),
+                            Ok(()) => {
+                                // Park: snapshot dirty DurableBlackboard BEFORE
+                                // writing `Suspended` so the last row stays `Suspended`.
+                                let appended = match workflow_id.as_deref() {
+                                    Some(wf_id) => {
+                                        if let Err(e) = self
+                                            .checkpoint_durable_blackboard(
+                                                &run_resources,
+                                                wf_id,
+                                                &mut sequence,
+                                                &mut board_version,
+                                                state_label.as_deref().unwrap_or_default(),
+                                                name,
+                                            )
+                                            .await
+                                        {
+                                            Err(e)
+                                        } else {
+                                            let deadline_res =
+                                                std::panic::catch_unwind(AssertUnwindSafe(|| {
+                                                    task.deadline(&run_resources)
+                                                }))
+                                                .map_err(|payload| {
+                                                    CanoError::task_execution(format!(
+                                                        "panic: {}",
+                                                        panic_payload_message(&*payload)
+                                                    ))
+                                                });
+                                            match deadline_res {
+                                                Err(e) => Err(e),
+                                                Ok(maybe_d) => {
+                                                    let base = CheckpointRow::new(
+                                                        sequence,
+                                                        state_label.as_deref().unwrap_or_default(),
+                                                        &**name,
+                                                    )
+                                                    .with_workflow_version(self.workflow_version);
+                                                    let row = match maybe_d {
+                                                        Some(d) => {
+                                                            let deadline_ms =
+                                                                crate::rt::unix_millis_now()
+                                                                    .saturating_add(
+                                                                        u64::try_from(
+                                                                            d.as_millis(),
+                                                                        )
                                                                         .unwrap_or(u64::MAX),
-                                                                );
-                                                        base.suspended_until(deadline_ms)
-                                                    }
-                                                    None => base.suspended(),
-                                                };
-                                                self.append_row(
-                                                    wf_id,
-                                                    &mut sequence,
-                                                    row,
-                                                    "suspend checkpoint",
-                                                    run_resources.metadata(),
-                                                )
-                                                .await
+                                                                    );
+                                                            base.suspended_until(deadline_ms)
+                                                        }
+                                                        None => base.suspended(),
+                                                    };
+                                                    self.append_row(
+                                                        wf_id,
+                                                        &mut sequence,
+                                                        row,
+                                                        "suspend checkpoint",
+                                                        run_resources.metadata(),
+                                                    )
+                                                    .await
+                                                }
                                             }
                                         }
-                                        None => Err(CanoError::checkpoint_store(
-                                            "checkpointing requires a workflow id (call with_workflow_id)",
-                                        )),
-                                    };
-                                    match appended {
-                                        Ok(()) => {
-                                            #[cfg(feature = "metrics")]
-                                            if let Some(label) = _state_label_arc {
-                                                crate::metrics::task_dispatch_duration(
-                                                    label,
-                                                    "suspend",
-                                                    _dispatch_started.elapsed(),
-                                                );
-                                            }
-                                            #[cfg(feature = "tracing")]
-                                            info!(state = ?current_state, "Workflow suspended");
-                                            return Ok(current_state);
-                                        }
-                                        Err(e) => Err(e),
                                     }
+                                    None => Err(CanoError::checkpoint_store(
+                                        "checkpointing requires a workflow id (call with_workflow_id)",
+                                    )),
+                                };
+                                match appended {
+                                    Ok(()) => {
+                                        #[cfg(feature = "metrics")]
+                                        if let Some(label) = _state_label_arc {
+                                            crate::metrics::task_dispatch_duration(
+                                                label,
+                                                "suspend",
+                                                _dispatch_started.elapsed(),
+                                            );
+                                        }
+                                        #[cfg(feature = "tracing")]
+                                        info!(state = ?current_state, "Workflow suspended");
+                                        return Ok(current_state);
+                                    }
+                                    Err(e) => Err(e),
                                 }
                             }
                         }
@@ -1007,6 +1119,7 @@ where
                     Entry::Stream { .. } => Some("stream"),
                     Entry::Timer { .. } => Some("timer"),
                     Entry::Suspend { .. } => Some("suspend"),
+                    Entry::SubWorkflow { .. } => Some("subworkflow"),
                 }
             {
                 crate::metrics::task_dispatch_duration(label, kind, _dispatch_started.elapsed());
@@ -1016,28 +1129,35 @@ where
                 Ok(s) => {
                     if self.checkpoint_store.is_some()
                         && let Some(wf_id) = workflow_id.as_deref()
-                        && let Err(err) = self
+                    {
+                        // Stamp the snapshot with `next_state` so a crash before the
+                        // next `StateEntry` row resumes forward at `s` (never re-runs
+                        // a completed `CompensatableTask` or drops `ResumeInput`).
+                        let next_label = format!("{s:?}");
+                        if let Err(err) = self
                             .checkpoint_durable_blackboard(
                                 &run_resources,
                                 wf_id,
                                 &mut sequence,
-                                state_label.as_deref().unwrap_or_default(),
+                                &mut board_version,
+                                &next_label,
                                 entry.task_id(),
                             )
                             .await
-                    {
-                        return self
-                            .wrap_and_drain(
-                                &run_resources,
-                                workflow_id.as_deref(),
-                                compensation_stack,
-                                &current_state,
-                                transitions_so_far.as_slice(),
-                                err,
-                                total_budget,
-                                Some(sequence),
-                            )
-                            .await;
+                        {
+                            return self
+                                .wrap_and_drain(
+                                    &run_resources,
+                                    workflow_id.as_deref(),
+                                    compensation_stack,
+                                    &current_state,
+                                    transitions_so_far.as_slice(),
+                                    err,
+                                    total_budget,
+                                    Some(sequence),
+                                )
+                                .await;
+                        }
                     }
                     s
                 }
@@ -1213,7 +1333,10 @@ where
         // count or the `CircuitOpen`/`WorkflowTimeout` short-circuit sentinel.
         // `with_state_context` ignores this for already-wrapped or
         // `CompensationFailed` errors, so it only takes effect on a fresh wrap.
-        let attempt = Self::attempts_from_error(&err);
+        let attempt = match Self::attempts_from_error(&err) {
+            1 => resources.attempt().max(1),
+            other => other,
+        };
         let wrapped = CanoError::with_state_context(state_label.clone(), attempt, path, err);
         let rollback_log = rollback_seq.map(|seq| (seq, state_label.as_str(), false));
         match total_budget {
@@ -1309,19 +1432,21 @@ where
     }
 
     /// Append a [`RowKind::StateSnapshot`] row when a [`DurableBlackboard`] is
-    /// registered in `resources` and was mutated since the last snapshot.
+    /// registered in `resources` and was mutated since `last_version`. Advances
+    /// `*last_version` only after `append_row` succeeds.
     pub(super) async fn checkpoint_durable_blackboard(
         &self,
         resources: &Resources,
         workflow_id: &str,
         sequence: &mut u64,
+        last_version: &mut u64,
         state_label: &str,
         task_name: &str,
     ) -> Result<(), CanoError> {
         let Ok(board) = resources.get::<crate::blackboard::DurableBlackboard>() else {
             return Ok(());
         };
-        let Some(bytes) = board.take_dirty_snapshot()? else {
+        let Some((new_version, bytes)) = board.snapshot_if_changed(*last_version)? else {
             return Ok(());
         };
         let row = CheckpointRow::new(*sequence, state_label, task_name)
@@ -1334,7 +1459,9 @@ where
             "state snapshot",
             resources.metadata(),
         )
-        .await
+        .await?;
+        *last_version = new_version;
+        Ok(())
     }
 
     /// Append `row` to the checkpoint log, then fire `on_checkpoint` and advance
@@ -1356,8 +1483,7 @@ where
             for (k, v) in meta {
                 row.metadata.entry(k.clone()).or_insert_with(|| v.clone());
             }
-        }
-        if !self.checkpoint_metadata.is_empty() {
+        } else if !self.checkpoint_metadata.is_empty() {
             for (k, v) in &self.checkpoint_metadata {
                 row.metadata.entry(k.clone()).or_insert_with(|| v.clone());
             }
@@ -1377,21 +1503,26 @@ where
 
     /// A cursor sink writing [`RowKind::StepCursor`] rows for this state, or `None`
     /// when nothing is persisted (no checkpoint store or no workflow id).
+    #[allow(clippy::too_many_arguments)]
     fn cursor_sink<'a>(
         &'a self,
+        resources: &'a Resources,
         workflow_id: Option<&'a str>,
         state_label: &'a str,
         task_name: &'a str,
         sequence: &'a mut u64,
+        board_version: &'a mut u64,
         metadata: Option<&'a std::collections::BTreeMap<String, String>>,
     ) -> Option<CheckpointSink<'a, TState>> {
         let workflow_id = workflow_id.filter(|_| self.checkpoint_store.is_some())?;
         Some(CheckpointSink {
             workflow: self,
+            resources,
             workflow_id,
             state_label,
             task_name,
             sequence,
+            board_version,
             metadata,
         })
     }
@@ -1410,16 +1541,19 @@ where
         workflow_id: Option<&str>,
         state_label: &str,
         sequence: &mut u64,
+        board_version: &mut u64,
         resume_cursor: Option<Vec<u8>>,
     ) -> Result<TState, CanoError> {
         let obs = ObserverCtx::from_parts(&self.observers, task_name, resources.attempt_counter());
         notify_observers(&self.observers, |o| o.on_task_start(task_name));
 
         let mut sink = self.cursor_sink(
+            resources,
             workflow_id,
             state_label,
             task_name,
             sequence,
+            board_version,
             resources.metadata(),
         );
         let run = task.drive(
@@ -1458,6 +1592,7 @@ where
         workflow_id: Option<&str>,
         state_label: &str,
         sequence: &mut u64,
+        board_version: &mut u64,
         resume_deadline: Option<u64>,
     ) -> Result<TState, CanoError> {
         let obs = ObserverCtx::from_parts(&self.observers, task_name, resources.attempt_counter());
@@ -1470,7 +1605,7 @@ where
             tracing::Span::none()
         };
 
-        let seq_lock = tokio::sync::Mutex::new(sequence);
+        let seq_lock = tokio::sync::Mutex::new((sequence, board_version));
         let cached_deadline = crate::sync::Mutex::new(resume_deadline);
 
         let run_future = run_with_retries_observed(config, obs.as_ref(), || async {
@@ -1486,18 +1621,22 @@ where
                 if self.checkpoint_store.is_some()
                     && let Some(wf_id) = workflow_id
                 {
-                    let mut seq_guard = seq_lock.lock().await;
-                    let row = CheckpointRow::new(**seq_guard, state_label, task_name)
-                        .with_timer_deadline(deadline_ms)
-                        .with_workflow_version(self.workflow_version);
-                    self.append_row(
+                    let mut guard = seq_lock.lock().await;
+                    let (ref mut seq_ref, ref mut bv_ref) = *guard;
+                    self.checkpoint_durable_blackboard(
+                        resources,
                         wf_id,
-                        &mut seq_guard,
-                        row,
-                        "timer deadline",
-                        resources.metadata(),
+                        seq_ref,
+                        bv_ref,
+                        state_label,
+                        task_name,
                     )
                     .await?;
+                    let row = CheckpointRow::new(**seq_ref, state_label, task_name)
+                        .with_timer_deadline(deadline_ms)
+                        .with_workflow_version(self.workflow_version);
+                    self.append_row(wf_id, seq_ref, row, "timer deadline", resources.metadata())
+                        .await?;
                 }
                 *cached_deadline.lock() = Some(deadline_ms);
                 match outcome {
@@ -1573,11 +1712,16 @@ where
         workflow_id: Option<&str>,
         state_label: &str,
         sequence: &mut u64,
+        board_version: &mut u64,
         resume_cursor: Option<Vec<u8>>,
         token: Option<&CancellationToken>,
         step_budget: Option<(std::time::Instant, std::time::Duration, crate::rt::Instant)>,
     ) -> Result<TState, CanoError> {
         use std::sync::atomic::{AtomicBool, Ordering};
+
+        if let Some(counter) = resources.attempt_counter() {
+            counter.store(1, Ordering::Relaxed);
+        }
 
         // Aborts the spawned deadline-forwarder task when dropped, so a run that ends
         // normally (or via a real cancel, well before any deadline) doesn't leave that task
@@ -1643,7 +1787,10 @@ where
         // stays `Send`.
         let was_cancelled = AtomicBool::new(false);
         let stream_body = async {
-            let open = task.open_session(resources, resume_cursor, config.attempt_timeout);
+            let open = super::catch_panic_to_error(
+                task.open_session(resources, resume_cursor, config.attempt_timeout),
+                "Stream task open",
+            );
             let mut session = match effective_token {
                 Some(effective) => tokio::select! {
                     biased;
@@ -1680,11 +1827,20 @@ where
                     }
                 };
 
-                // Persist the window cursor before advancing so a crash/cancel resumes
-                // from this exact position. Cursors are only encoded when `persist`.
+                // Persist the window cursor (plus any dirty DurableBlackboard snapshot)
+                // before advancing so a crash/cancel resumes from this exact position.
                 if let Some(bytes) = cursor_to_commit
                     && let Some(wf_id) = workflow_id
                 {
+                    self.checkpoint_durable_blackboard(
+                        resources,
+                        wf_id,
+                        sequence,
+                        board_version,
+                        state_label,
+                        task_name,
+                    )
+                    .await?;
                     let row = CheckpointRow::new(*sequence, state_label, task_name)
                         .with_cursor(bytes)
                         .with_workflow_version(self.workflow_version);
@@ -1776,7 +1932,7 @@ where
 
     async fn execute_split_join(
         &self,
-        resources: &Arc<Resources>,
+        resources: &Resources,
         run_ctx: &Arc<RunContext>,
         branches: &Arc<[SplitBranch<TState>]>,
         names: &[Cow<'static, str>],
@@ -1826,7 +1982,7 @@ where
             let branches = Arc::clone(branches);
             let branch_observers = observers.clone();
             let branch_resources =
-                Arc::new(resources.with_run_context(Arc::new(run_ctx.with_fresh_attempt())));
+                resources.with_run_context(Arc::new(run_ctx.with_fresh_attempt()));
             let bulkhead_clone = bulkhead.clone();
 
             #[cfg(feature = "tracing")]
@@ -1865,7 +2021,7 @@ where
                         task_id.as_deref().unwrap_or(""),
                         branch_resources.attempt_counter(),
                     );
-                    let resources = &*branch_resources;
+                    let resources = &branch_resources;
                     let slot = &branches[idx];
                     let result = run_with_retries_observed(&slot.config, obs.as_ref(), || {
                         slot.task.run(resources)
@@ -5655,5 +5811,139 @@ mod durable_timer_and_suspend_deadline_tests {
         );
         assert_eq!(seen_id.lock().unwrap().as_deref(), Some("exp-ctx"));
         assert_eq!(seen_meta.lock().unwrap().as_deref(), Some("t-exp"));
+    }
+
+    #[tokio::test]
+    async fn total_timeout_enforced_at_state_boundary_across_compensatable_chain() {
+        use std::sync::atomic::AtomicUsize;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        struct SlowComp(&'static str, Arc<AtomicUsize>);
+        #[crate::saga::task]
+        impl crate::CompensatableTask<TestState> for SlowComp {
+            type Output = ();
+            fn name(&self) -> std::borrow::Cow<'static, str> {
+                std::borrow::Cow::Borrowed(self.0)
+            }
+            async fn run(&self, _res: &Resources) -> Result<(TestState, ()), CanoError> {
+                let n = self.1.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                let next = if n == 0 {
+                    TestState::Process
+                } else {
+                    TestState::Complete
+                };
+                Ok((next, ()))
+            }
+            async fn compensate(&self, _res: &Resources, _out: ()) -> Result<(), CanoError> {
+                Ok(())
+            }
+        }
+
+        let wf = Workflow::bare()
+            .with_total_timeout(Duration::from_millis(15))
+            .register(TestState::Start, SlowComp("slow_1", Arc::clone(&calls)))
+            .register(TestState::Process, SlowComp("slow_2", Arc::clone(&calls)))
+            .add_exit_state(TestState::Complete);
+        let err = wf.orchestrate(TestState::Start).await.unwrap_err();
+        assert_eq!(err.category(), "workflow_timeout", "got: {err}");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "second compensatable state must not start after total_timeout elapsed"
+        );
+    }
+
+    #[tokio::test]
+    async fn durable_blackboard_failed_append_preserves_dirty_version() {
+        let board = crate::DurableBlackboard::new();
+        let fail_store = Arc::new(crate::testing::FailingCheckpointStore::new());
+        // Let seq 0 (`StateEntry`) succeed so `WriteBoard` runs and dirties the board,
+        // then fail the `StateSnapshot` append.
+        fail_store.fail_after_appends(1, "injected");
+
+        struct WriteBoard;
+        #[crate::task]
+        impl crate::task::Task<TestState> for WriteBoard {
+            async fn run(&self, res: &Resources) -> Result<TestState, CanoError> {
+                res.get::<crate::DurableBlackboard>()?
+                    .put("k", &"v1".to_string())?;
+                Ok(TestState::Complete)
+            }
+        }
+
+        let wf = Workflow::new(Resources::new().insert(board.clone()))
+            .register(TestState::Start, WriteBoard)
+            .add_exit_state(TestState::Complete)
+            .with_checkpoint_store(fail_store.clone())
+            .with_workflow_id("db-dirty")
+            .with_retain_completed_checkpoints(true);
+
+        assert!(wf.orchestrate(TestState::Start).await.is_err());
+        assert!(board.version() > 0);
+        // Clear fault and resume; the dirty version must still trigger a StateSnapshot.
+        fail_store.clear_faults();
+        assert_eq!(
+            wf.resume_from("db-dirty").await.unwrap(),
+            TestState::Complete
+        );
+        let rows = fail_store.load_run("db-dirty").await.unwrap();
+        assert!(
+            rows.iter()
+                .any(|r| r.kind == crate::checkpoint::RowKind::StateSnapshot),
+            "retry run must snapshot dirty DurableBlackboard: {rows:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sweep_expired_skips_other_workflow_and_default_timeout_does_not_loop() {
+        let store = Arc::new(InMemoryCheckpointStore::new());
+        let past_ms = crate::rt::unix_millis_now().saturating_sub(500);
+        store
+            .append(
+                "other-wf",
+                CheckpointRow::new(0, "OtherState", "g")
+                    .with_workflow_version(99)
+                    .suspended_until(past_ms),
+            )
+            .await
+            .unwrap();
+        store
+            .append(
+                "mine-wf",
+                CheckpointRow::new(0, "Start", "g").suspended_until(past_ms),
+            )
+            .await
+            .unwrap();
+
+        struct DefaultTimeoutGate;
+        #[crate::task::suspend]
+        impl SuspendTask<TestState> for DefaultTimeoutGate {
+            type Input = ();
+            async fn suspend(&self, _res: &Resources) -> Result<(), CanoError> {
+                Ok(())
+            }
+            async fn resume(&self, _res: &Resources, _in: ()) -> Result<TestState, CanoError> {
+                Ok(TestState::Complete)
+            }
+        }
+
+        let wf = Workflow::bare()
+            .register(TestState::Start, DefaultTimeoutGate)
+            .add_exit_state(TestState::Complete)
+            .with_checkpoint_store(store.clone());
+
+        let first = wf.sweep_expired().await.unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].0, "mine-wf");
+        assert!(first[0].1.is_err());
+
+        // Second sweep must NOT re-fire `mine-wf` because SuspendExpired was written,
+        // and must continue skipping `other-wf`.
+        let second = wf.sweep_expired().await.unwrap();
+        assert!(
+            second.is_empty(),
+            "expected no repeated sweep firing: {second:?}"
+        );
     }
 }

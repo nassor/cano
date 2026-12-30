@@ -120,9 +120,11 @@
 //!   [`TaskConfig::new()`](task::TaskConfig::new) (no retries). Registered with
 //!   [`Workflow::register`] — the engine applies `attempt_timeout` if set via `config()`.
 //! - [`TimerTask`] trait: wait-then-transition; `wait()` returns a [`TimerOutcome`] (a
-//!   [`Duration`](std::time::Duration) or monotonic [`Instant`](std::time::Instant)) and the
-//!   engine sleeps **once** before `after_wait()` routes. Registered with
-//!   [`Workflow::register`]. A resumed run re-runs `wait()`, so the delay restarts after a crash.
+//!   [`Duration`](std::time::Duration), monotonic [`Instant`](std::time::Instant), or
+//!   wall-clock [`TimerOutcome::UntilUnixMillis`] / `until_utc`) and the engine sleeps
+//!   **once** before `after_wait()` routes. Registered with [`Workflow::register`]. With a
+//!   checkpoint store, the resolved epoch deadline is persisted as `RowKind::TimerDeadline`
+//!   so a resumed run sleeps only the remaining time.
 //! - [`BatchTask`] trait: fan-out over data items via `load`/`process_item`/`finish`.
 //! - [`SteppedTask`] trait: resumable iterative work via `step()` with a serializable cursor.
 //! - [`StreamTask`] trait: a genuine stream-processing model — consume an `impl Stream`
@@ -139,7 +141,8 @@
 //! (`#[task::router]`, `#[task::poll]`, `#[task::timer]`, `#[task::batch]`,
 //! `#[task::stepped]`, `#[task::stream]`, `#[task::suspend]`, `#[saga::task]`) implement
 //! [`Registrable`](workflow::Registrable), which picks the engine path for the model.
-//! They also emit a companion [`Task`] impl, so any model except [`SuspendTask`] can be a
+//! They also emit a companion [`Task`] impl, so any model except [`SuspendTask`] and
+//! [`CompensatableTask`] can be a
 //! [`Workflow::register_split`] branch (stepped and stream tasks then run in-memory loops
 //! without cursor persistence). Wrap a child `Arc<Workflow>` in [`SubWorkflow`] to compose
 //! hierarchical workflows with propagated `workflow_id`, cancellation tokens, timeout budgets,
@@ -280,8 +283,7 @@
 //! - [`saga`]: [`CompensatableTask`] — pair a forward step with a compensating action (with optional `compensate_config` retries and durable rollback resume); failures roll back via [`Workflow::register`] (`since 0.12.0` · **wasm-supported**)
 //! - [`rate_limit`]: [`RateLimiter`] (`since 0.14.0`) and [`WindowedRateLimiter`] / [`MultiRateLimiter`] (`since 0.15.0`) throttles (**wasm-supported**)
 //! - [`blackboard`]: [`Blackboard`] — a typed in-memory key-value map (`since 0.17.0` · **wasm-supported**) and [`DurableBlackboard`] for checkpointed JSON snapshots
-//! - `testing` (requires `testing` feature): test doubles (`InMemoryCheckpointStore`, `FailingCheckpointStore`, `StubTask`, `FailNTimesTask`, `RecordingObserver` with `to_mermaid` / `to_dot`) and contract assertions
-//! - `testing` (requires `testing` feature): batteries-included test fixtures (`since 0.15.0` · **wasm-supported**; scheduler store fixtures are native only). Import explicitly with `use cano::testing::*;` — it is deliberately **not** in the [`prelude`] so production code never picks it up by accident.
+//! - `testing` (requires `testing` feature): batteries-included test fixtures (`InMemoryCheckpointStore`, `FailingCheckpointStore`, `StubTask`, `FailNTimesTask`, `RecordingObserver` with `to_mermaid` / `to_dot`, and contract assertions; `since 0.15.0` · **wasm-supported**; scheduler store fixtures are native only). Import explicitly with `use cano::testing::*;` — it is deliberately **not** in the [`prelude`] so production code never picks it up by accident.
 //! - [`error`]: [`CanoError`] variants and the [`CanoResult`] alias (`since 0.1.0` · **wasm-supported**)
 //!
 //! ## Cargo Features & WebAssembly Support

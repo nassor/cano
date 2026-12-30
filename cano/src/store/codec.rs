@@ -3,8 +3,12 @@
 //!
 //! A V1 payload is [`ROW_TAG_V1`] followed by `postcard(StoredRow)`.
 //! A V2 payload is [`ROW_TAG_V2`] followed by a 16-byte little-endian `write_id` (`u128`)
-//! and `postcard(StoredRow)`. The row's `sequence` is not part of the payload: every
-//! store carries it in its key.
+//! and `postcard(StoredRow)`.
+//! A V3 payload is [`ROW_TAG_V3`] followed by `postcard(StoredRowV3)` (adds `created_at_ms`).
+//! A V4 payload is [`ROW_TAG_V4`] followed by a 16-byte `write_id` and `postcard(StoredRowV3)`.
+//! A V5 payload is [`ROW_TAG_V5`] followed by `postcard(StoredRowV5)` (adds `metadata`).
+//! A V6 payload is [`ROW_TAG_V6`] followed by a 16-byte `write_id` and `postcard(StoredRowV5)`.
+//! The row's `sequence` is not part of the payload: every store carries it in its key.
 
 use std::collections::BTreeMap;
 

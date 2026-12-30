@@ -288,7 +288,24 @@ where
 }
 
 /// Bridges a concrete [`CompensatableTask`] to the object-safe [`ErasedCompensatable`].
-pub(crate) struct CompensatableAdapter<T>(pub Arc<T>);
+pub(crate) struct CompensatableAdapter<T> {
+    pub(crate) task: Arc<T>,
+    pub(crate) attempt_timeout: Option<std::time::Duration>,
+}
+
+impl<T> CompensatableAdapter<T> {
+    pub(crate) fn new<TState>(task: Arc<T>) -> Self
+    where
+        TState: Clone + fmt::Debug + Send + Sync + 'static,
+        T: CompensatableTask<TState>,
+    {
+        let attempt_timeout = task.config().attempt_timeout;
+        Self {
+            task,
+            attempt_timeout,
+        }
+    }
+}
 
 impl<TState, T> ErasedCompensatable<TState> for CompensatableAdapter<T>
 where
@@ -296,15 +313,15 @@ where
     T: CompensatableTask<TState> + 'static,
 {
     fn config(&self) -> TaskConfig {
-        self.0.config()
+        self.task.config()
     }
 
     fn compensate_config(&self) -> TaskConfig {
-        self.0.compensate_config()
+        self.task.compensate_config()
     }
 
     fn run<'a>(&'a self, res: &'a Resources) -> ForwardRunFuture<'a, TState> {
-        let attempt_timeout = self.0.config().attempt_timeout;
+        let attempt_timeout = self.attempt_timeout;
         Box::pin(async move {
             // Apply the user's `attempt_timeout` *only* to the forward call.
             // `StateEntry::compensatable` strips it from the config passed to
@@ -314,14 +331,14 @@ where
             // recovery path, since the compensation entry isn't persisted
             // until the forward call succeeds. See `run_inline_compensate`'s
             // docstring for the cancel-safety rationale.
-            let forward_fut = self.0.run(res);
+            let forward_fut = self.task.run(res);
             let (state, output) = match attempt_timeout {
                 Some(d) => match crate::rt::timeout(d, forward_fut).await {
                     Ok(inner) => inner?,
                     Err(_) => {
                         return Err(CanoError::timeout(format!(
                             "compensatable task `{}` forward run exceeded attempt_timeout {d:?}",
-                            self.0.name()
+                            self.task.name()
                         )));
                     }
                 },
@@ -334,13 +351,18 @@ where
                     // real-world side effect, but the output can't be persisted
                     // for crash-recovery rollback. Run `compensate` inline with
                     // the typed output to undo the side effect now, then surface
-                    // the failure to the FSM so the compensation drain doesn't
-                    // try to compensate again.
+                    // a non-retryable failure so the retry loop never re-runs
+                    // the committed forward call.
                     let serialize_err = CanoError::task_execution(format!(
                         "serialize compensation output for `{}`: {serialize_err}",
-                        self.0.name()
+                        self.task.name()
                     ));
-                    Err(run_inline_compensate(self.0.as_ref(), res, output, serialize_err).await)
+                    let err =
+                        run_inline_compensate(self.task.as_ref(), res, output, serialize_err).await;
+                    Err(match err {
+                        e @ CanoError::CompensationFailed { .. } => e,
+                        other => CanoError::permanent(other),
+                    })
                 }
             }
         })
@@ -351,10 +373,10 @@ where
             let output: T::Output = serde_json::from_slice(output_blob).map_err(|e| {
                 CanoError::generic(format!(
                     "deserialize compensation output for `{}`: {e}",
-                    self.0.name()
+                    self.task.name()
                 ))
             })?;
-            self.0.compensate(res, output).await
+            self.task.compensate(res, output).await
         })
     }
 }
@@ -485,10 +507,10 @@ mod tests {
     #[test]
     fn config_delegates_to_the_inner_task() {
         let l = log();
-        let adapter = CompensatableAdapter(Arc::new(Comp::ok(1, &l)));
+        let adapter = CompensatableAdapter::new(Arc::new(Comp::ok(1, &l)));
         assert!(adapter.config().attempt_timeout.is_none());
 
-        let slow = CompensatableAdapter(Arc::new(SlowTask));
+        let slow = CompensatableAdapter::new(Arc::new(SlowTask));
         assert_eq!(
             slow.config().attempt_timeout,
             Some(Duration::from_millis(20))
@@ -500,7 +522,7 @@ mod tests {
     #[tokio::test]
     async fn forward_success_serializes_output_and_round_trips_through_compensate() {
         let l = log();
-        let adapter = CompensatableAdapter(Arc::new(Comp::ok(42, &l)));
+        let adapter = CompensatableAdapter::new(Arc::new(Comp::ok(42, &l)));
         let res = Resources::new();
 
         let (state, blob) = adapter.run(&res).await.expect("forward run ok");
@@ -523,7 +545,7 @@ mod tests {
         let l = log();
         let mut task = Comp::ok(1, &l);
         task.forward_err = true;
-        let adapter = CompensatableAdapter(Arc::new(task));
+        let adapter = CompensatableAdapter::new(Arc::new(task));
         let res = Resources::new();
 
         let err = adapter.run(&res).await.unwrap_err();
@@ -538,7 +560,7 @@ mod tests {
     async fn forward_run_respects_attempt_timeout() {
         // SlowTask sleeps 5s with a 20ms attempt_timeout -> the forward run is cancelled and the
         // adapter reports a timeout. Asserts the error kind (not a duration) so it can't flake.
-        let adapter = CompensatableAdapter(Arc::new(SlowTask));
+        let adapter = CompensatableAdapter::new(Arc::new(SlowTask));
         let res = Resources::new();
         let err = adapter.run(&res).await.unwrap_err();
         assert!(
@@ -570,7 +592,7 @@ mod tests {
     #[tokio::test]
     async fn unserializable_output_runs_inline_compensate() {
         let l = log();
-        let adapter = CompensatableAdapter(Arc::new(UnserTask {
+        let adapter = CompensatableAdapter::new(Arc::new(UnserTask {
             log: Arc::clone(&l),
         }));
         let res = Resources::new();
@@ -625,7 +647,7 @@ mod tests {
     #[tokio::test]
     async fn compensate_with_corrupt_blob_errors() {
         let l = log();
-        let adapter = CompensatableAdapter(Arc::new(Comp::ok(1, &l)));
+        let adapter = CompensatableAdapter::new(Arc::new(Comp::ok(1, &l)));
         let res = Resources::new();
 
         let err = adapter
@@ -640,5 +662,67 @@ mod tests {
             l.lock().unwrap().is_empty(),
             "compensate body must not run when the blob can't be deserialized"
         );
+    }
+
+    #[tokio::test]
+    async fn serialize_failure_with_inline_compensate_is_not_retried_under_fixed_retry() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingUnser {
+            fwd_calls: Arc<AtomicUsize>,
+            log: Arc<Mutex<Vec<u32>>>,
+        }
+
+        #[crate::saga::task]
+        impl CompensatableTask<S> for CountingUnser {
+            type Output = Unserializable;
+            async fn run(&self, _res: &Resources) -> Result<(S, Unserializable), CanoError> {
+                self.fwd_calls.fetch_add(1, Ordering::SeqCst);
+                Ok((S::B, Unserializable))
+            }
+            async fn compensate(
+                &self,
+                _res: &Resources,
+                _output: Unserializable,
+            ) -> Result<(), CanoError> {
+                self.log.lock().unwrap().push(999);
+                Ok(())
+            }
+        }
+
+        struct Unserializable;
+        impl serde::Serialize for Unserializable {
+            fn serialize<Ser: serde::Serializer>(&self, _: Ser) -> Result<Ser::Ok, Ser::Error> {
+                Err(serde::ser::Error::custom("cannot serialize"))
+            }
+        }
+        impl<'de> serde::Deserialize<'de> for Unserializable {
+            fn deserialize<D: serde::Deserializer<'de>>(_: D) -> Result<Self, D::Error> {
+                Err(serde::de::Error::custom("cannot deserialize"))
+            }
+        }
+
+        let l = log();
+        let fwd_calls = Arc::new(AtomicUsize::new(0));
+        let adapter = CompensatableAdapter::new(Arc::new(CountingUnser {
+            fwd_calls: Arc::clone(&fwd_calls),
+            log: Arc::clone(&l),
+        }));
+        let cfg = TaskConfig::new().with_fixed_retry(3, std::time::Duration::from_millis(1));
+        let res = Resources::new();
+        let err = crate::task::run_with_retries(&cfg, || adapter.run(&res))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            fwd_calls.load(Ordering::SeqCst),
+            1,
+            "serialize failure + inline compensate must not be retried: {err}"
+        );
+        assert!(
+            matches!(err, CanoError::Permanent(_)),
+            "expected Permanent wrapping serialize failure, got: {err:?}"
+        );
+        assert_eq!(*l.lock().unwrap(), vec![999]);
     }
 }

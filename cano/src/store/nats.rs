@@ -13,8 +13,9 @@
 //!
 //! The checkpoint bucket, `cano_checkpoints` by default (its stream is `KV_cano_checkpoints`), holds
 //! every run. Each row is one key, `{workflow_id}.{sequence}` with the sequence in decimal,
-//! whose value is a two-byte `CW` tag, a random 16-byte write id and the
-//! [postcard](https://docs.rs/postcard) encoding of the row. Workflow id bytes outside `[A-Za-z0-9_-]` are written as
+//! whose value is a two-byte `C6` tag (`ROW_TAG_V6`), a random 16-byte write id and the
+//! [postcard](https://docs.rs/postcard) encoding of the row (earlier `V2`/`V4` payloads remain
+//! readable). Workflow id bytes outside `[A-Za-z0-9_-]` are written as
 //! `=` and two uppercase hex digits, so `order-1` stays `order-1` and `order.2` becomes
 //! `order=2E2`; the empty id is `=`. Keep ids to a few hundred bytes: a key is a NATS
 //! subject, and the server limits subject length.
@@ -71,7 +72,7 @@
 //!
 //! An `Err` from `append` after a timeout does not prove the row is absent: the server may
 //! have stored it after the client gave up, and `async-nats` sends a buffered publish once
-//! it reconnects. Each `append` stamps a fresh 128-bit `write_id` (`ROW_TAG_V2`), so a
+//! it reconnects. Each `append` stamps a fresh 128-bit `write_id` (`ROW_TAG_V6`), so a
 //! retried `append` treats a stored row at its key as its own earlier write only when its
 //! full payload — `write_id` included — matches; a rival's identical row is a conflict.
 //!
@@ -441,6 +442,9 @@ impl NatsStore {
     }
 
     async fn list_runs_once(&self, filter: &RunFilter) -> Result<Vec<RunSummary>, Failure> {
+        if filter.limit == Some(0) {
+            return Ok(Vec::new());
+        }
         self.ensure_connected("list_runs", CanoError::checkpoint_store)?;
         let consumer = self
             .kv
@@ -486,7 +490,7 @@ impl NatsStore {
             .messages()
             .await
             .map_err(|e| transient("list_runs", e))?;
-        let mut grouped: std::collections::BTreeMap<String, Vec<CheckpointRow>> =
+        let mut grouped: std::collections::BTreeMap<String, crate::checkpoint::RunSummaryBuilder> =
             std::collections::BTreeMap::new();
         loop {
             let next = match tokio::time::timeout(LOAD_POLL_INTERVAL, messages.next()).await {
@@ -522,7 +526,7 @@ impl NatsStore {
                 {
                     let row = codec::decode(&wf_id, sequence, &message.payload)
                         .map_err(Failure::fatal)?;
-                    grouped.entry(wf_id).or_default().push(row);
+                    grouped.entry(wf_id).or_default().push(&row);
                 }
             }
             if pending == 0 {
@@ -530,14 +534,14 @@ impl NatsStore {
             }
         }
         let mut results = Vec::new();
-        for (wf_id, rows) in grouped {
-            if let Some(summary) = RunSummary::from_rows(wf_id, &rows)
+        for (wf_id, builder) in grouped {
+            if filter.limit.is_some_and(|l| results.len() >= l) {
+                break;
+            }
+            if let Some(summary) = builder.finish(wf_id)
                 && filter.matches(&summary)
             {
                 results.push(summary);
-                if filter.limit.is_some_and(|l| results.len() >= l) {
-                    break;
-                }
             }
         }
         Ok(results)
@@ -723,10 +727,36 @@ impl CheckpointStore for NatsStore {
         let summaries = self
             .list_runs(&RunFilter::new().with_older_than_ms(cutoff_ms))
             .await?;
+        let ids: Vec<String> = summaries
+            .into_iter()
+            .filter(|s| s.updated_at_ms > 0)
+            .map(|s| s.workflow_id)
+            .collect();
+        if ids.is_empty() {
+            return Ok(0);
+        }
         let mut pruned = 0u64;
-        for summary in summaries {
-            self.clear(&summary.workflow_id).await?;
-            pruned += 1;
+        let mut stream = futures_util::stream::iter(ids)
+            .map(|wf_id| async move {
+                retry::run(&self.retry, |_| {
+                    retry::bounded("nats clear", self.operation_timeout, async {
+                        self.ensure_connected("clear", CanoError::checkpoint_store)?;
+                        self.kv
+                            .stream
+                            .purge()
+                            .filter(run_filter(&self.kv.prefix, &encode_id(&wf_id)))
+                            .await
+                            .map(|resp| resp.purged > 0)
+                            .map_err(|e| classify_purge_error("clear", &e))
+                    })
+                })
+                .await
+            })
+            .buffer_unordered(8);
+        while let Some(res) = stream.next().await {
+            if res? {
+                pruned += 1;
+            }
         }
         Ok(pruned)
     }

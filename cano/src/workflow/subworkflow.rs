@@ -9,7 +9,9 @@ use std::sync::Arc;
 use crate::error::CanoError;
 use crate::resource::Resources;
 use crate::task::{Task, TaskConfig};
-use crate::workflow::{RunOptions, Workflow};
+use crate::workflow::{Registrable, RunOptions, StateEntry, Workflow};
+use futures_util::future::BoxFuture;
+use tokio_util::sync::CancellationToken;
 
 /// Wraps a child [`Workflow`] as a [`Task`] inside a parent workflow.
 ///
@@ -36,6 +38,7 @@ where
     map_exit: Arc<F>,
     name: Cow<'static, str>,
     config: TaskConfig,
+    base_lifecycle: bool,
     _parent: PhantomData<fn() -> TState>,
 }
 
@@ -52,6 +55,7 @@ where
             map_exit: Arc::clone(&self.map_exit),
             name: self.name.clone(),
             config: self.config.clone(),
+            base_lifecycle: self.base_lifecycle,
             _parent: PhantomData,
         }
     }
@@ -72,6 +76,7 @@ where
             map_exit: Arc::new(map_exit),
             name: Cow::Borrowed("subworkflow"),
             config: TaskConfig::new(),
+            base_lifecycle: true,
             _parent: PhantomData,
         }
     }
@@ -90,9 +95,107 @@ where
         self.config = config;
         self
     }
+
+    /// Control whether the child workflow runs `setup` / `teardown` on its own base
+    /// resources. Defaults to `true`. Set to `false` when multiple concurrent parent
+    /// runs share one child `Arc<Workflow>` whose lifecycle is managed externally via
+    /// [`Workflow::setup_resources`] / [`Workflow::teardown_resources`].
+    #[must_use]
+    pub fn with_base_lifecycle(mut self, run: bool) -> Self {
+        self.base_lifecycle = run;
+        self
+    }
+
+    async fn execute(
+        &self,
+        res: &Resources,
+        parent_token: Option<&CancellationToken>,
+        parent_budget: Option<(std::time::Instant, std::time::Duration)>,
+    ) -> Result<TState, CanoError> {
+        let mut opts = RunOptions::new().with_base_lifecycle(self.base_lifecycle);
+        opts.fallback_resources = Some(res.view_without_lifecycle());
+        if let Some(parent_meta) = res.metadata() {
+            for (k, v) in parent_meta {
+                opts = opts.with_metadata(k.clone(), v.clone());
+            }
+        }
+
+        if let Some(pid) = res.workflow_id() {
+            opts = opts.with_workflow_id(format!("{pid}/{}", self.name));
+        }
+        if let Some(token) = parent_token.or_else(|| res.cancellation_token()) {
+            opts = opts.with_token(token.child_token());
+        }
+        let parent_remaining = parent_budget
+            .map(|(start, limit)| {
+                start.checked_add(limit).map_or(limit, |d| {
+                    d.saturating_duration_since(std::time::Instant::now())
+                })
+            })
+            .or_else(|| res.run_context().and_then(|c| c.remaining_budget()));
+        let effective_budget = match (parent_remaining, self.child.total_timeout) {
+            (Some(p), Some(c)) => Some(p.min(c)),
+            (Some(p), None) => Some(p),
+            (None, Some(c)) => Some(c),
+            (None, None) => None,
+        };
+        if let Some(budget) = effective_budget {
+            opts = opts.with_total_timeout(budget);
+        }
+
+        let child_exit = Box::pin(
+            self.child
+                .orchestrate_or_resume_with(self.child_start.clone(), opts),
+        )
+        .await?;
+
+        if !self.child.exit_states.contains(&child_exit) {
+            return Err(CanoError::workflow(format!(
+                "subworkflow {:?} parked at suspend state {:?}; nested SuspendTask is not supported inside SubWorkflow",
+                self.name, child_exit
+            )));
+        }
+        (self.map_exit)(child_exit)
+    }
 }
 
-#[crate::task]
+/// Object-safe view of a [`SubWorkflow`] used by the engine's `Entry::SubWorkflow`
+/// dispatch arm so parent cancellation and total-timeout propagate cooperatively
+/// without dropping an in-flight child saga, stream flush, or resource teardown.
+pub(crate) trait ErasedSubWorkflow<TState>: Send + Sync
+where
+    TState: Clone + fmt::Debug + Send + Sync + 'static,
+{
+    fn has_checkpoint_store(&self) -> bool;
+
+    fn run_with_budget<'a>(
+        &'a self,
+        res: &'a Resources,
+        token: Option<&'a CancellationToken>,
+        budget: Option<(std::time::Instant, std::time::Duration)>,
+    ) -> BoxFuture<'a, Result<TState, CanoError>>;
+}
+
+impl<TState, TChildState, F> ErasedSubWorkflow<TState> for SubWorkflow<TState, TChildState, F>
+where
+    TState: Clone + fmt::Debug + Hash + Eq + Send + Sync + 'static,
+    TChildState: Clone + fmt::Debug + Hash + Eq + Send + Sync + 'static,
+    F: Fn(TChildState) -> Result<TState, CanoError> + Send + Sync + 'static,
+{
+    fn has_checkpoint_store(&self) -> bool {
+        self.child.checkpoint_store.is_some()
+    }
+
+    fn run_with_budget<'a>(
+        &'a self,
+        res: &'a Resources,
+        token: Option<&'a CancellationToken>,
+        budget: Option<(std::time::Instant, std::time::Duration)>,
+    ) -> BoxFuture<'a, Result<TState, CanoError>> {
+        Box::pin(self.execute(res, token, budget))
+    }
+}
+
 impl<TState, TChildState, F> Task<TState> for SubWorkflow<TState, TChildState, F>
 where
     TState: Clone + fmt::Debug + Hash + Eq + Send + Sync + 'static,
@@ -107,50 +210,29 @@ where
         self.name.clone()
     }
 
-    async fn run(&self, res: &Resources) -> Result<TState, CanoError> {
-        let mut opts = RunOptions::new().with_base_lifecycle(true);
-        opts.fallback_resources = Some(res.view_without_lifecycle());
-        if let Some(parent_meta) = res.metadata() {
-            for (k, v) in parent_meta {
-                opts = opts.with_metadata(k.clone(), v.clone());
-            }
-        }
+    fn run<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        res: &'life1 Resources,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<TState, CanoError>> + Send + 'async_trait>,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: Sync + 'async_trait,
+    {
+        Box::pin(self.execute(res, None, None))
+    }
+}
 
-        let child_id = res.workflow_id().map(|pid| format!("{pid}/{}", self.name));
-        if let Some(ref cid) = child_id {
-            opts = opts.with_workflow_id(cid.clone());
-        }
-        if let Some(token) = res.cancellation_token() {
-            opts = opts.with_token(token.child_token());
-        }
-        let parent_remaining = res.run_context().and_then(|c| c.remaining_budget());
-        let effective_budget = match (parent_remaining, self.child.total_timeout) {
-            (Some(p), Some(c)) => Some(p.min(c)),
-            (Some(p), None) => Some(p),
-            (None, Some(c)) => Some(c),
-            (None, None) => None,
-        };
-        if let Some(budget) = effective_budget {
-            opts = opts.with_total_timeout(budget);
-        }
-
-        let should_resume = if let (Some(store), Some(cid)) =
-            (self.child.checkpoint_store.as_ref(), child_id.as_deref())
-        {
-            !store.load_run(cid).await?.is_empty()
-        } else {
-            false
-        };
-
-        let child_exit = if should_resume {
-            let cid = child_id.expect("checked Some above");
-            self.child.resume_from_with(cid, opts).await?
-        } else {
-            self.child
-                .orchestrate_with(self.child_start.clone(), opts)
-                .await?
-        };
-        (self.map_exit)(child_exit)
+impl<TState, TChildState, F> Registrable<TState> for SubWorkflow<TState, TChildState, F>
+where
+    TState: Clone + fmt::Debug + Hash + Eq + Send + Sync + 'static,
+    TChildState: Clone + fmt::Debug + Hash + Eq + Send + Sync + 'static,
+    F: Fn(TChildState) -> Result<TState, CanoError> + Send + Sync + 'static,
+{
+    fn into_entry(self) -> StateEntry<TState> {
+        StateEntry::subworkflow(self)
     }
 }
 
@@ -483,6 +565,75 @@ mod tests {
         assert_eq!(
             child_rows[0].metadata.get("req_id").map(String::as_str),
             Some("req-7")
+        );
+    }
+
+    #[tokio::test]
+    async fn subworkflow_rejects_nested_suspend_task() {
+        let store = Arc::new(InMemoryCheckpointStore::new());
+        struct Park;
+        #[crate::task::suspend]
+        impl crate::task::SuspendTask<Child> for Park {
+            type Input = ();
+            async fn suspend(&self, _res: &Resources) -> Result<(), CanoError> {
+                Ok(())
+            }
+            async fn resume(&self, _res: &Resources, _in: ()) -> Result<Child, CanoError> {
+                Ok(Child::Finished)
+            }
+        }
+        let child = Arc::new(
+            Workflow::bare()
+                .register(Child::Init, Park)
+                .add_exit_state(Child::Finished)
+                .with_checkpoint_store(store),
+        );
+        let parent = Workflow::bare()
+            .register(
+                Parent::Start,
+                SubWorkflow::new(child, Child::Init, |_| Ok(Parent::Done)).with_name("parker"),
+            )
+            .add_exit_state(Parent::Done)
+            .with_workflow_id("p");
+        let err = parent.orchestrate(Parent::Start).await.unwrap_err();
+        assert!(
+            err.to_string().to_lowercase().contains("suspend"),
+            "expected nested suspend error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn duplicate_checkpointed_subworkflow_names_fail_validate() {
+        struct NoopChild;
+        #[crate::task]
+        impl Task<Child> for NoopChild {
+            async fn run(&self) -> Result<Child, CanoError> {
+                Ok(Child::Finished)
+            }
+        }
+        let store = Arc::new(InMemoryCheckpointStore::new());
+        let mk_child = || {
+            Arc::new(
+                Workflow::bare()
+                    .register(Child::Init, NoopChild)
+                    .add_exit_state(Child::Finished)
+                    .with_checkpoint_store(store.clone()),
+            )
+        };
+        let parent = Workflow::bare()
+            .register(
+                Parent::Start,
+                SubWorkflow::new(mk_child(), Child::Init, |_| Ok(Parent::Done)).with_name("dup"),
+            )
+            .register(
+                Parent::Sub,
+                SubWorkflow::new(mk_child(), Child::Init, |_| Ok(Parent::Done)).with_name("dup"),
+            )
+            .add_exit_state(Parent::Done);
+        let err = parent.validate().unwrap_err();
+        assert!(
+            err.to_string().contains("dup"),
+            "expected duplicate subworkflow name error, got: {err}"
         );
     }
 }

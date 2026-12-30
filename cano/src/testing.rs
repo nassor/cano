@@ -304,6 +304,7 @@ impl RecordingObserver {
         if states.is_empty() {
             return out;
         }
+        let esc = |s: &str| s.replace('"', "&quot;").replace(['\r', '\n'], " ");
         let mut ids: HashMap<&str, String> = HashMap::new();
         fn node_id<'a>(ids: &mut HashMap<&'a str, String>, label: &'a str) -> String {
             if let Some(existing) = ids.get(label) {
@@ -326,7 +327,7 @@ impl RecordingObserver {
         if states.len() == 1 {
             let label = states[0].as_str();
             let id = node_id(&mut ids, label);
-            let escaped = label.replace('"', "\\\"");
+            let escaped = esc(label);
             out.push_str(&format!("    {id}[\"{escaped}\"]\n"));
             return out;
         }
@@ -335,8 +336,8 @@ impl RecordingObserver {
             let to_label = pair[1].as_str();
             let from_id = node_id(&mut ids, from_label);
             let to_id = node_id(&mut ids, to_label);
-            let from_esc = from_label.replace('"', "\\\"");
-            let to_esc = to_label.replace('"', "\\\"");
+            let from_esc = esc(from_label);
+            let to_esc = esc(to_label);
             out.push_str(&format!(
                 "    {from_id}[\"{from_esc}\"] --> {to_id}[\"{to_esc}\"]\n"
             ));
@@ -348,7 +349,12 @@ impl RecordingObserver {
     pub fn to_dot(&self) -> String {
         let states = self.states_entered();
         let mut out = String::from("digraph workflow {\n");
-        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+        let esc = |s: &str| {
+            s.replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\r', "\\r")
+                .replace('\n', "\\n")
+        };
         if states.len() == 1 {
             out.push_str(&format!("    \"{}\";\n", esc(&states[0])));
         } else {
@@ -536,7 +542,8 @@ impl CheckpointStore for InMemoryCheckpointStore {
             .iter()
             .filter_map(|(id, rows)| {
                 let summary = RunSummary::from_rows(id.clone(), rows)?;
-                (summary.updated_at_ms < cutoff_ms).then_some(id.clone())
+                (summary.updated_at_ms > 0 && summary.updated_at_ms < cutoff_ms)
+                    .then_some(id.clone())
             })
             .collect();
         let count = doomed.len() as u64;
@@ -549,6 +556,7 @@ impl CheckpointStore for InMemoryCheckpointStore {
 
 /// Fault-injection wrapper around any [`CheckpointStore`] (defaults to
 /// [`InMemoryCheckpointStore`]).
+#[derive(Debug)]
 pub struct FailingCheckpointStore<S = InMemoryCheckpointStore> {
     inner: S,
     next_append_err: Mutex<Option<String>>,
@@ -606,6 +614,14 @@ impl<S: CheckpointStore> FailingCheckpointStore<S> {
     /// Fail the very next `clear` call with `message`.
     pub fn fail_next_clear(&self, message: impl Into<String>) {
         *self.next_clear_err.lock() = Some(message.into());
+    }
+
+    /// Clear all pending fault-injection rules.
+    pub fn clear_faults(&self) {
+        *self.next_append_err.lock() = None;
+        *self.fail_after_appends.lock() = None;
+        *self.next_load_err.lock() = None;
+        *self.next_clear_err.lock() = None;
     }
 }
 
@@ -1044,7 +1060,13 @@ pub async fn assert_checkpoint_store_contract(store: &dyn CheckpointStore, names
         CheckpointRow::new(2, "Step", "stepper").with_cursor(vec![]),
         CheckpointRow::new(3, "Wait", "approval").suspended(),
         CheckpointRow::new(4, "Wait", "approval").with_resume_input(br#"{"ok":true}"#.to_vec()),
-        CheckpointRow::new(5, "Ünïcode ✓ state", "task 'quoted' \"x\"")
+        CheckpointRow::new(5, "Board", "t5").with_state_snapshot(br#"{"k":1}"#.to_vec()),
+        CheckpointRow::new(6, "Sleep", "timer").with_timer_deadline(123_456),
+        CheckpointRow::new(7, "Pay", "charge").compensation_started("boom"),
+        CheckpointRow::new(8, "Pay", "charge").compensated(Some(1)),
+        CheckpointRow::new(9, "Wait", "approval").suspend_expired(),
+        CheckpointRow::new(10, "ZeroTs", "t10").with_created_at_ms(0),
+        CheckpointRow::new(11, "Ünïcode ✓ state", "task 'quoted' \"x\"")
             .with_workflow_version(u32::MAX),
     ];
     for row in &expected {
@@ -1353,60 +1375,77 @@ pub async fn assert_checkpoint_store_contract(store: &dyn CheckpointStore, names
     )
     .await;
     let prefix = format!("{namespace}/list/");
-    let listed = must(
-        "list_runs",
-        "prefix",
-        store.list_runs(&RunFilter::new().with_prefix(&prefix)),
-    )
-    .await;
-    assert_eq!(
-        listed
-            .iter()
-            .map(|s| s.workflow_id.as_str())
-            .collect::<Vec<_>>(),
-        vec![list_a.as_str(), list_b.as_str()]
-    );
-    let suspended = must(
-        "list_runs",
-        "status",
-        store.list_runs(
-            &RunFilter::new()
-                .with_prefix(&prefix)
-                .with_status(crate::checkpoint::RunStatus::Suspended),
-        ),
-    )
-    .await;
-    assert_eq!(suspended.len(), 1);
-    assert_eq!(suspended[0].workflow_id, list_a);
-    let older = must(
-        "list_runs",
-        "older_than_ms",
-        store.list_runs(
-            &RunFilter::new()
-                .with_prefix(&prefix)
-                .with_older_than_ms(2_000),
-        ),
-    )
-    .await;
-    assert_eq!(older.len(), 1);
-    assert_eq!(older[0].workflow_id, list_a);
-    let limited = must(
-        "list_runs",
-        "limit",
-        store.list_runs(&RunFilter::new().with_prefix(&prefix).with_limit(1)),
-    )
-    .await;
-    assert_eq!(limited.len(), 1);
+    match store
+        .list_runs(&RunFilter::new().with_prefix(&prefix))
+        .await
+    {
+        Err(e) if e.message().contains("not implemented") => {
+            // Optional method not overridden by this store.
+        }
+        Err(e) => panic!("list_runs (prefix) failed: {e}"),
+        Ok(listed) => {
+            assert_eq!(
+                listed
+                    .iter()
+                    .map(|s| s.workflow_id.as_str())
+                    .collect::<Vec<_>>(),
+                vec![list_a.as_str(), list_b.as_str()]
+            );
+            let suspended = must(
+                "list_runs",
+                "status",
+                store.list_runs(
+                    &RunFilter::new()
+                        .with_prefix(&prefix)
+                        .with_status(crate::checkpoint::RunStatus::Suspended),
+                ),
+            )
+            .await;
+            assert_eq!(suspended.len(), 1);
+            assert_eq!(suspended[0].workflow_id, list_a);
+            let older = must(
+                "list_runs",
+                "older_than_ms",
+                store.list_runs(
+                    &RunFilter::new()
+                        .with_prefix(&prefix)
+                        .with_older_than_ms(2_000),
+                ),
+            )
+            .await;
+            assert_eq!(older.len(), 1);
+            assert_eq!(older[0].workflow_id, list_a);
+            let limited = must(
+                "list_runs",
+                "limit",
+                store.list_runs(&RunFilter::new().with_prefix(&prefix).with_limit(1)),
+            )
+            .await;
+            assert_eq!(limited.len(), 1);
+            let zero_limited = must(
+                "list_runs",
+                "limit(0)",
+                store.list_runs(&RunFilter::new().with_prefix(&prefix).with_limit(0)),
+            )
+            .await;
+            assert!(
+                zero_limited.is_empty(),
+                "limit(0) must return no runs, got {}",
+                zero_limited.len()
+            );
+        }
+    }
     for wf in [&list_a, &list_b, &list_c] {
         must("list_runs cleanup", "clear", store.clear(wf)).await;
     }
 
     // 13. CheckpointRow metadata round-trips through append/load_run, and prune_older_than
-    //     removes only runs whose latest timestamp is strictly older than cutoff_ms.
+    //     removes only runs whose latest timestamp is > 0 and strictly older than cutoff_ms.
     let meta_id = id("meta");
     let old_id = id("prune/old");
     let new_id = id("prune/new");
-    for wf in [&meta_id, &old_id, &new_id] {
+    let legacy_id = id("prune/legacy");
+    for wf in [&meta_id, &old_id, &new_id, &legacy_id] {
         must("metadata/prune setup", "clear", store.clear(wf)).await;
     }
     let meta_row = CheckpointRow::new(0, "Meta", "t")
@@ -1441,21 +1480,43 @@ pub async fn assert_checkpoint_store_contract(store: &dyn CheckpointStore, names
         ),
     )
     .await;
-    if let Ok(pruned) = store.prune_older_than(2_000).await {
-        assert!(pruned >= 1, "prune_older_than must prune old runs");
-        assert!(
-            must("prune", "load old", store.load_run(&old_id))
-                .await
-                .is_empty()
-        );
-        assert_eq!(
-            must("prune", "load new", store.load_run(&new_id))
-                .await
-                .len(),
-            1
-        );
+    must(
+        "prune",
+        "append legacy",
+        store.append(
+            &legacy_id,
+            CheckpointRow::new(0, "Legacy", "t").with_created_at_ms(0),
+        ),
+    )
+    .await;
+    match store.prune_older_than(2_000).await {
+        Err(e) if e.message().contains("not implemented") => {
+            // Optional method not overridden by this store.
+        }
+        Err(e) => panic!("prune_older_than failed: {e}"),
+        Ok(pruned) => {
+            assert!(pruned >= 1, "prune_older_than must prune old runs");
+            assert!(
+                must("prune", "load old", store.load_run(&old_id))
+                    .await
+                    .is_empty()
+            );
+            assert_eq!(
+                must("prune", "load new", store.load_run(&new_id))
+                    .await
+                    .len(),
+                1
+            );
+            assert_eq!(
+                must("prune", "load legacy", store.load_run(&legacy_id))
+                    .await
+                    .len(),
+                1,
+                "legacy created_at_ms == 0 row must not be pruned"
+            );
+        }
     }
-    for wf in [&meta_id, &old_id, &new_id] {
+    for wf in [&meta_id, &old_id, &new_id, &legacy_id] {
         must("metadata/prune cleanup", "clear", store.clear(wf)).await;
     }
 
@@ -1744,5 +1805,68 @@ mod tests {
     #[tokio::test]
     async fn in_memory_store_meets_the_checkpoint_store_contract() {
         assert_checkpoint_store_contract(&InMemoryCheckpointStore::new(), "contract").await;
+    }
+
+    #[tokio::test]
+    async fn minimal_three_method_store_passes_checkpoint_store_contract() {
+        #[derive(Default)]
+        struct MinimalStore(
+            std::sync::Mutex<std::collections::HashMap<String, Vec<CheckpointRow>>>,
+        );
+        #[crate::checkpoint_store]
+        impl MinimalStore {
+            async fn append(&self, workflow_id: &str, row: CheckpointRow) -> Result<(), CanoError> {
+                let mut map = self.0.lock().unwrap();
+                let rows = map.entry(workflow_id.to_string()).or_default();
+                if rows.iter().any(|r| r.sequence == row.sequence) {
+                    return Err(CanoError::checkpoint_store("duplicate sequence"));
+                }
+                rows.push(row);
+                Ok(())
+            }
+            async fn load_run(&self, workflow_id: &str) -> Result<Vec<CheckpointRow>, CanoError> {
+                let mut rows = self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .get(workflow_id)
+                    .cloned()
+                    .unwrap_or_default();
+                rows.sort_by_key(|r| r.sequence);
+                Ok(rows)
+            }
+            async fn clear(&self, workflow_id: &str) -> Result<(), CanoError> {
+                self.0.lock().unwrap().remove(workflow_id);
+                Ok(())
+            }
+        }
+        assert_checkpoint_store_contract(&MinimalStore::default(), "minimal").await;
+    }
+
+    #[test]
+    fn to_mermaid_and_to_dot_escape_quotes_and_newlines() {
+        let obs = RecordingObserver::new();
+        obs.on_state_enter("a\"b\nc");
+        obs.on_state_enter("d\re");
+        let mermaid = obs.to_mermaid();
+        assert!(mermaid.contains("&quot;"), "mermaid={mermaid}");
+        assert!(!mermaid.contains("\nc"), "mermaid={mermaid}");
+        let dot = obs.to_dot();
+        assert!(!dot.contains('\r'), "dot={dot}");
+        assert!(!dot.contains("a\"b\n"), "dot={dot}");
+    }
+
+    #[tokio::test]
+    async fn in_memory_store_list_runs_limit_zero_returns_empty() {
+        let store = InMemoryCheckpointStore::new();
+        store
+            .append("run-1", CheckpointRow::new(0, "Start", "t"))
+            .await
+            .unwrap();
+        let listed = store
+            .list_runs(&crate::checkpoint::RunFilter::new().with_limit(0))
+            .await
+            .unwrap();
+        assert!(listed.is_empty());
     }
 }
