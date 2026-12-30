@@ -366,17 +366,31 @@ impl NatsStore {
             .ok_or_else(|| Failure::fatal(make_error(format!("nats {op}: invalid ts {ts:?}"))))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn append_once(
         &self,
         workflow_id: &str,
         sequence: u64,
         key: &str,
         payload: &Bytes,
+        fencing_token: Option<u64>,
         target_rev: &AtomicU64,
         sent: &AtomicBool,
     ) -> Result<(), Failure> {
         self.ensure_connected("append", CanoError::checkpoint_store)?;
         self.check_max_payload(payload.len(), "append", CanoError::checkpoint_store)?;
+        if let Some(ft) = fencing_token
+            && !sent.load(Ordering::Relaxed)
+        {
+            let existing = self.load_once(workflow_id).await?;
+            if (sequence > 0 && existing.is_empty())
+                || existing
+                    .iter()
+                    .any(|r| r.fencing_token.is_some_and(|e| e > ft))
+            {
+                return Err(Failure::fatal(conflict_error(workflow_id, sequence)));
+            }
+        }
         // Revision 0 means "the subject has no message". `kv.create` is not used: it
         // re-reads the key after any failed publish and so reports its own lost-ack write
         // as `AlreadyExists`.
@@ -1011,6 +1025,7 @@ impl NatsStore {
 impl CheckpointStore for NatsStore {
     async fn append(&self, workflow_id: &str, row: CheckpointRow) -> Result<(), CanoError> {
         let sequence = row.sequence;
+        let fencing_token = row.fencing_token;
         let key = format!("{}.{sequence}", encode_id(workflow_id));
         let write_id = rand::random::<u128>();
         let payload = Bytes::from(codec::encode_with_write_id(row, write_id)?);
@@ -1022,7 +1037,15 @@ impl CheckpointStore for NatsStore {
             retry::bounded(
                 "nats append",
                 self.operation_timeout,
-                self.append_once(workflow_id, sequence, key, payload, target_rev, sent),
+                self.append_once(
+                    workflow_id,
+                    sequence,
+                    key,
+                    payload,
+                    fencing_token,
+                    target_rev,
+                    sent,
+                ),
             )
         })
         .await

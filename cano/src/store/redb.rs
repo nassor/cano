@@ -178,6 +178,7 @@ fn stored_to_row(
         created_at_ms: 0,
         metadata: std::collections::BTreeMap::new(),
         state_snapshot: None,
+        fencing_token: None,
     }
 }
 
@@ -376,6 +377,7 @@ fn exe_name() -> Option<OsString> {
 impl CheckpointStore for RedbStore {
     async fn append(&self, workflow_id: &str, row: CheckpointRow) -> Result<(), CanoError> {
         let sequence = row.sequence;
+        let fencing_token = row.fencing_token;
         // Serialize *before* handing off to the blocking thread so heap
         // allocation does not hold the redb write lock open. On failure the
         // transaction is never begun, avoiding unnecessary lock contention.
@@ -403,6 +405,20 @@ impl CheckpointStore for RedbStore {
             }
             {
                 let mut table = tx.open_table(CHECKPOINTS).map_err(redb_err)?;
+                if let Some(ft) = fencing_token {
+                    let mut saw_any = false;
+                    for entry in table.range(workflow_range(&wf_id)).map_err(redb_err)? {
+                        saw_any = true;
+                        let (key, value) = entry.map_err(redb_err)?;
+                        let existing = decode_redb_row(&wf_id, key.value().1, value.value())?;
+                        if existing.fencing_token.is_some_and(|e| e > ft) {
+                            return Err(conflict_error(&wf_id, sequence));
+                        }
+                    }
+                    if sequence > 0 && !saw_any {
+                        return Err(conflict_error(&wf_id, sequence));
+                    }
+                }
                 // Reject a duplicate `(workflow_id, sequence)`: `insert` would silently
                 // overwrite the existing row. That only happens when two runs share a
                 // `workflow_id` (a misuse — `resume_from` the existing run, or `clear` it

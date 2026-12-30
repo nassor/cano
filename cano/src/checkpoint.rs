@@ -169,6 +169,11 @@ pub struct CheckpointRow {
     /// blackboard mutations never tear on crash.
     #[serde(default)]
     pub state_snapshot: Option<Vec<u8>>,
+    /// Optional monotonic scheduler lease fencing token attached to this row. When set,
+    /// stores reject stale appends where an existing row holds a higher token or where
+    /// `sequence > 0` targets an empty (already-cleared) run.
+    #[serde(default)]
+    pub fencing_token: Option<u64>,
 }
 
 impl CheckpointRow {
@@ -184,6 +189,7 @@ impl CheckpointRow {
             created_at_ms: crate::rt::unix_millis_now(),
             metadata: BTreeMap::new(),
             state_snapshot: None,
+            fencing_token: None,
         }
     }
 
@@ -330,6 +336,13 @@ impl CheckpointRow {
         self
     }
 
+    /// Attach a monotonic lease fencing token to this row so stores reject stale
+    /// zombie-worker appends.
+    pub fn with_fencing_token(mut self, token: u64) -> Self {
+        self.fencing_token = Some(token);
+        self
+    }
+
     /// Whether `self` matches `expected` across every durable identity field
     /// (preventing cross-run ABA collisions when a reused `workflow_id` restarts at
     /// sequence `0`).
@@ -342,6 +355,7 @@ impl CheckpointRow {
             && self.created_at_ms == expected.created_at_ms
             && self.output_blob == expected.output_blob
             && self.state_snapshot == expected.state_snapshot
+            && self.fencing_token == expected.fencing_token
     }
 
     /// Merge all entries from `metadata` into this row's metadata map.
@@ -559,8 +573,12 @@ impl RunFilter {
 ///   reject a duplicate `(workflow_id, row.sequence)`** with an `Err` rather than
 ///   overwriting the existing row — the engine assigns sequences densely from `0`, so a
 ///   collision means two runs are sharing a `workflow_id` (a misuse: resume the existing
-///   run, or [`clear`](Self::clear) it first). A legitimate [`resume_from`] only ever
-///   appends sequences past the last persisted one, so it never collides.
+///   run, or [`clear`](Self::clear) it first). When `row.fencing_token` is `Some(ft)`,
+///   implementations also reject any append where an existing row in the run carries a
+///   higher fencing token or where `row.sequence > 0` targets an empty (cleared) run,
+///   preventing paused zombie workers from corrupting cleared or restarted runs. A
+///   legitimate [`resume_from`] only ever appends sequences past the last persisted one,
+///   so it never collides.
 /// - [`load_run`](Self::load_run) returns every row ever appended for
 ///   `workflow_id`, **sorted ascending by `sequence`**, or an empty `Vec` if the
 ///   id is unknown.

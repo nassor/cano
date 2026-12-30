@@ -261,20 +261,40 @@ impl PostgresStore {
                 row.sequence
             )))
         })?;
+        let fencing_token = row
+            .fencing_token
+            .map(|ft| {
+                i64::try_from(ft).map_err(|_| {
+                    Failure::fatal(CanoError::checkpoint_store(format!(
+                        "postgres append: fencing_token {ft} exceeds the Postgres bigint range"
+                    )))
+                })
+            })
+            .transpose()?;
         let client = Checkout::get(&self.pool, "append").await?;
         let result = self
-            .insert_or_verify(&client, workflow_id, sequence, row, write_id, sent)
+            .insert_or_verify(
+                &client,
+                workflow_id,
+                sequence,
+                row,
+                fencing_token,
+                write_id,
+                sent,
+            )
             .await;
         client.finish(&result);
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn insert_or_verify(
         &self,
         client: &Object,
         workflow_id: &str,
         sequence: i64,
         row: &CheckpointRow,
+        fencing_token: Option<i64>,
         write_id: &[u8; 16],
         sent: &std::sync::atomic::AtomicBool,
     ) -> Result<(), Failure> {
@@ -311,6 +331,7 @@ impl PostgresStore {
                     &created_at_ms,
                     &metadata_bytes.as_deref(),
                     &row.state_snapshot.as_deref(),
+                    &fencing_token,
                 ],
             )
             .await
@@ -477,7 +498,7 @@ impl PostgresStore {
                 };
                 if head_ok {
                     let row_write_id: Option<Vec<u8>> =
-                        row.try_get(9).map_err(|e| statement_failure(op, &e))?;
+                        row.try_get(10).map_err(|e| statement_failure(op, &e))?;
                     let write_id_ok = {
                         let mut pinned = pinned_head_write_id
                             .lock()
@@ -1429,11 +1450,13 @@ fn create_table_sql(table: &str) -> String {
     write_id         bytea,
     metadata         bytea,
     state_snapshot   bytea,
+    fencing_token    bigint,
     PRIMARY KEY (workflow_id, sequence)
 );
 ALTER TABLE {table} ADD COLUMN IF NOT EXISTS write_id bytea;
 ALTER TABLE {table} ADD COLUMN IF NOT EXISTS metadata bytea;
-ALTER TABLE {table} ADD COLUMN IF NOT EXISTS state_snapshot bytea;"
+ALTER TABLE {table} ADD COLUMN IF NOT EXISTS state_snapshot bytea;
+ALTER TABLE {table} ADD COLUMN IF NOT EXISTS fencing_token bigint;"
     )
 }
 
@@ -1483,21 +1506,25 @@ impl Statements {
             // so `prune_older_than` and `clear_if_max_sequence` serialize cleanly against
             // concurrent `append` without extra RTTs or cross-workflow contention.
             insert: format!(
-                "INSERT INTO {table} (workflow_id, sequence, state, task_id, kind, workflow_version, output_blob, write_id, created_at, metadata, state_snapshot) \
-                 SELECT $1, $2, $3, $4, $5, $6, $7, $8, to_timestamp($9::bigint / 1000.0), $10, $11 \
+                "INSERT INTO {table} (workflow_id, sequence, state, task_id, kind, workflow_version, output_blob, write_id, created_at, metadata, state_snapshot, fencing_token) \
+                 SELECT $1, $2, $3, $4, $5, $6, $7, $8, to_timestamp($9::bigint / 1000.0), $10, $11, $12 \
                  WHERE pg_advisory_xact_lock(hashtextextended($1, 1667329647)) IS NOT NULL \
+                   AND ($12::bigint IS NULL OR ( \
+                       NOT EXISTS (SELECT 1 FROM {table} WHERE workflow_id = $1 AND fencing_token > $12::bigint) \
+                       AND ($2 = 0 OR EXISTS (SELECT 1 FROM {table} WHERE workflow_id = $1)) \
+                   )) \
                  ON CONFLICT (workflow_id, sequence) DO NOTHING"
             ),
             select_run: format!(
-                "SELECT sequence, state, task_id, kind, workflow_version, output_blob, (EXTRACT(EPOCH FROM created_at) * 1000)::bigint, metadata, state_snapshot \
+                "SELECT sequence, state, task_id, kind, workflow_version, output_blob, (EXTRACT(EPOCH FROM created_at) * 1000)::bigint, metadata, state_snapshot, fencing_token \
                  FROM {table} WHERE workflow_id = $1 ORDER BY sequence"
             ),
             select_row: format!(
-                "SELECT state, task_id, kind, workflow_version, output_blob, write_id, metadata, state_snapshot FROM {table} \
+                "SELECT state, task_id, kind, workflow_version, output_blob, write_id, metadata, state_snapshot, fencing_token FROM {table} \
                  WHERE workflow_id = $1 AND sequence = $2"
             ),
             select_max_row: format!(
-                "SELECT sequence, state, task_id, kind, workflow_version, output_blob, (EXTRACT(EPOCH FROM created_at) * 1000)::bigint, metadata, state_snapshot, write_id \
+                "SELECT sequence, state, task_id, kind, workflow_version, output_blob, (EXTRACT(EPOCH FROM created_at) * 1000)::bigint, metadata, state_snapshot, fencing_token, write_id \
                  FROM {table} WHERE workflow_id = $1 ORDER BY sequence DESC LIMIT 1"
             ),
             select_clear_targets: format!(
@@ -1785,6 +1812,9 @@ fn same_row(
         && stored
             .try_get::<_, Option<&[u8]>>(7)
             .is_ok_and(|s| s == row.state_snapshot.as_deref())
+        && stored
+            .try_get::<_, Option<i64>>(8)
+            .is_ok_and(|ft| ft.and_then(|v| u64::try_from(v).ok()) == row.fencing_token)
 }
 
 /// Map a `select_run` row; any out-of-range or unknown value is a fatal failure.
@@ -1823,6 +1853,11 @@ fn decode_row(workflow_id: &str, stored: &tokio_postgres::Row) -> Result<Checkpo
         _ => std::collections::BTreeMap::new(),
     };
     let state_snapshot: Option<Vec<u8>> = stored.try_get(8).ok().flatten();
+    let fencing_token: Option<u64> = stored
+        .try_get::<_, Option<i64>>(9)
+        .ok()
+        .flatten()
+        .and_then(|v| u64::try_from(v).ok());
     Ok(CheckpointRow {
         sequence,
         state,
@@ -1833,6 +1868,7 @@ fn decode_row(workflow_id: &str, stored: &tokio_postgres::Row) -> Result<Checkpo
         created_at_ms,
         metadata,
         state_snapshot,
+        fencing_token,
     })
 }
 

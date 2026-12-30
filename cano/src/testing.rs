@@ -493,6 +493,14 @@ impl CheckpointStore for InMemoryCheckpointStore {
     async fn append(&self, workflow_id: &str, row: CheckpointRow) -> Result<(), CanoError> {
         let mut runs = self.inner.lock();
         let rows = runs.entry(workflow_id.to_string()).or_default();
+        if let Some(ft) = row.fencing_token
+            && ((row.sequence > 0 && rows.is_empty())
+                || rows
+                    .iter()
+                    .any(|r| r.fencing_token.is_some_and(|existing| existing > ft)))
+        {
+            return Err(CanoError::checkpoint_conflict(workflow_id, row.sequence));
+        }
         if rows.iter().any(|r| r.sequence == row.sequence) {
             return Err(CanoError::checkpoint_conflict(workflow_id, row.sequence));
         }
@@ -1660,7 +1668,44 @@ pub async fn assert_checkpoint_store_contract(store: &dyn CheckpointStore, names
             .await
             .is_empty()
     );
-    for wf in [&meta_id, &old_id, &new_id, &legacy_id, &cond_id, &aba_id] {
+
+    // 16. Fenced appends reject stale tokens and seq > 0 writes into empty cleared runs.
+    let fence_id = id("fencing");
+    must("fencing", "clear", store.clear(&fence_id)).await;
+    assert!(
+        store
+            .append(
+                &fence_id,
+                CheckpointRow::new(1, "Zombie", "t").with_fencing_token(1)
+            )
+            .await
+            .is_err(),
+        "checkpoint store contract [fencing]: seq > 0 append into empty run must be rejected"
+    );
+    let fenced_head = CheckpointRow::new(0, "Start", "t").with_fencing_token(2);
+    must(
+        "fencing",
+        "append token 2",
+        store.append(&fence_id, fenced_head.clone()),
+    )
+    .await;
+    assert!(
+        store
+            .append(
+                &fence_id,
+                CheckpointRow::new(1, "Stale", "t").with_fencing_token(1)
+            )
+            .await
+            .is_err(),
+        "checkpoint store contract [fencing]: stale token < head token must be rejected"
+    );
+    assert_eq!(
+        must("fencing", "load intact", store.load_run(&fence_id)).await,
+        vec![fenced_head]
+    );
+    for wf in [
+        &meta_id, &old_id, &new_id, &legacy_id, &cond_id, &aba_id, &fence_id,
+    ] {
         must("metadata/prune cleanup", "clear", store.clear(wf)).await;
     }
 
@@ -1962,6 +2007,14 @@ mod tests {
             async fn append(&self, workflow_id: &str, row: CheckpointRow) -> Result<(), CanoError> {
                 let mut map = self.0.lock().unwrap();
                 let rows = map.entry(workflow_id.to_string()).or_default();
+                if let Some(ft) = row.fencing_token
+                    && ((row.sequence > 0 && rows.is_empty())
+                        || rows
+                            .iter()
+                            .any(|r| r.fencing_token.is_some_and(|existing| existing > ft)))
+                {
+                    return Err(CanoError::checkpoint_conflict(workflow_id, row.sequence));
+                }
                 if rows.iter().any(|r| r.sequence == row.sequence) {
                     return Err(CanoError::checkpoint_store("duplicate sequence"));
                 }

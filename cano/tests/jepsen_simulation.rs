@@ -1700,3 +1700,59 @@ async fn jepsen_clear_if_head_prevents_aba_wipe_of_live_run() {
         assert!(store.load_run("shared-wf").await.unwrap().is_empty());
     }
 }
+
+// ---------------------------------------------------------------------------
+// 11. Paused zombie worker fenced from cleared and restarted runs
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn jepsen_paused_zombie_worker_fenced_from_cleared_and_restarted_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let redb_store = RedbStore::new(dir.path().join("fence.redb")).unwrap();
+    let mem_store = InMemoryCheckpointStore::new();
+
+    for (name, store) in [
+        ("in-memory", &mem_store as &dyn CheckpointStore),
+        ("redb", &redb_store as &dyn CheckpointStore),
+    ] {
+        // Case A: Run #1 (token 1) finished and cleared; thawed zombie tries to write seq=1.
+        let err = store
+            .append(
+                "z-cleared",
+                CheckpointRow::new(1, "ZombieComp", "comp").with_fencing_token(1),
+            )
+            .await
+            .expect_err("zombie seq>0 write into cleared run must be rejected");
+        assert!(
+            err.is_checkpoint_conflict(),
+            "{name}: expected CheckpointConflict, got {err}"
+        );
+        assert!(
+            store.load_run("z-cleared").await.unwrap().is_empty(),
+            "{name}: cleared run must stay empty"
+        );
+
+        // Case B: Node 2 (token 2) started Run #2 at seq=0; thawed Node 1 (token 1) tries seq=1.
+        let run2_start = CheckpointRow::new(0, "Run2Start", "t2").with_fencing_token(2);
+        store
+            .append("z-restarted", run2_start.clone())
+            .await
+            .unwrap();
+        let err = store
+            .append(
+                "z-restarted",
+                CheckpointRow::new(1, "ZombieComp", "comp").with_fencing_token(1),
+            )
+            .await
+            .expect_err("zombie token=1 write into token=2 run must be rejected");
+        assert!(
+            err.is_checkpoint_conflict(),
+            "{name}: expected CheckpointConflict, got {err}"
+        );
+        assert_eq!(
+            store.load_run("z-restarted").await.unwrap(),
+            vec![run2_start],
+            "{name}: Run #2 log must remain uncorrupted"
+        );
+    }
+}

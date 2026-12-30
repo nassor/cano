@@ -332,7 +332,7 @@ where
             && let Some(wf_id) = workflow_id
             && let Some((ref mut seq, state_label, already_rolling_back)) = rollback_log
         {
-            let (row, what) = if !already_rolling_back {
+            let (mut row, what) = if !already_rolling_back {
                 (
                     CheckpointRow::new(*seq, state_label, "")
                         .compensation_started(original.to_string())
@@ -347,6 +347,7 @@ where
                     "compensation claim",
                 )
             };
+            row.fencing_token = resources.run_context().and_then(|c| c.fencing_token());
             let row_copy = row.clone();
             if let Err(e) = self
                 .append_row(wf_id, seq, row, what, resources.metadata())
@@ -491,9 +492,10 @@ where
                         && let Some(wf_id) = workflow_id
                         && let Some((ref mut seq, state_label, _)) = rollback_log
                     {
-                        let row = CheckpointRow::new(*seq, state_label, &*entry.task_id)
+                        let mut row = CheckpointRow::new(*seq, state_label, &*entry.task_id)
                             .compensated(entry.completion_sequence)
                             .with_workflow_version(self.workflow_version);
+                        row.fencing_token = resources.run_context().and_then(|c| c.fencing_token());
                         let row_copy = row.clone();
                         if let Err(e) = self
                             .append_row(wf_id, seq, row, "compensated", resources.metadata())
@@ -944,9 +946,10 @@ where
 
                     // Atomically claim expiration AFTER resource setup succeeded so a setup
                     // failure never burns the `SuspendExpired` claim.
-                    let claim_row = CheckpointRow::new(sequence, &last.state, &*name)
+                    let mut claim_row = CheckpointRow::new(sequence, &last.state, &*name)
                         .suspend_expired()
                         .with_workflow_version(self.workflow_version);
+                    claim_row.fencing_token = fencing_token;
                     self.append_row(
                         &workflow_id,
                         &mut sequence,
@@ -959,6 +962,7 @@ where
                     let mut claim = CheckpointRow::new(sequence - 1, &last.state, &*name)
                         .suspend_expired()
                         .with_workflow_version(self.workflow_version);
+                    claim.fencing_token = fencing_token;
                     claim.metadata = merged_meta;
                     rows.push(claim);
 
@@ -1442,9 +1446,11 @@ where
             (RowKind::Suspended, Some(_), None) => return Ok(resume_state),
             (RowKind::Suspended, Some(task), Some(bytes)) => {
                 task.check_input(&bytes)?;
-                let row = CheckpointRow::new(sequence, last.state.clone(), last.task_id.clone())
-                    .with_resume_input(bytes.clone())
-                    .with_workflow_version(self.workflow_version);
+                let mut row =
+                    CheckpointRow::new(sequence, last.state.clone(), last.task_id.clone())
+                        .with_resume_input(bytes.clone())
+                        .with_workflow_version(self.workflow_version);
+                row.fencing_token = fencing_token;
                 self.append_row(
                     &workflow_id,
                     &mut sequence,
@@ -1617,9 +1623,10 @@ where
                 o.on_resume(&workflow_id, last.sequence)
             });
             let result = if compensation_stack.is_empty() {
-                let claim = CheckpointRow::new(sequence, &resume_label, "")
+                let mut claim = CheckpointRow::new(sequence, &resume_label, "")
                     .compensation_claim()
                     .with_workflow_version(self.workflow_version);
+                claim.fencing_token = fencing_token;
                 let claim_copy = claim.clone();
                 if let Err(e) = self
                     .append_row(

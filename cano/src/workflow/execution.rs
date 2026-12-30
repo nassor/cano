@@ -352,6 +352,7 @@ where
             let mut row = CheckpointRow::new(*self.sequence, self.state_label, self.task_name)
                 .with_cursor(cursor_json)
                 .with_workflow_version(self.workflow.workflow_version);
+            row.fencing_token = self.resources.run_context().and_then(|c| c.fencing_token());
             if let Some((_, bytes)) = pending {
                 row = row.with_attached_snapshot(bytes);
             }
@@ -685,6 +686,7 @@ where
                 let new_board_ver = pending_snap.as_ref().map(|(v, _)| *v);
                 let mut row = CheckpointRow::new(sequence, label, task_id)
                     .with_workflow_version(self.workflow_version);
+                row.fencing_token = fencing_token;
                 if use_resume_entry {
                     row = row.resume_entry();
                 }
@@ -929,6 +931,7 @@ where
                                 let mut row = CheckpointRow::new(sequence, &next_label, &**name)
                                     .with_output(output_blob.clone())
                                     .with_workflow_version(self.workflow_version);
+                                row.fencing_token = fencing_token;
                                 if let Some((_, bytes)) = pending_snap {
                                     row = row.with_attached_snapshot(bytes);
                                 }
@@ -1213,6 +1216,7 @@ where
                                                         match row_res {
                                                             Err(e) => Err(e),
                                                             Ok(mut row) => {
+                                                                row.fencing_token = fencing_token;
                                                                 if let Some((_, bytes)) =
                                                                     pending_snap
                                                                 {
@@ -1824,6 +1828,7 @@ where
                         let mut row = CheckpointRow::new(*sequence, state_label, task_name)
                             .with_timer_deadline(deadline_ms)
                             .with_workflow_version(self.workflow_version);
+                        row.fencing_token = resources.run_context().and_then(|c| c.fencing_token());
                         if let Some((_, bytes)) = pending_snap {
                             row = row.with_attached_snapshot(bytes);
                         }
@@ -2054,6 +2059,7 @@ where
                     let mut row = CheckpointRow::new(*sequence, state_label, task_name)
                         .with_cursor(bytes)
                         .with_workflow_version(self.workflow_version);
+                    row.fencing_token = resources.run_context().and_then(|c| c.fencing_token());
                     if let Some((_, snap_bytes)) = pending_snap {
                         row = row.with_attached_snapshot(snap_bytes);
                     }
