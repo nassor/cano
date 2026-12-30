@@ -320,18 +320,10 @@ impl NatsStore {
                     write_id,
                 }))
             }
-            Err(e) => {
-                use async_nats::jetstream::stream::LastRawMessageErrorKind;
-                if matches!(e.kind(), LastRawMessageErrorKind::JetStream(ref js) if js.error_code() == async_nats::jetstream::ErrorCode::NO_MESSAGE_FOUND)
-                {
-                    Ok(None)
-                } else {
-                    Err(Failure {
-                        error: make_error(format!("nats {op}: {e}")),
-                        transient: !has_fatal_source(&e),
-                    })
-                }
-            }
+            Err(e) => match classify_last_raw_message_error(op, &e, make_error) {
+                None => Ok(None),
+                Some(failure) => Err(failure),
+            },
         }
     }
 
@@ -416,36 +408,45 @@ impl NatsStore {
     }
 
     async fn load_once(&self, workflow_id: &str) -> Result<Vec<CheckpointRow>, Failure> {
+        const MAX_SNAPSHOT_RETRIES: usize = 4;
         self.ensure_connected("load_run", CanoError::checkpoint_store)?;
-        let consumer = self
-            .kv
-            .stream
-            .create_consumer(OrderedConfig {
-                deliver_subject: self.client.new_inbox(),
-                description: Some("cano checkpoint load".into()),
-                filter_subject: run_filter(&self.kv.prefix, &encode_id(workflow_id)),
-                replay_policy: ReplayPolicy::Instant,
-                deliver_policy: DeliverPolicy::LastPerSubject,
-                ..Default::default()
-            })
-            .await
-            .map_err(|e| classify_consumer_error("load_run", &e))?;
-        let consumer_name = consumer.cached_info().name.clone();
-        let mut cleanup = ConsumerCleanupGuard {
-            stream: self.kv.stream.clone(),
-            client: self.client.clone(),
-            name: Some(consumer_name.clone()),
-        };
-        let result = self
-            .read_consumer_rows(workflow_id, &consumer_name, consumer, &mut cleanup)
-            .await;
-        let delete_limit = if result.is_ok() {
-            self.operation_timeout.min(Duration::from_secs(1))
-        } else {
-            Duration::from_millis(200)
-        };
-        cleanup.delete_now(delete_limit).await;
-        result
+        for _ in 0..MAX_SNAPSHOT_RETRIES {
+            let consumer = self
+                .kv
+                .stream
+                .create_consumer(OrderedConfig {
+                    deliver_subject: self.client.new_inbox(),
+                    description: Some("cano checkpoint load".into()),
+                    filter_subject: run_filter(&self.kv.prefix, &encode_id(workflow_id)),
+                    replay_policy: ReplayPolicy::Instant,
+                    deliver_policy: DeliverPolicy::LastPerSubject,
+                    ..Default::default()
+                })
+                .await
+                .map_err(|e| classify_consumer_error("load_run", &e))?;
+            let consumer_name = consumer.cached_info().name.clone();
+            let mut cleanup = ConsumerCleanupGuard {
+                stream: self.kv.stream.clone(),
+                client: self.client.clone(),
+                name: Some(consumer_name.clone()),
+            };
+            let result = self
+                .read_consumer_rows(workflow_id, &consumer_name, consumer, &mut cleanup)
+                .await;
+            let delete_limit = if result.is_ok() {
+                self.operation_timeout.min(Duration::from_secs(1))
+            } else {
+                Duration::from_millis(200)
+            };
+            cleanup.delete_now(delete_limit).await;
+            match result? {
+                LoadReadResult::Rows(rows) => return Ok(rows),
+                LoadReadResult::ConcurrentPurge => continue,
+            }
+        }
+        Err(Failure::transient(CanoError::checkpoint_store(
+            "nats load_run: concurrent purge during read",
+        )))
     }
 
     async fn read_consumer_rows(
@@ -454,10 +455,10 @@ impl NatsStore {
         _consumer_name: &str,
         mut consumer: Consumer<OrderedConfig>,
         cleanup: &mut ConsumerCleanupGuard,
-    ) -> Result<Vec<CheckpointRow>, Failure> {
+    ) -> Result<LoadReadResult, Failure> {
         let initial_pending = consumer.cached_info().num_pending;
         if initial_pending == 0 {
-            return Ok(Vec::new());
+            return Ok(LoadReadResult::Rows(Vec::new()));
         }
         let mut stream_handle = self.kv.stream.clone();
         let snapshot_last_seq = stream_handle
@@ -483,9 +484,7 @@ impl NatsStore {
                                 if delivered < initial_pending {
                                     // A concurrent `clear` purged rows mid-read; retry rather
                                     // than returning a fractured prefix.
-                                    return Err(Failure::transient(CanoError::checkpoint_store(
-                                        "nats load_run: concurrent purge during read",
-                                    )));
+                                    return Ok(LoadReadResult::ConcurrentPurge);
                                 }
                                 break;
                             }
@@ -525,15 +524,13 @@ impl NatsStore {
                 if delivered < initial_pending {
                     // A concurrent `clear` purged rows mid-read; retry rather than
                     // returning a fractured prefix.
-                    return Err(Failure::transient(CanoError::checkpoint_store(
-                        "nats load_run: concurrent purge during read",
-                    )));
+                    return Ok(LoadReadResult::ConcurrentPurge);
                 }
                 break;
             }
         }
         cleanup.name = Some(consumer.cached_info().name.clone());
-        Ok(by_seq.into_values().collect())
+        Ok(LoadReadResult::Rows(by_seq.into_values().collect()))
     }
 
     async fn clear_once(&self, workflow_id: &str, watermark: &AtomicU64) -> Result<(), Failure> {
@@ -1459,6 +1456,11 @@ fn has_fatal_source(err: &(dyn std::error::Error + 'static)) -> bool {
 #[cfg(feature = "scheduler")]
 const CANO_WRITE_ID_HEADER: &str = "Cano-Write-Id";
 
+enum LoadReadResult {
+    Rows(Vec<CheckpointRow>),
+    ConcurrentPurge,
+}
+
 struct LeaderEntry {
     revision: u64,
     operation: kv::Operation,
@@ -1532,6 +1534,33 @@ fn is_fatal_create_kv(err: &async_nats::jetstream::context::CreateKeyValueError)
             | CreateKeyValueErrorKind::TooLongHistory
             | CreateKeyValueErrorKind::LimitMarkersNotSupported
     ) || has_fatal_source(err)
+}
+
+fn classify_last_raw_message_error(
+    op: &str,
+    err: &async_nats::jetstream::stream::LastRawMessageError,
+    make_error: fn(String) -> CanoError,
+) -> Option<Failure> {
+    use async_nats::jetstream::ErrorCode;
+    use async_nats::jetstream::stream::LastRawMessageErrorKind;
+    match err.kind() {
+        LastRawMessageErrorKind::NoMessageFound => None,
+        LastRawMessageErrorKind::JetStream(ref js)
+            if js.error_code() == ErrorCode::NO_MESSAGE_FOUND =>
+        {
+            None
+        }
+        LastRawMessageErrorKind::InvalidSubject => {
+            Some(Failure::fatal(make_error(format!("nats {op}: {err}"))))
+        }
+        LastRawMessageErrorKind::JetStream(ref js) if is_fatal_jetstream_error(js) => {
+            Some(Failure::fatal(make_error(format!("nats {op}: {err}"))))
+        }
+        _ => Some(Failure {
+            error: make_error(format!("nats {op}: {err}")),
+            transient: !has_fatal_source(err),
+        }),
+    }
 }
 
 fn classify_update_error(
@@ -1970,5 +1999,42 @@ mod tests {
             CreateStreamError::new(CreateStreamErrorKind::JetStream(js_503)),
         );
         assert!(!is_stream_name_exist(&create_503));
+    }
+
+    #[test]
+    fn classify_last_raw_message_error_handles_missing_and_other_kinds() {
+        use async_nats::jetstream::stream::{LastRawMessageError, LastRawMessageErrorKind};
+        use async_nats::jetstream::{Error as JsError, ErrorCode};
+
+        let missing = LastRawMessageError::new(LastRawMessageErrorKind::NoMessageFound);
+        assert!(
+            classify_last_raw_message_error("load", &missing, CanoError::checkpoint_store)
+                .is_none()
+        );
+
+        let js_missing: JsError = serde_json::from_value(serde_json::json!({
+            "code": 404,
+            "err_code": ErrorCode::NO_MESSAGE_FOUND.0,
+            "description": "no message found"
+        }))
+        .unwrap();
+        let js_missing_err =
+            LastRawMessageError::new(LastRawMessageErrorKind::JetStream(js_missing));
+        assert!(
+            classify_last_raw_message_error("load", &js_missing_err, CanoError::checkpoint_store)
+                .is_none()
+        );
+
+        let invalid = LastRawMessageError::new(LastRawMessageErrorKind::InvalidSubject);
+        let invalid_fail =
+            classify_last_raw_message_error("load", &invalid, CanoError::checkpoint_store)
+                .expect("invalid subject must be an error");
+        assert!(!invalid_fail.transient);
+
+        let other = LastRawMessageError::new(LastRawMessageErrorKind::Other);
+        let other_fail =
+            classify_last_raw_message_error("load", &other, CanoError::checkpoint_store)
+                .expect("other must be an error");
+        assert!(other_fail.transient);
     }
 }
