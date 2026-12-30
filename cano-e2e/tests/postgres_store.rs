@@ -758,3 +758,28 @@ async fn prepared_statement_survives_schema_migration_alter_table() {
     store.append("prep", row(1)).await.unwrap();
     assert_eq!(store.load_run("prep").await.unwrap(), [row(0), row(1)]);
 }
+
+#[tokio::test]
+async fn list_runs_classifies_compensation_claim_as_compensating() {
+    use cano::checkpoint::{RunFilter, RunStatus};
+    let pg = PgFixture::start().await;
+    let store = PostgresStore::connect(&pg.direct_dsn()).await.unwrap();
+    store.append("claim-run", row(0)).await.unwrap();
+    store
+        .append(
+            "claim-run",
+            CheckpointRow::new(1, "Fail", "").compensation_claim(),
+        )
+        .await
+        .unwrap();
+
+    let found = store
+        .list_runs(&RunFilter::new().with_status(RunStatus::Compensating))
+        .await
+        .unwrap();
+    let entry = found
+        .iter()
+        .find(|s| s.workflow_id == "claim-run")
+        .expect("list_runs(Compensating) must return CompensationClaim runs");
+    assert_eq!(entry.status, RunStatus::Compensating);
+}

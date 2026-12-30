@@ -661,7 +661,9 @@ impl PostgresStore {
             let status = match last_kind {
                 RowKind::Suspended => RunStatus::Suspended,
                 RowKind::ResumeInput | RowKind::SuspendExpired => RunStatus::ResumePending,
-                RowKind::CompensationStarted | RowKind::Compensated => RunStatus::Compensating,
+                RowKind::CompensationStarted
+                | RowKind::Compensated
+                | RowKind::CompensationClaim => RunStatus::Compensating,
                 _ => RunStatus::InProgress,
             };
             let summary = RunSummary {
@@ -1995,6 +1997,9 @@ mod tests {
             RowKind::TimerDeadline,
             RowKind::CompensationStarted,
             RowKind::Compensated,
+            RowKind::SuspendExpired,
+            RowKind::ResumeEntry,
+            RowKind::CompensationClaim,
         ] {
             assert_eq!(kind_from_db(kind_to_db(kind)), Some(kind));
         }
