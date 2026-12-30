@@ -734,6 +734,12 @@ pub(super) async fn cron_tz_loop(
     cron_loop_with(rt, move |after| next_tick(after), shutdown, cancel_runs).await;
 }
 
+fn cluster_now(rt: &FlowRuntime) -> chrono::DateTime<Utc> {
+    rt.coordinator
+        .as_ref()
+        .map_or_else(Utc::now, |c| c.estimated_now())
+}
+
 pub(super) async fn once_at_loop(
     rt: Arc<FlowRuntime>,
     run_at: chrono::DateTime<Utc>,
@@ -744,7 +750,7 @@ pub(super) async fn once_at_loop(
         if shutdown.is_cancelled() {
             return;
         }
-        let now = Utc::now();
+        let now = cluster_now(&rt);
         if now < run_at {
             let wait = (run_at - now).to_std().unwrap_or(Duration::ZERO);
             if !sleep_or_shutdown(wait, &shutdown).await {
@@ -814,10 +820,11 @@ pub(super) async fn once_at_loop(
                                 .as_ref()
                                 .and_then(|r| r.once_completed_for)
                                 .is_some_and(|c| c == run_at);
+                    let now = cluster_now(&rt);
                     let wait = cell
                         .info
                         .next_eligible
-                        .map(|e| (e - Utc::now()).to_std().unwrap_or(MIN_POLL).max(MIN_POLL));
+                        .map(|e| (e - now).to_std().unwrap_or(MIN_POLL).max(MIN_POLL));
                     (done, wait)
                 };
                 if done {
@@ -841,7 +848,7 @@ pub(super) async fn once_at_loop(
                 lease_expires,
                 ..
             })) => {
-                let wait = (lease_expires - Utc::now())
+                let wait = (lease_expires - cluster_now(&rt))
                     .to_std()
                     .unwrap_or(MIN_POLL)
                     .max(MIN_POLL);
@@ -859,10 +866,11 @@ pub(super) async fn once_at_loop(
                             Some(completed) => completed == run_at,
                             None => r.once_ran_at.is_some_and(|ran| ran >= run_at),
                         });
+                    let now = cluster_now(&rt);
                     let wait = cell
                         .info
                         .next_eligible
-                        .map(|e| (e - Utc::now()).to_std().unwrap_or(MIN_POLL).max(MIN_POLL));
+                        .map(|e| (e - now).to_std().unwrap_or(MIN_POLL).max(MIN_POLL));
                     (done, wait)
                 };
                 if done {
@@ -896,7 +904,7 @@ async fn cron_loop_with(
         if shutdown.is_cancelled() {
             break;
         }
-        let now = Utc::now();
+        let now = cluster_now(&rt);
         let after_ref = last_tick.map_or(now, |prev| prev.max(now));
         let Some(next) = next_after(after_ref) else {
             // No future cron firing — exit the loop cleanly.
@@ -912,7 +920,7 @@ async fn cron_loop_with(
         }
         // Guard against early wakes or repeated backwards wall-clock jumps.
         loop {
-            let current = Utc::now();
+            let current = cluster_now(&rt);
             if current >= next {
                 break;
             }
@@ -955,7 +963,7 @@ async fn cron_loop_with(
                     let Some(wait) = retry_wait else {
                         break;
                     };
-                    let now = Utc::now();
+                    let now = cluster_now(&rt);
                     let sleep_for = match following {
                         Some(after_next) => {
                             let Some(until_next) =
@@ -970,7 +978,7 @@ async fn cron_loop_with(
                     if !sleep_or_shutdown(sleep_for, &shutdown).await {
                         return;
                     }
-                    if following.is_some_and(|after_next| Utc::now() >= after_next) {
+                    if following.is_some_and(|after_next| cluster_now(&rt) >= after_next) {
                         break;
                     }
                 }
@@ -1013,7 +1021,7 @@ fn shared_wait(rt: &FlowRuntime, interval: Duration, last_tick: &Tick) -> Durati
         });
         return retry.max(MIN_POLL);
     }
-    let now = Utc::now();
+    let now = cluster_now(rt);
     let cell = rt.cell.borrow();
     let info = &cell.info;
     let mut wake = match info.last_run {

@@ -2982,3 +2982,56 @@ async fn renew_writes_server_anchored_expiry_under_local_clock_skew() {
         );
     }
 }
+
+#[tokio::test]
+async fn optimistic_release_anchors_backoff_to_server_clock_under_skew() {
+    for offset_ms in [60_000i64, -60_000i64] {
+        let store = Arc::new(OffsetSchedulerStore::new(offset_ms));
+        let coord = super::Coordinator::new(
+            Arc::clone(&store) as Arc<dyn SchedulerStore>,
+            Arc::from("skewed-release"),
+            Duration::from_secs(5),
+        );
+        let policy = BackoffPolicy {
+            initial: Duration::from_secs(10),
+            multiplier: 1.0,
+            max_delay: Duration::from_secs(10),
+            jitter: 0.0,
+            streak_limit: None,
+        };
+        let Some(super::Claim::Won(held)) = coord
+            .claim(
+                "rel-skew",
+                coord.next_lease_id(),
+                &policy,
+                Due::Trigger,
+                None,
+                &AtomicBool::new(false),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("claim must win");
+        };
+        let before = store.server_now();
+        let rel = coord
+            .release(
+                "rel-skew",
+                &held,
+                &policy,
+                &Err(CanoError::task_execution("boom")),
+            )
+            .await;
+        assert!(matches!(rel, super::Release::Written(_)));
+        let stored = record(&store.inner, "rel-skew");
+        let eligible = stored
+            .next_eligible
+            .expect("backoff must set next_eligible");
+        let min = before + chrono::Duration::seconds(9);
+        let max = before + chrono::Duration::seconds(12);
+        assert!(
+            eligible >= min && eligible <= max,
+            "offset={offset_ms}ms: next_eligible={eligible} outside [{min}, {max}]"
+        );
+    }
+}

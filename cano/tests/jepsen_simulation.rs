@@ -1523,18 +1523,26 @@ async fn jepsen_cron_fast_clock_node_cannot_steal_future_ticks() {
     tokio::time::sleep(Duration::from_millis(2200)).await;
     sched.stop().await.unwrap();
 
-    assert_eq!(
-        runs.load(Ordering::SeqCst),
-        0,
-        "fast-clock node must not execute cron ticks ahead of authoritative server clock"
+    let server_now = nemesis.server_now();
+    let local_now = Utc::now();
+    let stored = nemesis
+        .inner_sched
+        .load("fast-cron")
+        .await
+        .unwrap()
+        .expect("fast-clock node aligned to server clock must execute");
+    let json: serde_json::Value = serde_json::from_slice(&stored.value).unwrap();
+    let last_tick: DateTime<Utc> = serde_json::from_value(json["last_tick"].clone()).unwrap();
+    assert!(
+        runs.load(Ordering::SeqCst) >= 1,
+        "fast-clock node aligned to server clock must still fire ticks"
     );
     assert!(
-        nemesis
-            .inner_sched
-            .load("fast-cron")
-            .await
-            .unwrap()
-            .is_none(),
-        "fast-clock node must not stamp last_tick ahead of authoritative server clock"
+        last_tick <= server_now,
+        "last_tick {last_tick} must never exceed authoritative server_now {server_now}"
+    );
+    assert!(
+        last_tick < local_now - chrono::Duration::seconds(500),
+        "last_tick {last_tick} must track server clock rather than skewed local clock {local_now}"
     );
 }

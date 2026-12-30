@@ -1325,7 +1325,12 @@ impl Coordinator {
         last_write_seq: &mut Option<u64>,
     ) -> Result<ReleaseAttempt, CanoError> {
         let mut record = held.record.clone();
-        record.apply_result(policy, result, Utc::now(), held.claimed_once_at);
+        record.apply_result(
+            policy,
+            result,
+            held.authoritative_now(self),
+            held.claimed_once_at,
+        );
         let swapped = self
             .swap_stamped(flow_id, Some(held.version), &mut record)
             .await;
@@ -1522,7 +1527,7 @@ impl Coordinator {
         info.failure_streak = record.failure_streak;
         info.next_eligible = record.next_eligible;
         if info.status != Status::Running {
-            info.status = record.status(&self.instance_id, self.session, Utc::now());
+            info.status = record.status(&self.instance_id, self.session, self.estimated_now());
         }
     }
 
