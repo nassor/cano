@@ -110,6 +110,7 @@ impl DurableBlackboard {
     }
 
     /// Current monotonic mutation version of this board.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn version(&self) -> u64 {
         self.version.load(Ordering::Acquire)

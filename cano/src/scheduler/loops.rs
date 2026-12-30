@@ -66,6 +66,15 @@ pub(super) struct Reserved {
     held: Option<HeldLease>,
 }
 
+pub(super) fn reserved_is_cancelled(rt: &FlowRuntime, reserved: &Reserved) -> bool {
+    reserved.token.is_cancelled()
+        || rt
+            .coordinator
+            .as_deref()
+            .zip(reserved.held.as_ref())
+            .is_some_and(|(coord, held)| held.is_cancel_requested(coord))
+}
+
 /// Take an idle flow for this instance and publish a fresh run token (a child of
 /// `cancel_runs`) in the same write.
 ///
@@ -303,14 +312,12 @@ pub(super) fn activate(rt: &FlowRuntime, reserved: &Reserved) {
     }
 }
 
-/// Give a reserved run back without running it (the scheduler began stopping while
-/// claiming): clear the local reservation first so a dropped caller cannot strand it,
-/// then roll back the unstarted claim as a deliberate cancel.
+/// Give a reserved run back without running it (the scheduler began stopping or the
+/// reservation was cancelled while claiming): hold `cell.claiming = true` until
+/// `abort_claim` finishes so a racing `trigger()` cannot double-claim, then settle.
 pub(super) async fn abandon(rt: &FlowRuntime, reserved: Reserved) {
     rt.cell.send_modify(|cell| {
-        cell.claiming = false;
         cell.run_token = None;
-        cell.info.status = Status::Idle;
     });
     let Reserved { held, .. } = reserved;
     if let (Some(coord), Some(held)) = (&rt.coordinator, held) {
@@ -322,10 +329,23 @@ pub(super) async fn abandon(rt: &FlowRuntime, reserved: Reserved) {
         };
         let record = coord.abort_claim(&flow_id, held.id()).await;
         drop_guard.coord = None;
-        if let Some(record) = record {
-            rt.cell
-                .send_modify(|cell| coord.settle(cell, Some(&record)));
-        }
+        rt.cell.send_modify(|cell| {
+            if let Some(record) = record.as_ref() {
+                coord.settle(cell, Some(record));
+            } else {
+                cell.claiming = false;
+                cell.run_token = None;
+                if cell.info.status == Status::Running {
+                    cell.info.status = Status::Idle;
+                }
+            }
+        });
+    } else {
+        rt.cell.send_modify(|cell| {
+            cell.claiming = false;
+            cell.run_token = None;
+            cell.info.status = Status::Idle;
+        });
     }
 }
 
@@ -390,9 +410,22 @@ pub(super) async fn run_reserved_with(
     #[cfg(feature = "metrics")]
     let started = std::time::Instant::now();
 
+    let fencing_token = held.as_ref().map(HeldLease::fencing_token);
     let run = match options {
-        Some(opts) => rt.flow.run_with(&flow_id, &token, opts),
-        None => rt.flow.run(&flow_id, &token),
+        Some(mut opts) => {
+            if let Some(ft) = fencing_token {
+                opts.fencing_token = opts.fencing_token.or(Some(ft));
+            }
+            rt.flow.run_with(&flow_id, &token, opts)
+        }
+        None => match fencing_token {
+            Some(ft) => rt.flow.run_with(
+                &flow_id,
+                &token,
+                crate::RunOptions::new().with_fencing_token(ft),
+            ),
+            None => rt.flow.run(&flow_id, &token),
+        },
     };
     #[cfg(feature = "tracing")]
     let run = tracing::Instrument::instrument(
@@ -463,10 +496,12 @@ async fn run_with_lease(
 ) -> (Unwound, RunLease) {
     tokio::pin!(run);
     // `run` is never dropped here: a lost lease cancels it and waits for it to drain
-    // (saga compensation must complete), it does not abandon it.
+    // (saga compensation must complete), it does not abandon it. `biased;` polls
+    // `keep_alive` first so an expired or cancelled lease wins ties over starting more work.
     let first = tokio::select! {
-        outcome = &mut run => Ok(outcome),
+        biased;
         end = coord.keep_alive(flow_id, &mut held) => Err(end),
+        outcome = &mut run => Ok(outcome),
     };
     match first {
         Ok(outcome) => (outcome, RunLease::Held(held)),
@@ -594,9 +629,19 @@ async fn dispatch(
     };
     match acquired {
         Ok(Some(reserved)) => {
-            if shutdown.is_cancelled() {
+            let cancel_requested = reserved.token.is_cancelled()
+                || rt
+                    .coordinator
+                    .as_deref()
+                    .zip(reserved.held.as_ref())
+                    .is_some_and(|(coord, held)| held.is_cancel_requested(coord));
+            if shutdown.is_cancelled() || cancel_requested {
                 abandon(rt, reserved).await;
-                return Tick::Stopped;
+                return if shutdown.is_cancelled() {
+                    Tick::Stopped
+                } else {
+                    Tick::Ran
+                };
             }
             activate(rt, &reserved);
             run_reserved(Arc::clone(rt), reserved).await;
@@ -758,7 +803,31 @@ pub(super) async fn once_at_loop(
             }
         }
         match dispatch(&rt, &shutdown, &cancel_runs, Due::OnceAt(run_at)).await {
-            Tick::Ran | Tick::Stopped => return,
+            Tick::Stopped => return,
+            Tick::Ran => {
+                let (done, backoff_wait) = {
+                    let cell = rt.cell.borrow();
+                    let done =
+                        matches!(cell.info.status, Status::Completed | Status::Tripped { .. })
+                            || cell
+                                .mirrored
+                                .as_ref()
+                                .and_then(|r| r.once_completed_for)
+                                .is_some_and(|c| c == run_at);
+                    let wait = cell
+                        .info
+                        .next_eligible
+                        .map(|e| (e - Utc::now()).to_std().unwrap_or(MIN_POLL).max(MIN_POLL));
+                    (done, wait)
+                };
+                if done {
+                    return;
+                }
+                let sleep_for = backoff_wait.unwrap_or(Duration::from_millis(200));
+                if !sleep_or_shutdown(sleep_for, &shutdown).await {
+                    return;
+                }
+            }
             Tick::Refused(Refused::Removed) => return,
             Tick::Refused(Refused::Store(_)) => {
                 let retry_wait = rt.coordinator.as_ref().map_or(Duration::from_secs(1), |c| {
@@ -786,8 +855,10 @@ pub(super) async fn once_at_loop(
                     let done = cell
                         .mirrored
                         .as_ref()
-                        .and_then(|r| r.once_ran_at)
-                        .is_some_and(|ran| ran >= run_at);
+                        .is_some_and(|r| match r.once_completed_for {
+                            Some(completed) => completed == run_at,
+                            None => r.once_ran_at.is_some_and(|ran| ran >= run_at),
+                        });
                     let wait = cell
                         .info
                         .next_eligible

@@ -566,7 +566,26 @@ async fn load_run_racing_clear_completes_promptly_and_cleans_consumers() {
         }
         let started = std::time::Instant::now();
         let (loaded, cleared) = tokio::join!(store.load_run(&id), store.clear(&id));
-        loaded.expect("load_run racing clear must succeed");
+        match loaded {
+            Ok(rows) => {
+                for pair in rows.windows(2) {
+                    assert!(
+                        pair[0].sequence < pair[1].sequence,
+                        "duplicate or out-of-order sequence: {} then {}",
+                        pair[0].sequence,
+                        pair[1].sequence
+                    );
+                }
+                assert!(
+                    rows.is_empty() || rows.len() == 25,
+                    "load_run racing clear returned torn slice of length {}",
+                    rows.len()
+                );
+            }
+            Err(e) => {
+                assert_eq!(e.category(), "checkpoint_store", "unexpected error: {e}");
+            }
+        }
         cleared.expect("clear racing load_run must succeed");
         assert!(
             started.elapsed() < Duration::from_secs(2),
@@ -632,4 +651,80 @@ async fn remove_buffered_purge_cannot_wipe_recreated_record() {
         .expect("recreated record must survive any flushed stale purge");
     assert_eq!(rec.version, new_ver);
     assert_eq!(rec.value, b"v2-new");
+}
+
+#[tokio::test]
+async fn remove_lost_ack_retry_cannot_wipe_recreated_record() {
+    let nats = NatsFixture::start().await;
+    let store_a = Arc::new(
+        proxied_store(&nats, |b| {
+            b.with_operation_timeout(Duration::from_secs(2))
+                .with_retry(RetryMode::fixed(40, Duration::from_millis(150)))
+        })
+        .await,
+    );
+    let store_b = Arc::new(NatsStore::connect(nats.direct_url()).await.unwrap());
+    support::scenario_remove_lost_ack_retry_cannot_wipe_recreated_record(
+        store_a, store_b, &nats.toxi,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn clear_lost_ack_retry_cannot_wipe_new_run() {
+    let nats = NatsFixture::start().await;
+    let store_a = Arc::new(
+        proxied_store(&nats, |b| {
+            b.with_operation_timeout(Duration::from_secs(2))
+                .with_retry(RetryMode::fixed(40, Duration::from_millis(150)))
+        })
+        .await,
+    );
+    let store_b = Arc::new(NatsStore::connect(nats.direct_url()).await.unwrap());
+    support::scenario_clear_lost_ack_retry_cannot_wipe_new_run(store_a, store_b, &nats.toxi).await;
+}
+
+#[tokio::test]
+async fn prune_older_than_racing_append_never_tears_or_wipes_resumed_run() {
+    let nats = NatsFixture::start().await;
+    let store_a = Arc::new(NatsStore::connect(nats.direct_url()).await.unwrap());
+    let store_b = Arc::new(NatsStore::connect(nats.direct_url()).await.unwrap());
+    support::scenario_prune_older_than_racing_append_never_tears_or_wipes_resumed_run(
+        store_a, store_b,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn compare_and_swap_identical_payload_race_with_lost_ack() {
+    let nats = NatsFixture::start().await;
+    let store_a = Arc::new(
+        proxied_store(&nats, |b| {
+            b.with_operation_timeout(Duration::from_millis(600))
+                .with_retry(RetryMode::fixed(20, Duration::from_millis(150)))
+        })
+        .await,
+    );
+    let store_b = Arc::new(NatsStore::connect(nats.direct_url()).await.unwrap());
+    support::scenario_compare_and_swap_identical_payload_race_with_lost_ack(
+        store_a, store_b, &nats.toxi,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn compare_and_swap_create_lost_ack_plus_remove_never_resurrects() {
+    let nats = NatsFixture::start().await;
+    let store_a = Arc::new(
+        proxied_store(&nats, |b| {
+            b.with_operation_timeout(Duration::from_millis(600))
+                .with_retry(RetryMode::fixed(20, Duration::from_millis(150)))
+        })
+        .await,
+    );
+    let store_b = Arc::new(NatsStore::connect(nats.direct_url()).await.unwrap());
+    support::scenario_compare_and_swap_create_lost_ack_plus_remove_never_resurrects(
+        store_a, store_b, &nats.toxi,
+    )
+    .await;
 }

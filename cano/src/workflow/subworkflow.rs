@@ -133,12 +133,14 @@ where
                 })
             })
             .or_else(|| res.run_context().and_then(|c| c.remaining_budget()));
-        let effective_budget = match (parent_remaining, self.child.total_timeout) {
-            (Some(p), Some(c)) => Some(p.min(c)),
-            (Some(p), None) => Some(p),
-            (None, Some(c)) => Some(c),
-            (None, None) => None,
-        };
+        let effective_budget = [
+            parent_remaining,
+            self.child.total_timeout,
+            self.config.attempt_timeout,
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         if let Some(budget) = effective_budget {
             opts = opts.with_total_timeout(budget);
         }
@@ -168,6 +170,8 @@ where
 {
     fn has_checkpoint_store(&self) -> bool;
 
+    fn has_suspend_states(&self) -> bool;
+
     fn run_with_budget<'a>(
         &'a self,
         res: &'a Resources,
@@ -184,6 +188,10 @@ where
 {
     fn has_checkpoint_store(&self) -> bool {
         self.child.checkpoint_store.is_some()
+    }
+
+    fn has_suspend_states(&self) -> bool {
+        self.child.has_suspend_states()
     }
 
     fn run_with_budget<'a>(
@@ -203,11 +211,25 @@ where
     F: Fn(TChildState) -> Result<TState, CanoError> + Send + Sync + 'static,
 {
     fn config(&self) -> TaskConfig {
-        self.config.clone()
+        // Strip outer `attempt_timeout` so neither `Entry::SubWorkflow` nor
+        // `Entry::Split` can drop a child saga, stream flush, or teardown mid-run.
+        // `SubWorkflow::execute` folds it into the child's cooperative budget instead.
+        TaskConfig {
+            attempt_timeout: None,
+            ..self.config.clone()
+        }
     }
 
     fn name(&self) -> Cow<'static, str> {
         self.name.clone()
+    }
+
+    fn __cano_checkpointed_subworkflow(&self) -> bool {
+        self.child.checkpoint_store.is_some()
+    }
+
+    fn __cano_subworkflow_has_suspend(&self) -> bool {
+        self.child.has_suspend_states()
     }
 
     fn run<'life0, 'life1, 'async_trait>(

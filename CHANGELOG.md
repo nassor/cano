@@ -4,6 +4,32 @@
 
 ### Added
 
+- Jepsen-grade correctness primitives and simulation suite (`cano/tests/jepsen_simulation.rs`):
+  - `CanoError::CheckpointConflict { workflow_id, sequence }`,
+    `CanoError::checkpoint_conflict`, and `CanoError::is_checkpoint_conflict` (short-circuiting
+    retry loops and aborting compensation drains on split-brain ownership loss).
+  - `RowKind::ResumeEntry` (index `10`) and `RowKind::CompensationClaim` (index `11`) fencing
+    rows for concurrent `resume_from` and saga rollback recovery, plus
+    `CheckpointRow::state_snapshot: Option<Vec<u8>>` (`store::codec` writes `ROW_TAG_V7`/`V8`
+    while decoding legacy untagged and `V1`..`V6` rows) for atomic piggybacking of
+    `DurableBlackboard` snapshots onto state, cursor, timer, suspend, and compensation rows.
+  - Defaulted `CheckpointStore::clear_if_max_sequence` and `CheckpointStore::now_ms`, plus
+    `SchedulerStore::load_stamped` and `SchedulerStore::compare_and_swap_stamped` returning
+    optional authoritative server timestamps (forwarded by `#[checkpoint_store]` and
+    `#[scheduler_store]`).
+  - `RunOptions::with_fencing_token` and `RunContext::fencing_token` propagating strictly
+    monotonic lease fencing tokens from the distributed scheduler into workflow tasks.
+  - Expanded `cano-e2e` Toxiproxy fault scenarios for lost-ACK `remove`, `clear`, `prune_older_than`,
+    identical-payload CAS, create-then-remove resurrection hazards, and Postgres cached-plan
+    invalidation after `ALTER TABLE`.
+- Hardened storage backends (`RedbStore`, `PostgresStore`, `NatsStore`), workflow engine
+  (atomic `DurableBlackboard` snapshots scoped via `Resources::has_local`, `next_state`-stamped
+  `CompensationCompletion` rows, required durable `CompensationStarted`/`CompensationClaim`
+  fencing, `TimerDeadline` persisted outside retry loop, direct `StateEntry` transition on
+  `StreamTask` `Done`, ambiguous write reconciliation on timeout-after-commit, `clear_if_max_sequence`
+  conditional clears), and distributed scheduler (monotonic lease expiry, `once_completed_for`,
+  abandoned same-session lease accounting, `biased;` lease polling, `unstarted_leases` retention,
+  and cluster-cancel forwarding).
 - `cano::testing` additions (`testing` feature): `FailingCheckpointStore` (fault injection wrapper
   around any `CheckpointStore`, with `clear_faults`), `StubTask`, `FailNTimesTask`, and
   `RecordingObserver::to_mermaid` / `RecordingObserver::to_dot` trace exporters.

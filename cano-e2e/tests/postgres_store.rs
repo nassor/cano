@@ -622,3 +622,106 @@ async fn reset_peer_recovers_idle_pool_connections() {
     assert_eq!(store.load_run("after-reset").await.unwrap(), [row(0)]);
     assert!(store.load("after-reset").await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn remove_lost_ack_retry_cannot_wipe_recreated_record() {
+    let pg = PgFixture::start().await;
+    let store_a = Arc::new(
+        PostgresStore::builder()
+            .with_operation_timeout(Duration::from_secs(2))
+            .with_retry(RetryMode::fixed(40, Duration::from_millis(150)))
+            .connect(&pg.proxied_dsn())
+            .await
+            .unwrap(),
+    );
+    let store_b = Arc::new(PostgresStore::connect(&pg.direct_dsn()).await.unwrap());
+    support::scenario_remove_lost_ack_retry_cannot_wipe_recreated_record(
+        store_a, store_b, &pg.toxi,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn clear_lost_ack_retry_cannot_wipe_new_run() {
+    let pg = PgFixture::start().await;
+    let store_a = Arc::new(
+        PostgresStore::builder()
+            .with_operation_timeout(Duration::from_secs(2))
+            .with_retry(RetryMode::fixed(40, Duration::from_millis(150)))
+            .connect(&pg.proxied_dsn())
+            .await
+            .unwrap(),
+    );
+    let store_b = Arc::new(PostgresStore::connect(&pg.direct_dsn()).await.unwrap());
+    support::scenario_clear_lost_ack_retry_cannot_wipe_new_run(store_a, store_b, &pg.toxi).await;
+}
+
+#[tokio::test]
+async fn prune_older_than_racing_append_never_tears_or_wipes_resumed_run() {
+    let pg = PgFixture::start().await;
+    let store_a = Arc::new(PostgresStore::connect(&pg.direct_dsn()).await.unwrap());
+    let store_b = Arc::new(PostgresStore::connect(&pg.direct_dsn()).await.unwrap());
+    support::scenario_prune_older_than_racing_append_never_tears_or_wipes_resumed_run(
+        store_a, store_b,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn compare_and_swap_identical_payload_race_with_lost_ack() {
+    let pg = PgFixture::start().await;
+    let store_a = Arc::new(
+        PostgresStore::builder()
+            .with_operation_timeout(Duration::from_millis(600))
+            .with_retry(RetryMode::fixed(20, Duration::from_millis(150)))
+            .connect(&pg.proxied_dsn())
+            .await
+            .unwrap(),
+    );
+    let store_b = Arc::new(PostgresStore::connect(&pg.direct_dsn()).await.unwrap());
+    support::scenario_compare_and_swap_identical_payload_race_with_lost_ack(
+        store_a, store_b, &pg.toxi,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn compare_and_swap_create_lost_ack_plus_remove_never_resurrects() {
+    let pg = PgFixture::start().await;
+    let store_a = Arc::new(
+        PostgresStore::builder()
+            .with_operation_timeout(Duration::from_millis(600))
+            .with_retry(RetryMode::fixed(20, Duration::from_millis(150)))
+            .connect(&pg.proxied_dsn())
+            .await
+            .unwrap(),
+    );
+    let store_b = Arc::new(PostgresStore::connect(&pg.direct_dsn()).await.unwrap());
+    support::scenario_compare_and_swap_create_lost_ack_plus_remove_never_resurrects(
+        store_a, store_b, &pg.toxi,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn prepared_statement_survives_schema_migration_alter_table() {
+    let pg = PgFixture::start().await;
+    let store = PostgresStore::builder()
+        .with_max_pool_size(1)
+        .with_retry(RetryMode::fixed(5, Duration::from_millis(50)))
+        .connect(&pg.direct_dsn())
+        .await
+        .unwrap();
+    store.append("prep", row(0)).await.unwrap();
+    assert_eq!(store.load_run("prep").await.unwrap(), [row(0)]);
+
+    // Alter table under the live pooled connection to trigger PostgreSQL cached-plan
+    // invalidation (`0A000`), verifying retries recover cleanly.
+    pg.admin()
+        .await
+        .batch_execute("ALTER TABLE public.cano_checkpoints ADD COLUMN extra_note text")
+        .await
+        .unwrap();
+    store.append("prep", row(1)).await.unwrap();
+    assert_eq!(store.load_run("prep").await.unwrap(), [row(0), row(1)]);
+}

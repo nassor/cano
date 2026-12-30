@@ -41,8 +41,5 @@ pub use redb::RedbStore;
     feature = "store-nats"
 ))]
 pub(crate) fn conflict_error(workflow_id: &str, sequence: u64) -> crate::CanoError {
-    crate::CanoError::CheckpointStore(format!(
-        "checkpoint conflict: workflow {workflow_id:?} already has a row at sequence {sequence}; \
-         resume the existing run or clear it before starting a new one"
-    ))
+    crate::CanoError::checkpoint_conflict(workflow_id, sequence)
 }

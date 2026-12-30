@@ -310,6 +310,7 @@ impl PostgresStore {
                     &write_id_slice,
                     &created_at_ms,
                     &metadata_bytes.as_deref(),
+                    &row.state_snapshot.as_deref(),
                 ],
             )
             .await
@@ -329,10 +330,24 @@ impl PostgresStore {
                 .query_opt(&select, &[&workflow_id, &sequence])
                 .await
                 .map_err(|e| statement_failure("append", &e))?;
-            if stored.is_some_and(|stored| {
-                same_row(&stored, row, write_id_slice, metadata_bytes.as_deref())
-            }) {
-                return Ok(());
+            match stored {
+                Some(stored)
+                    if same_row(&stored, row, write_id_slice, metadata_bytes.as_deref()) =>
+                {
+                    return Ok(());
+                }
+                // Row vanished between conflict and verify (concurrent clear): surface
+                // transient so the caller can retry instead of a false fatal conflict.
+                None => {
+                    return Err(Failure {
+                        error: CanoError::checkpoint_store(format!(
+                            "postgres append: row vanished during lost-ack verification for {workflow_id:?} seq {}",
+                            row.sequence
+                        )),
+                        transient: true,
+                    });
+                }
+                Some(_) => {}
             }
         }
         Err(Failure::fatal(conflict_error(workflow_id, row.sequence)))
@@ -353,15 +368,110 @@ impl PostgresStore {
             .collect()
     }
 
-    async fn clear_once(&self, workflow_id: &str) -> Result<(), Failure> {
+    async fn clear_once(
+        &self,
+        workflow_id: &str,
+        pinned: Option<&std::sync::Mutex<Option<PinnedClear>>>,
+    ) -> Result<(), Failure> {
         let client = Checkout::get(&self.pool, "clear").await?;
         let result = async {
-            let delete = client.prepare_cached(&self.sql.delete).await?;
-            client.execute(&delete, &[&workflow_id]).await
+            let Some(pinned) = pinned else {
+                let delete = client.prepare_cached(&self.sql.delete).await?;
+                client.execute(&delete, &[&workflow_id]).await?;
+                return Ok(());
+            };
+            let existing = pinned.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let targets = match existing {
+                Some(targets) => targets,
+                None => {
+                    let select = client
+                        .prepare_cached(&self.sql.select_clear_targets)
+                        .await?;
+                    let rows = client.query(&select, &[&workflow_id]).await?;
+                    if rows.is_empty() {
+                        return Ok(());
+                    }
+                    let mut write_ids = Vec::new();
+                    let mut null_seqs = Vec::new();
+                    for row in rows {
+                        let seq: i64 = row.try_get(0)?;
+                        let write_id: Option<Vec<u8>> = row.try_get(1)?;
+                        match write_id {
+                            Some(id) => write_ids.push(id),
+                            None => null_seqs.push(seq),
+                        }
+                    }
+                    let targets = PinnedClear {
+                        write_ids,
+                        null_seqs,
+                    };
+                    *pinned.lock().unwrap_or_else(|e| e.into_inner()) = Some(targets.clone());
+                    targets
+                }
+            };
+            let delete = client.prepare_cached(&self.sql.delete_pinned).await?;
+            client
+                .execute(
+                    &delete,
+                    &[&workflow_id, &targets.write_ids, &targets.null_seqs],
+                )
+                .await?;
+            Ok(())
         }
         .await
-        .map(drop)
-        .map_err(|e| statement_failure("clear", &e));
+        .map_err(|e: tokio_postgres::Error| statement_failure("clear", &e));
+        client.finish(&result);
+        result
+    }
+
+    async fn clear_if_max_sequence_once(
+        &self,
+        workflow_id: &str,
+        expected_max_sequence: u64,
+    ) -> Result<bool, Failure> {
+        let expected_i64 = i64::try_from(expected_max_sequence).map_err(|_| {
+            Failure::fatal(CanoError::checkpoint_store(format!(
+                "postgres clear_if_max_sequence: sequence {expected_max_sequence} exceeds bigint range"
+            )))
+        })?;
+        let client = Checkout::get(&self.pool, "clear_if_max_sequence").await?;
+        let result = async {
+            client.batch_execute("BEGIN").await?;
+            let lock_stmt = client.prepare_cached(&self.sql.advisory_lock).await?;
+            client.execute(&lock_stmt, &[&workflow_id]).await?;
+            let select_max = client.prepare_cached(&self.sql.select_max_seq).await?;
+            let row = client.query_one(&select_max, &[&workflow_id]).await?;
+            let current_max: Option<i64> = row.try_get(0)?;
+            let cleared = if current_max == Some(expected_i64) {
+                let delete = client.prepare_cached(&self.sql.delete).await?;
+                client.execute(&delete, &[&workflow_id]).await?;
+                true
+            } else {
+                false
+            };
+            client.batch_execute("COMMIT").await?;
+            Ok(cleared)
+        }
+        .await
+        .map_err(|e: tokio_postgres::Error| statement_failure("clear_if_max_sequence", &e));
+        client.finish(&result);
+        result
+    }
+
+    async fn now_ms_once(&self) -> Result<u64, Failure> {
+        let client = Checkout::get(&self.pool, "now_ms").await?;
+        let result = async {
+            let row = client
+                .query_one(
+                    "SELECT (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint",
+                    &[],
+                )
+                .await?;
+            let ms: i64 = row.try_get(0)?;
+            Ok(u64::try_from(ms).unwrap_or(0))
+        }
+        .await
+        .map_err(|e: tokio_postgres::Error| statement_failure("now_ms", &e));
         client.finish(&result);
         result
     }
@@ -525,11 +635,51 @@ impl CheckpointStore for PostgresStore {
     }
 
     async fn clear(&self, workflow_id: &str) -> Result<(), CanoError> {
+        if matches!(self.retry, RetryMode::None) {
+            return retry::bounded(
+                "postgres clear",
+                self.operation_timeout,
+                self.clear_once(workflow_id, None),
+            )
+            .await
+            .map_err(|f| f.error);
+        }
+        // Pin the exact rows present on the first attempt (by `write_id`, or `sequence`
+        // for legacy rows without `write_id`) so a lost-ACK retry cannot delete a brand-new
+        // run started at the same workflow_id.
+        let pinned = std::sync::Mutex::new(None);
+        let pinned = &pinned;
         retry::run(&self.retry, |_| {
             retry::bounded(
                 "postgres clear",
                 self.operation_timeout,
-                self.clear_once(workflow_id),
+                self.clear_once(workflow_id, Some(pinned)),
+            )
+        })
+        .await
+    }
+
+    async fn clear_if_max_sequence(
+        &self,
+        workflow_id: &str,
+        expected_max_sequence: u64,
+    ) -> Result<bool, CanoError> {
+        retry::run(&self.retry, |_| {
+            retry::bounded(
+                "postgres clear_if_max_sequence",
+                self.operation_timeout,
+                self.clear_if_max_sequence_once(workflow_id, expected_max_sequence),
+            )
+        })
+        .await
+    }
+
+    async fn now_ms(&self) -> Result<u64, CanoError> {
+        retry::run(&self.retry, |_| {
+            retry::bounded(
+                "postgres now_ms",
+                self.operation_timeout,
+                self.now_ms_once(),
             )
         })
         .await
@@ -564,39 +714,97 @@ impl PostgresStore {
         let cutoff = i64::try_from(cutoff_ms)
             .unwrap_or(MAX_PG_EPOCH_MS)
             .min(MAX_PG_EPOCH_MS);
+        // Serialize per-workflow pruning against concurrent `append` via the same
+        // transaction-scoped advisory lock, taking a fresh snapshot after acquiring
+        // the lock so an in-flight `resume_with` cannot leave a torn gap-prefixed log.
         let result = async {
-            let stmt = client.prepare_cached(&self.sql.prune_older_than).await?;
-            client.query_one(&stmt, &[&cutoff]).await
+            let cand_stmt = client.prepare_cached(&self.sql.prune_candidates).await?;
+            let candidates: Vec<String> = client
+                .query(&cand_stmt, &[&cutoff])
+                .await?
+                .into_iter()
+                .filter_map(|r| r.try_get::<_, String>(0).ok())
+                .collect();
+            if candidates.is_empty() {
+                return Ok(0i64);
+            }
+            client.batch_execute("BEGIN").await?;
+            let try_lock = client.prepare_cached(&self.sql.try_advisory_lock).await?;
+            let mut locked = Vec::with_capacity(candidates.len());
+            for id in candidates {
+                let got: bool = client.query_one(&try_lock, &[&id]).await?.try_get(0)?;
+                if got {
+                    locked.push(id);
+                }
+            }
+            let count = if locked.is_empty() {
+                0i64
+            } else {
+                let delete_locked = client.prepare_cached(&self.sql.prune_locked).await?;
+                client
+                    .query_one(&delete_locked, &[&locked, &cutoff])
+                    .await?
+                    .try_get(0)?
+            };
+            client.batch_execute("COMMIT").await?;
+            Ok(count)
         }
         .await
-        .map_err(|e| statement_failure("prune_older_than", &e));
+        .map_err(|e: tokio_postgres::Error| statement_failure("prune_older_than", &e));
         client.finish(&result);
-        let row = result?;
-        let count: i64 = row.try_get(0).map_err(|e| {
-            Failure::fatal(CanoError::checkpoint_store(format!(
-                "postgres prune_older_than: {e}"
-            )))
-        })?;
+        let count = result?;
         Ok(u64::try_from(count).unwrap_or(0))
     }
 }
 
 #[cfg(feature = "scheduler")]
+fn timestamp_from_ms_col(
+    row: &tokio_postgres::Row,
+    idx: usize,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    let ms: i64 = row.try_get(idx).ok()?;
+    chrono::DateTime::from_timestamp_millis(ms)
+}
+
+#[cfg(feature = "scheduler")]
 impl PostgresStore {
-    async fn scheduler_load_once(&self, flow_id: &str) -> Result<Option<VersionedRecord>, Failure> {
+    async fn scheduler_load_once(
+        &self,
+        flow_id: &str,
+    ) -> Result<
+        (
+            Option<VersionedRecord>,
+            Option<chrono::DateTime<chrono::Utc>>,
+        ),
+        Failure,
+    > {
         let client = Checkout::get(&self.pool, "scheduler load").await?;
         let result = async {
             let select = client.prepare_cached(&self.scheduler.select).await?;
-            client.query_opt(&select, &[&flow_id]).await
+            let row = client.query_opt(&select, &[&flow_id]).await?;
+            if let Some(row) = row {
+                let server_now = timestamp_from_ms_col(&row, 3);
+                Ok((Some(row), server_now))
+            } else {
+                let now_row = client
+                    .query_one(
+                        "SELECT (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint",
+                        &[],
+                    )
+                    .await?;
+                let server_now = timestamp_from_ms_col(&now_row, 0);
+                Ok((None, server_now))
+            }
         }
         .await
-        .map_err(|e| statement_failure("scheduler load", &e));
+        .map_err(|e: tokio_postgres::Error| statement_failure("scheduler load", &e));
         client.finish(&result);
-        let stored = result?;
-        stored
+        let (stored, server_now) = result?;
+        let record = stored
             .as_ref()
             .map(|stored| decode_record(flow_id, stored))
-            .transpose()
+            .transpose()?;
+        Ok((record, server_now))
     }
 
     async fn scheduler_swap_once(
@@ -604,26 +812,36 @@ impl PostgresStore {
         flow_id: &str,
         expected: Option<u64>,
         value: &[u8],
+        write_id: &[u8; 16],
         sent: &std::sync::atomic::AtomicBool,
-    ) -> Result<CasOutcome, Failure> {
+    ) -> Result<(CasOutcome, Option<chrono::DateTime<chrono::Utc>>), Failure> {
         let expected_i64 = match expected {
             None => None,
             // Postgres sequence values live in `1..=i64::MAX`, so `0` or anything above
             // `i64::MAX` can never match a stored version.
-            Some(0) => return Ok(CasOutcome::Conflict),
+            Some(0) => return Ok((CasOutcome::Conflict, None)),
             Some(version) => match i64::try_from(version) {
                 Ok(version) => Some(version),
-                Err(_) => return Ok(CasOutcome::Conflict),
+                Err(_) => return Ok((CasOutcome::Conflict, None)),
             },
         };
         let client = Checkout::get(&self.pool, "scheduler swap").await?;
         let result = self
-            .swap_or_verify(&client, flow_id, expected, expected_i64, value, sent)
+            .swap_or_verify(
+                &client,
+                flow_id,
+                expected,
+                expected_i64,
+                value,
+                write_id,
+                sent,
+            )
             .await;
         client.finish(&result);
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn swap_or_verify(
         &self,
         client: &Object,
@@ -631,10 +849,18 @@ impl PostgresStore {
         expected_u64: Option<u64>,
         expected: Option<i64>,
         value: &[u8],
+        write_id: &[u8; 16],
         sent: &std::sync::atomic::AtomicBool,
-    ) -> Result<CasOutcome, Failure> {
+    ) -> Result<(CasOutcome, Option<chrono::DateTime<chrono::Utc>>), Failure> {
         let fail = |e: tokio_postgres::Error| statement_failure("scheduler swap", &e);
-        let swapped = match expected {
+        let write_id_slice: &[u8] = write_id;
+        let (swapped, prior_sent) = match expected {
+            None if sent.load(std::sync::atomic::Ordering::Relaxed) => {
+                // Never re-execute INSERT on retry after Attempt 1 was sent: if another
+                // client removed the committed row in the meantime, re-inserting would
+                // resurrect it. Go straight to SELECT verification below.
+                (None, true)
+            }
             None => {
                 let insert = client
                     .prepare_cached(&self.scheduler.insert)
@@ -642,7 +868,7 @@ impl PostgresStore {
                     .map_err(fail)?;
                 let prior_sent = sent.swap(true, std::sync::atomic::Ordering::Relaxed);
                 let row = client
-                    .query_opt(&insert, &[&flow_id, &value])
+                    .query_opt(&insert, &[&flow_id, &value, &write_id_slice])
                     .await
                     .map_err(fail)?;
                 (row, prior_sent)
@@ -654,44 +880,68 @@ impl PostgresStore {
                     .map_err(fail)?;
                 let prior_sent = sent.swap(true, std::sync::atomic::Ordering::Relaxed);
                 let row = client
-                    .query_opt(&update, &[&flow_id, &version, &value])
+                    .query_opt(&update, &[&flow_id, &version, &value, &write_id_slice])
                     .await
                     .map_err(fail)?;
                 (row, prior_sent)
             }
         };
-        let (swapped, prior_sent) = swapped;
         if let Some(written) = swapped {
-            return Ok(CasOutcome::Written(version_from_db(flow_id, &written, 0)?));
+            let server_now = timestamp_from_ms_col(&written, 1);
+            return Ok((
+                CasOutcome::Written(version_from_db(flow_id, &written, 0)?),
+                server_now,
+            ));
         }
         if prior_sent {
             // An earlier attempt actually sent `INSERT`/`UPDATE` and may have committed
-            // before its reply was lost; verify both payload equality and strictly newer
-            // sequence version than `expected`.
+            // before its reply was lost; verify this invocation's unique `write_id` so
+            // two concurrent writers sending identical bytes never both return `Written`.
             let select = client
                 .prepare_cached(&self.scheduler.select)
                 .await
                 .map_err(fail)?;
             let stored = client.query_opt(&select, &[&flow_id]).await.map_err(fail)?;
             if let Some(stored) = stored {
+                let server_now = timestamp_from_ms_col(&stored, 3);
+                let stored_write_id: Option<&[u8]> = stored.try_get(2).ok().flatten();
                 let record = decode_record(flow_id, &stored)?;
-                if record.value == value && expected_u64.is_none_or(|exp| record.version > exp) {
-                    return Ok(CasOutcome::Written(record.version));
+                if stored_write_id == Some(write_id_slice)
+                    && record.value == value
+                    && expected_u64.is_none_or(|exp| record.version > exp)
+                {
+                    return Ok((CasOutcome::Written(record.version), server_now));
                 }
+                return Ok((CasOutcome::Conflict, server_now));
             }
         }
-        Ok(CasOutcome::Conflict)
+        Ok((CasOutcome::Conflict, None))
     }
 
-    async fn scheduler_remove_once(&self, flow_id: &str) -> Result<(), Failure> {
+    async fn scheduler_remove_once(
+        &self,
+        flow_id: &str,
+        pinned_version: &std::sync::atomic::AtomicI64,
+    ) -> Result<(), Failure> {
         let client = Checkout::get(&self.pool, "scheduler remove").await?;
         let result = async {
-            let delete = client.prepare_cached(&self.scheduler.delete).await?;
-            client.execute(&delete, &[&flow_id]).await
+            let mut version = pinned_version.load(std::sync::atomic::Ordering::Relaxed);
+            if version < 0 {
+                let select = client.prepare_cached(&self.scheduler.select).await?;
+                let Some(row) = client.query_opt(&select, &[&flow_id]).await? else {
+                    return Ok(());
+                };
+                version = row.try_get::<_, i64>(0)?;
+                pinned_version.store(version, std::sync::atomic::Ordering::Relaxed);
+            }
+            let delete = client
+                .prepare_cached(&self.scheduler.delete_version)
+                .await?;
+            client.execute(&delete, &[&flow_id, &version]).await?;
+            Ok(())
         }
         .await
-        .map(drop)
-        .map_err(|e| statement_failure("scheduler remove", &e));
+        .map_err(|e: tokio_postgres::Error| statement_failure("scheduler remove", &e));
         client.finish(&result);
         result
     }
@@ -701,6 +951,19 @@ impl PostgresStore {
 #[scheduler_store]
 impl SchedulerStore for PostgresStore {
     async fn load(&self, flow_id: &str) -> Result<Option<VersionedRecord>, CanoError> {
+        self.load_stamped(flow_id).await.map(|(rec, _)| rec)
+    }
+
+    async fn load_stamped(
+        &self,
+        flow_id: &str,
+    ) -> Result<
+        (
+            Option<VersionedRecord>,
+            Option<chrono::DateTime<chrono::Utc>>,
+        ),
+        CanoError,
+    > {
         retry::run(&self.retry, |_| {
             retry::bounded(
                 "postgres scheduler load",
@@ -718,14 +981,27 @@ impl SchedulerStore for PostgresStore {
         expected: Option<u64>,
         value: Vec<u8>,
     ) -> Result<CasOutcome, CanoError> {
+        self.compare_and_swap_stamped(flow_id, expected, value)
+            .await
+            .map(|(out, _)| out)
+    }
+
+    async fn compare_and_swap_stamped(
+        &self,
+        flow_id: &str,
+        expected: Option<u64>,
+        value: Vec<u8>,
+    ) -> Result<(CasOutcome, Option<chrono::DateTime<chrono::Utc>>), CanoError> {
         let value = value.as_slice();
+        let write_id: [u8; 16] = rand::random();
+        let write_id = &write_id;
         let sent = std::sync::atomic::AtomicBool::new(false);
         let sent = &sent;
         retry::run(&self.retry, move |_| {
             retry::bounded(
                 "postgres scheduler swap",
                 self.operation_timeout,
-                self.scheduler_swap_once(flow_id, expected, value, sent),
+                self.scheduler_swap_once(flow_id, expected, value, write_id, sent),
             )
         })
         .await
@@ -733,11 +1009,15 @@ impl SchedulerStore for PostgresStore {
     }
 
     async fn remove(&self, flow_id: &str) -> Result<(), CanoError> {
+        // Pin the target version on the first attempt so a lost-ACK retry cannot
+        // delete a newly recreated lease at the same flow_id.
+        let pinned_version = std::sync::atomic::AtomicI64::new(-1);
+        let pinned_version = &pinned_version;
         retry::run(&self.retry, |_| {
             retry::bounded(
                 "postgres scheduler remove",
                 self.operation_timeout,
-                self.scheduler_remove_once(flow_id),
+                self.scheduler_remove_once(flow_id, pinned_version),
             )
         })
         .await
@@ -1026,6 +1306,8 @@ fn apply_default_transport_options(
     if config.get_keepalives() && config.get_keepalives_idle() == DEFAULT_PG_KEEPALIVES_IDLE {
         config.keepalives(true);
         config.keepalives_idle(DEFAULT_CANO_KEEPALIVES_IDLE);
+        config.keepalives_interval(Duration::from_secs(10));
+        config.keepalives_retries(3);
     }
     if config.get_connect_timeout().is_none() && !operation_timeout.is_zero() {
         config.connect_timeout(operation_timeout);
@@ -1062,10 +1344,12 @@ fn create_table_sql(table: &str) -> String {
     output_blob      bytea,
     write_id         bytea,
     metadata         bytea,
+    state_snapshot   bytea,
     PRIMARY KEY (workflow_id, sequence)
 );
 ALTER TABLE {table} ADD COLUMN IF NOT EXISTS write_id bytea;
-ALTER TABLE {table} ADD COLUMN IF NOT EXISTS metadata bytea;"
+ALTER TABLE {table} ADD COLUMN IF NOT EXISTS metadata bytea;
+ALTER TABLE {table} ADD COLUMN IF NOT EXISTS state_snapshot bytea;"
     )
 }
 
@@ -1076,10 +1360,18 @@ fn create_scheduler_sql(table: &str, sequence: &str) -> String {
     flow_id    text        PRIMARY KEY,
     version    bigint      NOT NULL,
     record     bytea       NOT NULL,
+    write_id   bytea,
     updated_at timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE {table} ADD COLUMN IF NOT EXISTS write_id bytea;
 CREATE SEQUENCE IF NOT EXISTS {sequence};"
     )
+}
+
+#[derive(Clone)]
+struct PinnedClear {
+    write_ids: Vec<Vec<u8>>,
+    null_seqs: Vec<i64>,
 }
 
 /// The SQL statements, rendered once for the configured table.
@@ -1088,33 +1380,53 @@ struct Statements {
     insert: String,
     select_run: String,
     select_row: String,
+    select_max_seq: String,
+    select_clear_targets: String,
+    advisory_lock: String,
+    try_advisory_lock: String,
     delete: String,
+    delete_pinned: String,
     list_runs_all: String,
     list_runs_prefix: String,
-    prune_older_than: String,
+    prune_candidates: String,
+    prune_locked: String,
 }
 
 impl Statements {
     fn new(table: String) -> Self {
         Self {
+            // Take a per-workflow transaction-scoped advisory lock in the same round-trip
+            // so `prune_older_than` and `clear_if_max_sequence` serialize cleanly against
+            // concurrent `append` without extra RTTs or cross-workflow contention.
             insert: format!(
-                "INSERT INTO {table} (workflow_id, sequence, state, task_id, kind, workflow_version, output_blob, write_id, created_at, metadata) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, to_timestamp($9::bigint / 1000.0), $10) \
+                "INSERT INTO {table} (workflow_id, sequence, state, task_id, kind, workflow_version, output_blob, write_id, created_at, metadata, state_snapshot) \
+                 SELECT $1, $2, $3, $4, $5, $6, $7, $8, to_timestamp($9::bigint / 1000.0), $10, $11 \
+                 WHERE pg_advisory_xact_lock(hashtextextended($1, 1667329647)) IS NOT NULL \
                  ON CONFLICT (workflow_id, sequence) DO NOTHING"
             ),
             select_run: format!(
-                "SELECT sequence, state, task_id, kind, workflow_version, output_blob, (EXTRACT(EPOCH FROM created_at) * 1000)::bigint, metadata \
+                "SELECT sequence, state, task_id, kind, workflow_version, output_blob, (EXTRACT(EPOCH FROM created_at) * 1000)::bigint, metadata, state_snapshot \
                  FROM {table} WHERE workflow_id = $1 ORDER BY sequence"
             ),
             select_row: format!(
-                "SELECT state, task_id, kind, workflow_version, output_blob, write_id, metadata FROM {table} \
+                "SELECT state, task_id, kind, workflow_version, output_blob, write_id, metadata, state_snapshot FROM {table} \
                  WHERE workflow_id = $1 AND sequence = $2"
             ),
+            select_max_seq: format!("SELECT MAX(sequence) FROM {table} WHERE workflow_id = $1"),
+            select_clear_targets: format!(
+                "SELECT sequence, write_id FROM {table} WHERE workflow_id = $1"
+            ),
+            advisory_lock: "SELECT pg_advisory_xact_lock(hashtextextended($1, 1667329647))".into(),
+            try_advisory_lock: "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 1667329647))"
+                .into(),
             delete: format!("DELETE FROM {table} WHERE workflow_id = $1"),
+            delete_pinned: format!(
+                "DELETE FROM {table} WHERE workflow_id = $1 AND ((write_id IS NOT NULL AND write_id = ANY($2::bytea[])) OR (write_id IS NULL AND sequence = ANY($3::bigint[])))"
+            ),
             list_runs_all: format!(
                 "WITH agg AS ( \
                     SELECT workflow_id, COUNT(*)::bigint AS row_count, \
-                           (EXTRACT(EPOCH FROM MIN(created_at)) * 1000)::bigint AS created_at_ms, \
+                           (EXTRACT(EPOCH FROM COALESCE(MIN(created_at) FILTER (WHERE created_at > to_timestamp(0)), MIN(created_at))) * 1000)::bigint AS created_at_ms, \
                            (EXTRACT(EPOCH FROM MAX(created_at)) * 1000)::bigint AS updated_at_ms, \
                            MAX(sequence) AS last_seq \
                     FROM {table} \
@@ -1130,7 +1442,7 @@ impl Statements {
                      CASE \
                          WHEN t.kind = 3 THEN 1 \
                          WHEN t.kind IN (4, 9) THEN 2 \
-                         WHEN t.kind IN (7, 8) THEN 3 \
+                         WHEN t.kind IN (7, 8, 11) THEN 3 \
                          ELSE 0 \
                      END) = $2::smallint) \
                  ORDER BY t.workflow_id \
@@ -1139,7 +1451,7 @@ impl Statements {
             list_runs_prefix: format!(
                 "WITH agg AS ( \
                     SELECT workflow_id, COUNT(*)::bigint AS row_count, \
-                           (EXTRACT(EPOCH FROM MIN(created_at)) * 1000)::bigint AS created_at_ms, \
+                           (EXTRACT(EPOCH FROM COALESCE(MIN(created_at) FILTER (WHERE created_at > to_timestamp(0)), MIN(created_at))) * 1000)::bigint AS created_at_ms, \
                            (EXTRACT(EPOCH FROM MAX(created_at)) * 1000)::bigint AS updated_at_ms, \
                            MAX(sequence) AS last_seq \
                     FROM {table} \
@@ -1156,18 +1468,25 @@ impl Statements {
                      CASE \
                          WHEN t.kind = 3 THEN 1 \
                          WHEN t.kind IN (4, 9) THEN 2 \
-                         WHEN t.kind IN (7, 8) THEN 3 \
+                         WHEN t.kind IN (7, 8, 11) THEN 3 \
                          ELSE 0 \
                      END) = $4::smallint) \
                  ORDER BY t.workflow_id \
                  LIMIT $5::bigint"
             ),
-            prune_older_than: format!(
+            prune_candidates: format!(
+                "SELECT workflow_id FROM {table} \
+                 GROUP BY workflow_id \
+                 HAVING (EXTRACT(EPOCH FROM MAX(created_at)) * 1000)::bigint > 0 \
+                    AND (EXTRACT(EPOCH FROM MAX(created_at)) * 1000)::bigint < $1::bigint"
+            ),
+            prune_locked: format!(
                 "WITH doomed AS ( \
                     SELECT workflow_id FROM {table} \
+                    WHERE workflow_id = ANY($1::text[]) \
                     GROUP BY workflow_id \
                     HAVING (EXTRACT(EPOCH FROM MAX(created_at)) * 1000)::bigint > 0 \
-                       AND (EXTRACT(EPOCH FROM MAX(created_at)) * 1000)::bigint < $1::bigint \
+                       AND (EXTRACT(EPOCH FROM MAX(created_at)) * 1000)::bigint < $2::bigint \
                  ), deleted AS ( \
                     DELETE FROM {table} USING doomed \
                     WHERE {table}.workflow_id = doomed.workflow_id \
@@ -1187,24 +1506,26 @@ struct SchedulerStatements {
     select: String,
     insert: String,
     update: String,
-    delete: String,
+    delete_version: String,
 }
 
 #[cfg(feature = "scheduler")]
 impl SchedulerStatements {
     fn new(table: String, sequence: &str) -> Self {
         Self {
-            select: format!("SELECT version, record FROM {table} WHERE flow_id = $1"),
+            select: format!(
+                "SELECT version, record, write_id, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint FROM {table} WHERE flow_id = $1"
+            ),
             insert: format!(
-                "INSERT INTO {table} (flow_id, version, record) \
-                 VALUES ($1, nextval('{sequence}'), $2) \
-                 ON CONFLICT (flow_id) DO NOTHING RETURNING version"
+                "INSERT INTO {table} (flow_id, version, record, write_id) \
+                 VALUES ($1, nextval('{sequence}'), $2, $3) \
+                 ON CONFLICT (flow_id) DO NOTHING RETURNING version, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint"
             ),
             update: format!(
-                "UPDATE {table} SET version = nextval('{sequence}'), record = $3, updated_at = now() \
-                 WHERE flow_id = $1 AND version = $2 RETURNING version"
+                "UPDATE {table} SET version = nextval('{sequence}'), record = $3, write_id = $4, updated_at = now() \
+                 WHERE flow_id = $1 AND version = $2 RETURNING version, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint"
             ),
-            delete: format!("DELETE FROM {table} WHERE flow_id = $1"),
+            delete_version: format!("DELETE FROM {table} WHERE flow_id = $1 AND version = $2"),
             table,
         }
     }
@@ -1264,6 +1585,12 @@ impl std::ops::Deref for Checkout {
 impl Drop for Checkout {
     fn drop(&mut self) {
         if let Some(client) = self.0.take() {
+            let cancel_token = client.cancel_token();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = cancel_token.cancel_query(tokio_postgres::NoTls).await;
+                });
+            }
             drop(Object::take(client));
         }
     }
@@ -1303,7 +1630,10 @@ fn transient_sqlstate(code: &str) -> bool {
     code.starts_with("08")
         || code.starts_with("53")
         || code.starts_with("57P")
-        || matches!(code, "40001" | "40003" | "40P01" | "25006" | "57014")
+        || matches!(
+            code,
+            "0A000" | "26000" | "40001" | "40003" | "40P01" | "25006" | "57014"
+        )
 }
 
 fn kind_to_db(kind: RowKind) -> i16 {
@@ -1318,6 +1648,8 @@ fn kind_to_db(kind: RowKind) -> i16 {
         RowKind::CompensationStarted => 7,
         RowKind::Compensated => 8,
         RowKind::SuspendExpired => 9,
+        RowKind::ResumeEntry => 10,
+        RowKind::CompensationClaim => 11,
     }
 }
 
@@ -1333,6 +1665,8 @@ fn kind_from_db(kind: i16) -> Option<RowKind> {
         7 => RowKind::CompensationStarted,
         8 => RowKind::Compensated,
         9 => RowKind::SuspendExpired,
+        10 => RowKind::ResumeEntry,
+        11 => RowKind::CompensationClaim,
         _ => return None,
     })
 }
@@ -1361,6 +1695,9 @@ fn same_row(
         && stored
             .try_get::<_, Option<&[u8]>>(6)
             .is_ok_and(|m| m == metadata_bytes)
+        && stored
+            .try_get::<_, Option<&[u8]>>(7)
+            .is_ok_and(|s| s == row.state_snapshot.as_deref())
 }
 
 /// Map a `select_run` row; any out-of-range or unknown value is a fatal failure.
@@ -1398,6 +1735,7 @@ fn decode_row(workflow_id: &str, stored: &tokio_postgres::Row) -> Result<Checkpo
         }
         _ => std::collections::BTreeMap::new(),
     };
+    let state_snapshot: Option<Vec<u8>> = stored.try_get(8).ok().flatten();
     Ok(CheckpointRow {
         sequence,
         state,
@@ -1407,6 +1745,7 @@ fn decode_row(workflow_id: &str, stored: &tokio_postgres::Row) -> Result<Checkpo
         workflow_version,
         created_at_ms,
         metadata,
+        state_snapshot,
     })
 }
 
@@ -1704,24 +2043,24 @@ mod tests {
         );
         assert_eq!(
             sql.select,
-            "SELECT version, record FROM \"wf\".\"cano_scheduler\" WHERE flow_id = $1"
+            "SELECT version, record, write_id, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint FROM \"wf\".\"cano_scheduler\" WHERE flow_id = $1"
         );
         assert!(
             sql.insert.contains(
-                "VALUES ($1, nextval('\"wf\".\"cano_scheduler_version_seq\"'), $2) \
+                "VALUES ($1, nextval('\"wf\".\"cano_scheduler_version_seq\"'), $2, $3) \
                  ON CONFLICT (flow_id) DO NOTHING RETURNING version"
             ),
             "{}",
             sql.insert
         );
         assert!(
-            sql.update.contains("SET version = nextval('\"wf\".\"cano_scheduler_version_seq\"'), record = $3, updated_at = now() WHERE flow_id = $1 AND version = $2 RETURNING version"),
+            sql.update.contains("SET version = nextval('\"wf\".\"cano_scheduler_version_seq\"'), record = $3, write_id = $4, updated_at = now() WHERE flow_id = $1 AND version = $2 RETURNING version"),
             "{}",
             sql.update
         );
         assert_eq!(
-            sql.delete,
-            "DELETE FROM \"wf\".\"cano_scheduler\" WHERE flow_id = $1"
+            sql.delete_version,
+            "DELETE FROM \"wf\".\"cano_scheduler\" WHERE flow_id = $1 AND version = $2"
         );
     }
 

@@ -318,6 +318,7 @@ pub struct RunContext {
     attempt: AtomicU32,
     deadline: Option<Instant>,
     metadata: Arc<std::collections::BTreeMap<String, String>>,
+    fencing_token: Option<u64>,
 }
 
 impl Clone for RunContext {
@@ -328,6 +329,7 @@ impl Clone for RunContext {
             attempt: AtomicU32::new(self.attempt.load(Ordering::Relaxed)),
             deadline: self.deadline,
             metadata: Arc::clone(&self.metadata),
+            fencing_token: self.fencing_token,
         }
     }
 }
@@ -352,7 +354,21 @@ impl RunContext {
             attempt: AtomicU32::new(1),
             deadline,
             metadata,
+            fencing_token: None,
         }
+    }
+
+    pub(crate) fn with_fencing_token(mut self, fencing_token: Option<u64>) -> Self {
+        self.fencing_token = fencing_token;
+        self
+    }
+
+    /// Monotonic lease fencing token supplied by the distributed scheduler (or
+    /// [`RunOptions::with_fencing_token`](crate::RunOptions::with_fencing_token)), if any.
+    /// External-effect tasks can pass this token to downstream stores to reject stale zombies.
+    #[inline]
+    pub fn fencing_token(&self) -> Option<u64> {
+        self.fencing_token
     }
 
     /// The active workflow id for this run, if one was configured or passed to `resume_from`.
@@ -413,6 +429,7 @@ impl RunContext {
             attempt: AtomicU32::new(1),
             deadline: self.deadline,
             metadata: Arc::clone(&self.metadata),
+            fencing_token: self.fencing_token,
         }
     }
 }
@@ -444,6 +461,13 @@ pub struct Resources {
 }
 
 impl Resources {
+    /// Whether a resource of type `T` is registered directly on this `Resources` map
+    /// (not inherited from a parent/fallback overlay).
+    #[inline]
+    pub(crate) fn has_local<T: Resource>(&self) -> bool {
+        self.inner.by_type.contains_key(&TypeId::of::<T>())
+    }
+
     /// Create a new, empty `Resources` map.
     #[must_use]
     pub fn new() -> Self {
