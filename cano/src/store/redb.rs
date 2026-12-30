@@ -537,6 +537,63 @@ impl CheckpointStore for RedbStore {
         })?
     }
 
+    async fn clear_if_head(
+        &self,
+        workflow_id: &str,
+        expected_head: &CheckpointRow,
+    ) -> Result<bool, CanoError> {
+        let (_cancel, cancelled) = CallerCancelled::new();
+        let db = Arc::clone(&self.db);
+        let wf_id = workflow_id.to_string();
+        let expected = expected_head.clone();
+        tokio::task::spawn_blocking(move || -> Result<bool, CanoError> {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(redb_err("checkpoint clear_if_head cancelled"));
+            }
+            let tx = db.begin_write().map_err(redb_err)?;
+            if cancelled.load(Ordering::Acquire) {
+                return Err(redb_err("checkpoint clear_if_head cancelled"));
+            }
+            let cleared = {
+                let mut table = tx.open_table(CHECKPOINTS).map_err(redb_err)?;
+                let mut head_entry: Option<(u64, Vec<u8>)> = None;
+                for entry in table.range(workflow_range(&wf_id)).map_err(redb_err)? {
+                    let (key, value) = entry.map_err(redb_err)?;
+                    let seq = key.value().1;
+                    if head_entry.as_ref().is_none_or(|(max, _)| seq >= *max) {
+                        head_entry = Some((seq, value.value().to_vec()));
+                    }
+                }
+                let matches = match head_entry {
+                    Some((seq, bytes)) if seq == expected.sequence => {
+                        decode_redb_row(&wf_id, seq, &bytes)?.matches_head(&expected)
+                    }
+                    _ => false,
+                };
+                if matches {
+                    table
+                        .retain_in(workflow_range(&wf_id), |_, _| false)
+                        .map_err(redb_err)?;
+                    true
+                } else {
+                    false
+                }
+            };
+            if !cleared {
+                return Ok(false);
+            }
+            if cancelled.load(Ordering::Acquire) {
+                return Err(redb_err("checkpoint clear_if_head cancelled"));
+            }
+            tx.commit().map_err(redb_err)?;
+            Ok(true)
+        })
+        .await
+        .map_err(|e| {
+            CanoError::CheckpointStore(format!("checkpoint clear_if_head task panicked: {e}"))
+        })?
+    }
+
     async fn list_runs(&self, filter: &RunFilter) -> Result<Vec<RunSummary>, CanoError> {
         if filter.limit == Some(0) {
             return Ok(Vec::new());

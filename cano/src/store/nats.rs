@@ -630,13 +630,19 @@ impl NatsStore {
             .map_err(|e| classify_purge_error("clear", &e))
     }
 
-    async fn clear_if_max_sequence_once(
+    async fn clear_if_expected_once(
         &self,
         workflow_id: &str,
         expected_max_sequence: u64,
+        expected_head: Option<&CheckpointRow>,
         pinned_fence_seq: &AtomicU64,
     ) -> Result<bool, Failure> {
-        self.ensure_connected("clear_if_max_sequence", CanoError::checkpoint_store)?;
+        let op = if expected_head.is_some() {
+            "clear_if_head"
+        } else {
+            "clear_if_max_sequence"
+        };
+        self.ensure_connected(op, CanoError::checkpoint_store)?;
         let encoded_id = encode_id(workflow_id);
         let filter = run_filter(&self.kv.prefix, &encoded_id);
 
@@ -651,12 +657,19 @@ impl NatsStore {
                 .filter(filter)
                 .sequence(pinned.saturating_add(1))
                 .await
-                .map_err(|e| classify_purge_error("clear_if_max_sequence", &e))?;
+                .map_err(|e| classify_purge_error(op, &e))?;
             return Ok(true);
         }
 
         let rows = self.load_once(workflow_id).await?;
-        if rows.iter().map(|r| r.sequence).max() != Some(expected_max_sequence) {
+        let head_matches = match expected_head {
+            Some(expected) => rows
+                .iter()
+                .max_by_key(|r| r.sequence)
+                .is_some_and(|head| head.matches_head(expected)),
+            None => rows.iter().map(|r| r.sequence).max() == Some(expected_max_sequence),
+        };
+        if !head_matches {
             return Ok(false);
         }
         let Some(next_seq) = expected_max_sequence.checked_add(1) else {
@@ -686,9 +699,7 @@ impl NatsStore {
                         JsPublishErrorKind::MaxPayloadExceeded | JsPublishErrorKind::StreamNotFound
                     ) || has_fatal_source(&e);
                     return Err(Failure {
-                        error: CanoError::checkpoint_store(format!(
-                            "nats clear_if_max_sequence fence: {e}"
-                        )),
+                        error: CanoError::checkpoint_store(format!("nats {op} fence: {e}")),
                         transient: !fatal,
                     });
                 }
@@ -699,28 +710,28 @@ impl NatsStore {
                     JsPublishErrorKind::MaxPayloadExceeded | JsPublishErrorKind::StreamNotFound
                 ) || has_fatal_source(&e);
                 return Err(Failure {
-                    error: CanoError::checkpoint_store(format!(
-                        "nats clear_if_max_sequence fence: {e}"
-                    )),
+                    error: CanoError::checkpoint_store(format!("nats {op} fence: {e}")),
                     transient: !fatal,
                 });
             }
         };
 
-        // Confirm row `expected_max_sequence` is still present before the fence; if a
-        // concurrent clear/delete raced us before the fence landed, remove only the
-        // fence marker and report `Ok(false)`.
+        // Confirm row `expected_max_sequence` is still present before the fence (and still
+        // matches `expected_head` when provided); if a concurrent clear/delete or new run
+        // raced us before the fence landed, remove only the fence marker and return `Ok(false)`.
         let head_key = format!("{encoded_id}.{expected_max_sequence}");
-        let head = Self::leader_entry(
-            &self.kv,
-            &head_key,
-            "clear_if_max_sequence",
-            CanoError::checkpoint_store,
-        )
-        .await?;
-        let head_ok = head
-            .as_ref()
-            .is_some_and(|e| e.operation == kv::Operation::Put && e.revision < fence_seq);
+        let head = Self::leader_entry(&self.kv, &head_key, op, CanoError::checkpoint_store).await?;
+        let head_ok = match head.as_ref() {
+            Some(e) if e.operation == kv::Operation::Put && e.revision < fence_seq => {
+                match expected_head {
+                    Some(expected) => codec::decode(workflow_id, expected_max_sequence, &e.value)
+                        .map_err(Failure::fatal)?
+                        .matches_head(expected),
+                    None => true,
+                }
+            }
+            _ => false,
+        };
         if !head_ok {
             let _ = self
                 .kv
@@ -736,7 +747,7 @@ impl NatsStore {
             .filter(filter)
             .sequence(fence_seq.saturating_add(1))
             .await
-            .map_err(|e| classify_purge_error("clear_if_max_sequence", &e))?;
+            .map_err(|e| classify_purge_error(op, &e))?;
         Ok(true)
     }
 
@@ -1052,9 +1063,32 @@ impl CheckpointStore for NatsStore {
             retry::bounded(
                 "nats clear_if_max_sequence",
                 self.operation_timeout,
-                self.clear_if_max_sequence_once(
+                self.clear_if_expected_once(
                     workflow_id,
                     expected_max_sequence,
+                    None,
+                    pinned_fence_seq,
+                ),
+            )
+        })
+        .await
+    }
+
+    async fn clear_if_head(
+        &self,
+        workflow_id: &str,
+        expected_head: &CheckpointRow,
+    ) -> Result<bool, CanoError> {
+        let pinned_fence_seq = AtomicU64::new(0);
+        let pinned_fence_seq = &pinned_fence_seq;
+        retry::run(&self.retry, |_| {
+            retry::bounded(
+                "nats clear_if_head",
+                self.operation_timeout,
+                self.clear_if_expected_once(
+                    workflow_id,
+                    expected_head.sequence,
+                    Some(expected_head),
                     pinned_fence_seq,
                 ),
             )

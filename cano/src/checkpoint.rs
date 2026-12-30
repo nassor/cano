@@ -330,6 +330,20 @@ impl CheckpointRow {
         self
     }
 
+    /// Whether `self` matches `expected` across every durable identity field
+    /// (preventing cross-run ABA collisions when a reused `workflow_id` restarts at
+    /// sequence `0`).
+    pub(crate) fn matches_head(&self, expected: &CheckpointRow) -> bool {
+        self.sequence == expected.sequence
+            && self.state == expected.state
+            && self.task_id == expected.task_id
+            && self.kind == expected.kind
+            && self.workflow_version == expected.workflow_version
+            && self.created_at_ms == expected.created_at_ms
+            && self.output_blob == expected.output_blob
+            && self.state_snapshot == expected.state_snapshot
+    }
+
     /// Merge all entries from `metadata` into this row's metadata map.
     pub fn with_metadata_map(mut self, metadata: BTreeMap<String, String>) -> Self {
         self.metadata.extend(metadata);
@@ -584,6 +598,31 @@ pub trait CheckpointStore: Send + Sync + 'static {
         let rows = self.load_run(workflow_id).await?;
         let max_seq = rows.iter().map(|r| r.sequence).max();
         if max_seq == Some(expected_max_sequence) {
+            self.clear(workflow_id).await?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Conditionally clear all rows for `workflow_id` only if its highest stored row
+    /// matches `expected_head` across sequence, state, task id, kind, workflow version,
+    /// timestamp, payload, and attached snapshot. Prevents cross-run ABA wipes when a
+    /// reused `workflow_id` restarts from sequence `0`.
+    ///
+    /// Built-in stores execute this atomically. Custom stores inherit a default
+    /// `load_run` + `clear` fallback.
+    async fn clear_if_head(
+        &self,
+        workflow_id: &str,
+        expected_head: &CheckpointRow,
+    ) -> Result<bool, CanoError> {
+        let rows = self.load_run(workflow_id).await?;
+        if rows
+            .iter()
+            .max_by_key(|r| r.sequence)
+            .is_some_and(|head| head.matches_head(expected_head))
+        {
             self.clear(workflow_id).await?;
             Ok(true)
         } else {

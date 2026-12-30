@@ -627,7 +627,7 @@ where
             // `on_state_enter` already fired above — the FSM did enter the state.
             let skip = std::mem::take(&mut skip_entry_row);
             let is_exit_now = has_checkpoint_store && self.exit_states.contains(&current_state);
-            let mut last_exit_seq: Option<u64> = None;
+            let mut last_exit_row: Option<CheckpointRow> = None;
             if has_checkpoint_store
                 && !skip
                 && !matches!(
@@ -691,8 +691,8 @@ where
                 if let Some((_, bytes)) = pending_snap {
                     row = row.with_attached_snapshot(bytes);
                 }
-                let attempt_seq = sequence;
                 let row_kind = row.kind;
+                let exit_row_copy = is_exit_now.then(|| row.clone());
                 if let Err(err) = self
                     .append_row(
                         wf_id,
@@ -728,7 +728,7 @@ where
                     board_version = v;
                 }
                 if is_exit_now {
-                    last_exit_seq = Some(attempt_seq);
+                    last_exit_row = exit_row_copy;
                 }
             }
 
@@ -737,8 +737,11 @@ where
                 #[cfg(feature = "tracing")]
                 info!(final_state = ?current_state, "Workflow completed successfully");
                 if !self.retain_completed_checkpoints {
-                    self.clear_checkpoint_log_if_max(workflow_id.as_deref(), last_exit_seq)
-                        .await;
+                    self.clear_checkpoint_log_if_head(
+                        workflow_id.as_deref(),
+                        last_exit_row.as_ref(),
+                    )
+                    .await;
                 }
                 return Ok(current_state);
             }
@@ -1497,7 +1500,7 @@ where
                         && r.state == fa.state
                     {
                         if !self.retain_completed_checkpoints {
-                            self.clear_checkpoint_log_if_max(Some(wf_id), Some(expected_seq))
+                            self.clear_checkpoint_log_if_head(Some(wf_id), Some(r))
                                 .await;
                         }
                         return Ok(current_state.clone());

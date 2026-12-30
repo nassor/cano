@@ -530,6 +530,24 @@ impl CheckpointStore for InMemoryCheckpointStore {
         }
     }
 
+    async fn clear_if_head(
+        &self,
+        workflow_id: &str,
+        expected_head: &CheckpointRow,
+    ) -> Result<bool, CanoError> {
+        let mut runs = self.inner.lock();
+        let matches = runs
+            .get(workflow_id)
+            .and_then(|rows| rows.iter().max_by_key(|r| r.sequence))
+            .is_some_and(|head| head.matches_head(expected_head));
+        if matches {
+            runs.remove(workflow_id);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     async fn list_runs(&self, filter: &RunFilter) -> Result<Vec<RunSummary>, CanoError> {
         let runs = self.inner.lock();
         let mut results: Vec<RunSummary> = runs
@@ -683,6 +701,17 @@ impl<S: CheckpointStore> CheckpointStore for FailingCheckpointStore<S> {
         self.inner
             .clear_if_max_sequence(workflow_id, expected_max_sequence)
             .await
+    }
+
+    async fn clear_if_head(
+        &self,
+        workflow_id: &str,
+        expected_head: &CheckpointRow,
+    ) -> Result<bool, CanoError> {
+        if let Some(msg) = self.next_clear_err.lock().take() {
+            return Err(CanoError::checkpoint_store(msg));
+        }
+        self.inner.clear_if_head(workflow_id, expected_head).await
     }
 
     async fn list_runs(&self, filter: &RunFilter) -> Result<Vec<RunSummary>, CanoError> {
@@ -1592,7 +1621,46 @@ pub async fn assert_checkpoint_store_contract(store: &dyn CheckpointStore, names
             .await
             .is_empty()
     );
-    for wf in [&meta_id, &old_id, &new_id, &legacy_id, &cond_id] {
+
+    // 15. Conditional clear_if_head prevents cross-run ABA wipes at the same sequence.
+    let aba_id = id("aba-clear");
+    must("aba-clear", "clear", store.clear(&aba_id)).await;
+    let run1_head = CheckpointRow::new(0, "Done", "t1").with_created_at_ms(1_700_000_000_001);
+    let run2_head = CheckpointRow::new(0, "Work", "t2").with_created_at_ms(1_700_000_000_002);
+    must(
+        "aba-clear",
+        "append run2 head",
+        store.append(&aba_id, run2_head.clone()),
+    )
+    .await;
+    assert!(
+        !must(
+            "aba-clear",
+            "clear_if_head stale run1",
+            store.clear_if_head(&aba_id, &run1_head)
+        )
+        .await,
+        "stale clear_if_head must not wipe a new run at the same sequence"
+    );
+    assert_eq!(
+        must("aba-clear", "load run2 intact", store.load_run(&aba_id)).await,
+        vec![run2_head.clone()]
+    );
+    assert!(
+        must(
+            "aba-clear",
+            "clear_if_head matching run2",
+            store.clear_if_head(&aba_id, &run2_head)
+        )
+        .await,
+        "matching clear_if_head must clear the run"
+    );
+    assert!(
+        must("aba-clear", "load cleared", store.load_run(&aba_id))
+            .await
+            .is_empty()
+    );
+    for wf in [&meta_id, &old_id, &new_id, &legacy_id, &cond_id, &aba_id] {
         must("metadata/prune cleanup", "clear", store.clear(wf)).await;
     }
 

@@ -49,6 +49,10 @@ pub(crate) const CHECKPOINT_STORE: StoreTraitSpec = StoreTraitSpec {
             "clear_if_max_sequence",
             "clear_if_max_sequence(&self, workflow_id: &str, expected_max_sequence: u64) -> Result<bool, CanoError>",
         ),
+        (
+            "clear_if_head",
+            "clear_if_head(&self, workflow_id: &str, expected_head: &CheckpointRow) -> Result<bool, CanoError>",
+        ),
         ("now_ms", "now_ms(&self) -> Result<u64, CanoError>"),
         (
             "list_runs",

@@ -308,6 +308,37 @@ impl CheckpointStore for NemesisStore {
         }
     }
 
+    async fn clear_if_head(
+        &self,
+        workflow_id: &str,
+        expected_head: &CheckpointRow,
+    ) -> Result<bool, CanoError> {
+        match self.decide(true) {
+            FaultDecision::BeforeCommitErr => Err(CanoError::checkpoint_store(
+                "nemesis clear_if_head timeout before",
+            )),
+            FaultDecision::Proceed {
+                after_commit_err,
+                delay_ms,
+            } => {
+                if delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+                let res = self
+                    .state
+                    .inner_ckpt
+                    .clear_if_head(workflow_id, expected_head)
+                    .await;
+                if res.is_ok() && after_commit_err {
+                    return Err(CanoError::checkpoint_store(
+                        "nemesis clear_if_head timeout after",
+                    ));
+                }
+                res
+            }
+        }
+    }
+
     async fn now_ms(&self) -> Result<u64, CanoError> {
         let now = self.state.server_now().timestamp_millis().max(0) as u64;
         Ok(now)
@@ -1228,6 +1259,13 @@ async fn jepsen_workflow_concurrent_resume_and_timeout_after_commit_safety() {
                 .clear_if_max_sequence(workflow_id, expected_max_sequence)
                 .await
         }
+        async fn clear_if_head(
+            &self,
+            workflow_id: &str,
+            expected_head: &CheckpointRow,
+        ) -> Result<bool, CanoError> {
+            self.inner.clear_if_head(workflow_id, expected_head).await
+        }
     }
 
     let inner = Arc::new(InMemoryCheckpointStore::new());
@@ -1614,4 +1652,51 @@ async fn jepsen_timer_task_uses_authoritative_store_clock_under_skew() {
         .unwrap();
     assert_eq!(res, TimerState::Done);
     assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+// ---------------------------------------------------------------------------
+// 10. clear_if_head prevents cross-run ABA wipe of a live run at same sequence
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn jepsen_clear_if_head_prevents_aba_wipe_of_live_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let redb_store = RedbStore::new(dir.path().join("aba.redb")).unwrap();
+    let mem_store = InMemoryCheckpointStore::new();
+
+    for (name, store) in [
+        ("in-memory", &mem_store as &dyn CheckpointStore),
+        ("redb", &redb_store as &dyn CheckpointStore),
+    ] {
+        let run1_head = CheckpointRow::new(2, "Done", "exit").with_created_at_ms(1_700_000_000_001);
+        // Simulate Run #1 having cleared and Run #2 having reached seq=2 in a live state.
+        for (seq, state, task) in [(0, "Start", "t0"), (1, "Work", "t1"), (2, "Work", "t2")] {
+            store
+                .append(
+                    "shared-wf",
+                    CheckpointRow::new(seq, state, task)
+                        .with_created_at_ms(1_700_000_000_100 + seq),
+                )
+                .await
+                .unwrap();
+        }
+        assert!(
+            !store.clear_if_head("shared-wf", &run1_head).await.unwrap(),
+            "{name}: stale Run #1 clear_if_head must NOT wipe live Run #2 at seq=2"
+        );
+        let live_rows = store.load_run("shared-wf").await.unwrap();
+        assert_eq!(
+            live_rows.len(),
+            3,
+            "{name}: live Run #2 log must remain intact"
+        );
+        assert_eq!(live_rows[2].state, "Work");
+
+        let run2_head = live_rows[2].clone();
+        assert!(
+            store.clear_if_head("shared-wf", &run2_head).await.unwrap(),
+            "{name}: matching Run #2 clear_if_head must succeed"
+        );
+        assert!(store.load_run("shared-wf").await.unwrap().is_empty());
+    }
 }

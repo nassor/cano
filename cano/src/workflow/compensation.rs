@@ -327,7 +327,7 @@ where
         }
         // Require a durable fencing row before invoking any compensator so two
         // concurrent callers cannot both drain the same saga log.
-        let mut last_written_seq: Option<u64> = None;
+        let mut last_written_row: Option<CheckpointRow> = None;
         if self.checkpoint_store.is_some()
             && let Some(wf_id) = workflow_id
             && let Some((ref mut seq, state_label, already_rolling_back)) = rollback_log
@@ -347,6 +347,7 @@ where
                     "compensation claim",
                 )
             };
+            let row_copy = row.clone();
             if let Err(e) = self
                 .append_row(wf_id, seq, row, what, resources.metadata())
                 .await
@@ -356,7 +357,7 @@ where
                 }
                 return Err(CanoError::compensation_failed(vec![original, e]));
             }
-            last_written_seq = seq.checked_sub(1);
+            last_written_row = Some(row_copy);
         }
         let mut errors = vec![original];
         while let Some(entry) = stack.pop() {
@@ -493,6 +494,7 @@ where
                         let row = CheckpointRow::new(*seq, state_label, &*entry.task_id)
                             .compensated(entry.completion_sequence)
                             .with_workflow_version(self.workflow_version);
+                        let row_copy = row.clone();
                         if let Err(e) = self
                             .append_row(wf_id, seq, row, "compensated", resources.metadata())
                             .await
@@ -507,7 +509,7 @@ where
                                 return Err(CanoError::compensation_failed(errors));
                             }
                         } else {
-                            last_written_seq = seq.checked_sub(1);
+                            last_written_row = Some(row_copy);
                         }
                     }
                     #[cfg(feature = "metrics")]
@@ -519,7 +521,7 @@ where
             // Clean rollback — clear the log conditionally (best-effort), surface the original error.
             #[cfg(feature = "metrics")]
             crate::metrics::compensation_drain(true);
-            self.clear_checkpoint_log_if_max(workflow_id, last_written_seq)
+            self.clear_checkpoint_log_if_head(workflow_id, last_written_row.as_ref())
                 .await;
             Err(errors
                 .into_iter()
@@ -533,19 +535,19 @@ where
     }
 
     /// Best-effort conditional clear on the checkpoint store: clears only when the
-    /// persisted max sequence still equals `expected_max_seq`, preventing a finished
-    /// run from wiping a rival's newer rows. Falls back to `clear` when `expected_max_seq`
-    /// is `None`.
-    pub(super) async fn clear_checkpoint_log_if_max(
+    /// persisted head row still matches `expected_head`, preventing a finished run
+    /// from wiping a rival's newer run at the same sequence. Falls back to `clear`
+    /// when `expected_head` is `None`.
+    pub(super) async fn clear_checkpoint_log_if_head(
         &self,
         workflow_id: Option<&str>,
-        expected_max_seq: Option<u64>,
+        expected_head: Option<&CheckpointRow>,
     ) {
         let Some((store, wf_id)) = self.checkpoint_store.as_ref().zip(workflow_id) else {
             return;
         };
-        let clear_result = match expected_max_seq {
-            Some(seq) => store.clear_if_max_sequence(wf_id, seq).await.map(|_| ()),
+        let clear_result = match expected_head {
+            Some(head) => store.clear_if_head(wf_id, head).await.map(|_| ()),
             None => store.clear(wf_id).await,
         };
         #[cfg(feature = "metrics")]
@@ -570,7 +572,7 @@ where
     /// a fresh run, or as duplicate compensation on a subsequent `resume_from`.
     #[allow(dead_code)]
     pub(super) async fn clear_checkpoint_log(&self, workflow_id: Option<&str>) {
-        self.clear_checkpoint_log_if_max(workflow_id, None).await;
+        self.clear_checkpoint_log_if_head(workflow_id, None).await;
     }
 
     /// Run a compensatable task under `config`. The entry's config has
@@ -1531,7 +1533,7 @@ where
                 notify_observers(&self.observers, |o| o.on_state_enter(&label));
             }
             if !self.retain_completed_checkpoints {
-                self.clear_checkpoint_log_if_max(Some(&workflow_id), Some(last.sequence))
+                self.clear_checkpoint_log_if_head(Some(&workflow_id), Some(last))
                     .await;
             }
             let result = Ok(resume_state);
@@ -1618,6 +1620,7 @@ where
                 let claim = CheckpointRow::new(sequence, &resume_label, "")
                     .compensation_claim()
                     .with_workflow_version(self.workflow_version);
+                let claim_copy = claim.clone();
                 if let Err(e) = self
                     .append_row(
                         &workflow_id,
@@ -1630,7 +1633,7 @@ where
                 {
                     Err(e)
                 } else {
-                    self.clear_checkpoint_log_if_max(Some(&workflow_id), sequence.checked_sub(1))
+                    self.clear_checkpoint_log_if_head(Some(&workflow_id), Some(&claim_copy))
                         .await;
                     Err(CanoError::workflow(orig_msg))
                 }
