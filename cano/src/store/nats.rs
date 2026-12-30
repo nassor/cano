@@ -109,9 +109,7 @@
 //! ```
 
 use std::fmt;
-#[cfg(feature = "scheduler")]
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_nats::connection::State as ConnectionState;
@@ -309,6 +307,7 @@ impl NatsStore {
                     Some("PURGE") => kv::Operation::Purge,
                     _ => kv::Operation::Put,
                 };
+                #[cfg(feature = "scheduler")]
                 let write_id = msg
                     .headers
                     .get(CANO_WRITE_ID_HEADER)
@@ -317,6 +316,7 @@ impl NatsStore {
                     revision: msg.sequence,
                     operation,
                     value: msg.payload,
+                    #[cfg(feature = "scheduler")]
                     write_id,
                 }))
             }
@@ -1416,12 +1416,14 @@ fn has_fatal_source(err: &(dyn std::error::Error + 'static)) -> bool {
     false
 }
 
+#[cfg(feature = "scheduler")]
 const CANO_WRITE_ID_HEADER: &str = "Cano-Write-Id";
 
 struct LeaderEntry {
     revision: u64,
     operation: kv::Operation,
     value: Bytes,
+    #[cfg(feature = "scheduler")]
     write_id: Option<String>,
 }
 

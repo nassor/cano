@@ -718,6 +718,7 @@ impl PostgresStore {
     }
 }
 
+#[cfg(feature = "scheduler")]
 fn timestamp_from_ms_col(
     row: &tokio_postgres::Row,
     idx: usize,
