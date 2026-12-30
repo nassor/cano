@@ -816,3 +816,43 @@ async fn server_clock_now_ms_and_stamped_scheduler_ops() {
         "compare_and_swap_stamped must return server_now"
     );
 }
+
+#[tokio::test]
+async fn clear_if_max_sequence_racing_append_never_fractures_log() {
+    let nats = NatsFixture::start().await;
+    let store_a = Arc::new(NatsStore::connect(nats.direct_url()).await.unwrap());
+    let store_b = Arc::new(NatsStore::connect(nats.direct_url()).await.unwrap());
+
+    for round in 0..20u64 {
+        let id = format!("fence-clear-{round}");
+        for seq in 0..=2u64 {
+            store_a.append(&id, row(seq)).await.unwrap();
+        }
+        let a = Arc::clone(&store_a);
+        let b = Arc::clone(&store_b);
+        let id_a = id.clone();
+        let id_b = id.clone();
+        let (cleared, appended) =
+            tokio::join!(a.clear_if_max_sequence(&id_a, 2), b.append(&id_b, row(3)));
+        let was_cleared = cleared.expect("clear_if_max_sequence must not error");
+        let rows = store_a.load_run(&id).await.unwrap();
+        let seqs: Vec<u64> = rows.iter().map(|r| r.sequence).collect();
+        if was_cleared {
+            assert!(
+                appended.is_err(),
+                "round {round}: clear won so append(3) must fail with conflict"
+            );
+            assert!(
+                seqs.is_empty(),
+                "round {round}: cleared run must be empty, got {seqs:?}"
+            );
+        } else {
+            appended.expect("clear lost so append(3) must succeed");
+            assert_eq!(
+                seqs,
+                vec![0, 1, 2, 3],
+                "round {round}: losing clear must leave log intact"
+            );
+        }
+    }
+}

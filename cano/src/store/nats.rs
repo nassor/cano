@@ -306,6 +306,7 @@ impl NatsStore {
                     Some("PURGE") => kv::Operation::Purge,
                     _ => kv::Operation::Put,
                 };
+                let is_clear_fence = msg.headers.get(CANO_CLEAR_FENCE_HEADER).is_some();
                 #[cfg(feature = "scheduler")]
                 let write_id = msg
                     .headers
@@ -314,6 +315,7 @@ impl NatsStore {
                 Ok(Some(LeaderEntry {
                     revision: msg.sequence,
                     operation,
+                    is_clear_fence,
                     value: msg.payload,
                     #[cfg(feature = "scheduler")]
                     write_id,
@@ -391,6 +393,19 @@ impl NatsStore {
                         Self::leader_entry(&self.kv, key, "append", CanoError::checkpoint_store)
                             .await?;
                     match stored {
+                        Some(entry) if entry.is_clear_fence => {
+                            // A concurrent `clear_if_max_sequence` won the Raft linearization
+                            // point on this key; cooperatively finish purging up through the
+                            // fence before rejecting this append.
+                            let _ = self
+                                .kv
+                                .stream
+                                .purge()
+                                .filter(run_filter(&self.kv.prefix, &encode_id(workflow_id)))
+                                .sequence(entry.revision.saturating_add(1))
+                                .await;
+                            return Err(Failure::fatal(conflict_error(workflow_id, sequence)));
+                        }
                         Some(entry)
                             if !prior_sent
                                 && entry.operation != kv::Operation::Put
@@ -501,14 +516,16 @@ impl NatsStore {
         let snapshot_last_seq = stream_handle
             .info()
             .await
-            .map(|i| i.state.last_sequence)
-            .unwrap_or(0);
+            .map_err(|e| transient("load_run", e))?
+            .state
+            .last_sequence;
         let mut messages = consumer
             .clone()
             .messages()
             .await
             .map_err(|e| transient("load_run", e))?;
-        let mut by_seq = std::collections::BTreeMap::new();
+        let mut by_seq = std::collections::BTreeMap::<u64, (u64, CheckpointRow)>::new();
+        let mut max_fence_stream_seq: u64 = 0;
         let mut delivered = 0u64;
         loop {
             let next = match tokio::time::timeout(LOAD_POLL_INTERVAL, messages.next()).await {
@@ -541,11 +558,11 @@ impl NatsStore {
             };
             let msg_info = message.info().map_err(|e| transient("load_run", e))?;
             delivered = delivered.saturating_add(1);
-            // Ignore live messages appended after the initial snapshot cut to prevent
-            // duplicate sequences when `clear` + `append` races `load_run`.
-            if (msg_info.stream_sequence <= snapshot_last_seq || snapshot_last_seq == 0)
-                && !is_tombstone(&message.message)
-            {
+            let within_snapshot =
+                msg_info.stream_sequence <= snapshot_last_seq || snapshot_last_seq == 0;
+            if within_snapshot && is_clear_fence_message(&message.message) {
+                max_fence_stream_seq = max_fence_stream_seq.max(msg_info.stream_sequence);
+            } else if within_snapshot && !is_tombstone(&message.message) {
                 let subject = message.subject.as_str();
                 let sequence = sequence_from_subject(subject).ok_or_else(|| {
                     Failure::fatal(CanoError::checkpoint_store(format!(
@@ -555,7 +572,7 @@ impl NatsStore {
                 })?;
                 let row = codec::decode(workflow_id, sequence, &message.payload)
                     .map_err(Failure::fatal)?;
-                by_seq.insert(sequence, row);
+                by_seq.insert(sequence, (msg_info.stream_sequence, row));
             }
             if msg_info.pending == 0 {
                 if delivered < initial_pending {
@@ -567,7 +584,25 @@ impl NatsStore {
             }
         }
         cleanup.name = Some(consumer.cached_info().name.clone());
-        Ok(LoadReadResult::Rows(by_seq.into_values().collect()))
+        if max_fence_stream_seq > 0 {
+            let _ = self
+                .kv
+                .stream
+                .purge()
+                .filter(run_filter(&self.kv.prefix, &encode_id(workflow_id)))
+                .sequence(max_fence_stream_seq.saturating_add(1))
+                .await;
+            return Ok(LoadReadResult::Rows(
+                by_seq
+                    .into_values()
+                    .filter(|(sseq, _)| *sseq > max_fence_stream_seq)
+                    .map(|(_, row)| row)
+                    .collect(),
+            ));
+        }
+        Ok(LoadReadResult::Rows(
+            by_seq.into_values().map(|(_, row)| row).collect(),
+        ))
     }
 
     async fn clear_once(&self, workflow_id: &str, watermark: &AtomicU64) -> Result<(), Failure> {
@@ -599,42 +634,110 @@ impl NatsStore {
         &self,
         workflow_id: &str,
         expected_max_sequence: u64,
+        pinned_fence_seq: &AtomicU64,
     ) -> Result<bool, Failure> {
         self.ensure_connected("clear_if_max_sequence", CanoError::checkpoint_store)?;
-        let mut stream_handle = self.kv.stream.clone();
-        let info = stream_handle
-            .info()
-            .await
-            .map_err(|e| transient("clear_if_max_sequence", e))?;
-        let watermark = info.state.last_sequence;
+        let encoded_id = encode_id(workflow_id);
+        let filter = run_filter(&self.kv.prefix, &encoded_id);
+
+        // On retry after the Raft clear-fence tombstone already committed, re-run the
+        // idempotent purge bounded to `<= fence_seq` so any rows appended by a new run
+        // after `fence_seq` remain untouched.
+        let pinned = pinned_fence_seq.load(Ordering::Relaxed);
+        if pinned > 0 {
+            self.kv
+                .stream
+                .purge()
+                .filter(filter)
+                .sequence(pinned.saturating_add(1))
+                .await
+                .map_err(|e| classify_purge_error("clear_if_max_sequence", &e))?;
+            return Ok(true);
+        }
+
         let rows = self.load_once(workflow_id).await?;
         if rows.iter().map(|r| r.sequence).max() != Some(expected_max_sequence) {
             return Ok(false);
         }
-        // Double-check directly on the stream leader that `expected_max_sequence + 1`
-        // has not been appended concurrently before purging up to `watermark`.
-        if let Some(next_seq) = expected_max_sequence.checked_add(1) {
-            let next_key = format!("{}.{next_seq}", encode_id(workflow_id));
-            if let Some(entry) = Self::leader_entry(
-                &self.kv,
-                &next_key,
-                "clear_if_max_sequence",
-                CanoError::checkpoint_store,
-            )
-            .await?
-                && entry.operation == kv::Operation::Put
-            {
-                return Ok(false);
+        let Some(next_seq) = expected_max_sequence.checked_add(1) else {
+            return Ok(false);
+        };
+
+        // Atomically claim `{workflow_id}.{expected_max_sequence + 1}` with a clear-fence
+        // tombstone via JetStream's Raft leader (`expected_last_subject_sequence = 0`).
+        // Either this fence lands first (blocking any concurrent `append(N+1)`) or
+        // `append(N+1)` wins first and this publish fails with `WrongLastSequence`.
+        let next_key = format!("{encoded_id}.{next_seq}");
+        let next_subject = format!("{}{next_key}", self.kv.prefix);
+        let mut headers = async_nats::HeaderMap::new();
+        headers.insert("KV-Operation", "DEL");
+        headers.insert(CANO_CLEAR_FENCE_HEADER, expected_max_sequence.to_string());
+        let publish = async_nats::jetstream::message::PublishMessage::build()
+            .payload(Bytes::new())
+            .headers(headers)
+            .expected_last_subject_sequence(0);
+        let fence_seq = match self.jetstream.send_publish(next_subject, publish).await {
+            Ok(ack_fut) => match ack_fut.await {
+                Ok(ack) => ack.sequence,
+                Err(e) if is_wrong_last_sequence(&e) => return Ok(false),
+                Err(e) => {
+                    let fatal = matches!(
+                        e.kind(),
+                        JsPublishErrorKind::MaxPayloadExceeded | JsPublishErrorKind::StreamNotFound
+                    ) || has_fatal_source(&e);
+                    return Err(Failure {
+                        error: CanoError::checkpoint_store(format!(
+                            "nats clear_if_max_sequence fence: {e}"
+                        )),
+                        transient: !fatal,
+                    });
+                }
+            },
+            Err(e) => {
+                let fatal = matches!(
+                    e.kind(),
+                    JsPublishErrorKind::MaxPayloadExceeded | JsPublishErrorKind::StreamNotFound
+                ) || has_fatal_source(&e);
+                return Err(Failure {
+                    error: CanoError::checkpoint_store(format!(
+                        "nats clear_if_max_sequence fence: {e}"
+                    )),
+                    transient: !fatal,
+                });
             }
+        };
+
+        // Confirm row `expected_max_sequence` is still present before the fence; if a
+        // concurrent clear/delete raced us before the fence landed, remove only the
+        // fence marker and report `Ok(false)`.
+        let head_key = format!("{encoded_id}.{expected_max_sequence}");
+        let head = Self::leader_entry(
+            &self.kv,
+            &head_key,
+            "clear_if_max_sequence",
+            CanoError::checkpoint_store,
+        )
+        .await?;
+        let head_ok = head
+            .as_ref()
+            .is_some_and(|e| e.operation == kv::Operation::Put && e.revision < fence_seq);
+        if !head_ok {
+            let _ = self
+                .kv
+                .purge_expect_revision(&next_key, Some(fence_seq))
+                .await;
+            return Ok(false);
         }
+
+        pinned_fence_seq.store(fence_seq, Ordering::Relaxed);
         self.kv
             .stream
             .purge()
-            .filter(run_filter(&self.kv.prefix, &encode_id(workflow_id)))
-            .sequence(watermark.saturating_add(1))
+            .filter(filter)
+            .sequence(fence_seq.saturating_add(1))
             .await
-            .map(|resp| resp.purged > 0)
-            .map_err(|e| classify_purge_error("clear_if_max_sequence", &e))
+            .map_err(|e| classify_purge_error("clear_if_max_sequence", &e))?;
+        Ok(true)
     }
 
     async fn list_runs_once(&self, filter: &RunFilter) -> Result<Vec<RunSummary>, Failure> {
@@ -795,17 +898,7 @@ impl NatsStore {
                 Ok(ack_fut) => match ack_fut.await {
                     Ok(ack) => return Ok(CasOutcome::Written(ack.sequence)),
                     Err(e) => {
-                        use std::error::Error as _;
-                        let is_wrong_last = e.kind() == JsPublishErrorKind::WrongLastSequence
-                            || e.source().is_some_and(|s| {
-                                s.downcast_ref::<async_nats::jetstream::Error>()
-                                    .is_some_and(|js| {
-                                        js.error_code()
-                                    == async_nats::jetstream::ErrorCode::STREAM_WRONG_LAST_SEQUENCE
-                                    })
-                            })
-                            || e.to_string().contains("wrong last sequence");
-                        if !is_wrong_last {
+                        if !is_wrong_last_sequence(&e) {
                             let fatal = matches!(
                                 e.kind(),
                                 JsPublishErrorKind::MaxPayloadExceeded
@@ -953,11 +1046,17 @@ impl CheckpointStore for NatsStore {
         workflow_id: &str,
         expected_max_sequence: u64,
     ) -> Result<bool, CanoError> {
+        let pinned_fence_seq = AtomicU64::new(0);
+        let pinned_fence_seq = &pinned_fence_seq;
         retry::run(&self.retry, |_| {
             retry::bounded(
                 "nats clear_if_max_sequence",
                 self.operation_timeout,
-                self.clear_if_max_sequence_once(workflow_id, expected_max_sequence),
+                self.clear_if_max_sequence_once(
+                    workflow_id,
+                    expected_max_sequence,
+                    pinned_fence_seq,
+                ),
             )
         })
         .await
@@ -1572,6 +1671,7 @@ fn has_fatal_source(err: &(dyn std::error::Error + 'static)) -> bool {
     false
 }
 
+const CANO_CLEAR_FENCE_HEADER: &str = "Cano-Clear-Fence";
 #[cfg(feature = "scheduler")]
 const CANO_WRITE_ID_HEADER: &str = "Cano-Write-Id";
 
@@ -1583,9 +1683,29 @@ enum LoadReadResult {
 struct LeaderEntry {
     revision: u64,
     operation: kv::Operation,
+    is_clear_fence: bool,
     value: Bytes,
     #[cfg(feature = "scheduler")]
     write_id: Option<String>,
+}
+
+fn is_wrong_last_sequence(e: &JsPublishError) -> bool {
+    use std::error::Error as _;
+    e.kind() == JsPublishErrorKind::WrongLastSequence
+        || e.source().is_some_and(|s| {
+            s.downcast_ref::<async_nats::jetstream::Error>()
+                .is_some_and(|js| {
+                    js.error_code() == async_nats::jetstream::ErrorCode::STREAM_WRONG_LAST_SEQUENCE
+                })
+        })
+        || e.to_string().contains("wrong last sequence")
+}
+
+fn is_clear_fence_message(message: &async_nats::Message) -> bool {
+    message
+        .headers
+        .as_ref()
+        .is_some_and(|headers| headers.get(CANO_CLEAR_FENCE_HEADER).is_some())
 }
 
 fn is_stream_not_found(err: &async_nats::jetstream::context::KeyValueError) -> bool {
