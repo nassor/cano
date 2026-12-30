@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.19.0 - 2026-12-30
+
 ### Added
 
 - Jepsen-grade correctness primitives and simulation suite (`cano/tests/jepsen_simulation.rs`):
