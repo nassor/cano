@@ -1781,11 +1781,22 @@ where
             tracing::Span::none()
         };
 
+        let current_now_ms = || async {
+            match self.checkpoint_store.as_ref() {
+                Some(store) => store.now_ms().await,
+                None => Ok(crate::rt::unix_millis_now()),
+            }
+        };
+
         let wait_and_sleep = async {
             let sleep_fut = async {
                 if let Some(deadline_ms) = resume_deadline {
-                    let rem = deadline_ms.saturating_sub(crate::rt::unix_millis_now());
-                    if rem > 0 {
+                    loop {
+                        let now_ms = current_now_ms().await?;
+                        let rem = deadline_ms.saturating_sub(now_ms);
+                        if rem == 0 {
+                            break;
+                        }
                         crate::rt::sleep(std::time::Duration::from_millis(rem)).await;
                     }
                 } else {
@@ -1793,7 +1804,15 @@ where
                     // attached) OUTSIDE `run_with_retries_observed` so retries or
                     // attempt_timeouts on `after_wait()` never re-append the deadline row.
                     let outcome = task.wait(resources).await?;
-                    let deadline_ms = outcome.to_unix_millis();
+                    let persist_deadline = self.checkpoint_store.is_some() && workflow_id.is_some();
+                    let deadline_ms = if persist_deadline
+                        || matches!(outcome, TimerOutcome::UntilUnixMillis(_))
+                    {
+                        let now_ms = current_now_ms().await?;
+                        outcome.to_unix_millis_from(now_ms)
+                    } else {
+                        0
+                    };
                     if self.checkpoint_store.is_some()
                         && let Some(wf_id) = workflow_id
                     {
@@ -1822,12 +1841,14 @@ where
                         TimerOutcome::Until(i) => {
                             crate::rt::sleep_until(crate::rt::instant_from_std(i)).await
                         }
-                        TimerOutcome::UntilUnixMillis(ms) => {
-                            let rem = ms.saturating_sub(crate::rt::unix_millis_now());
-                            if rem > 0 {
-                                crate::rt::sleep(std::time::Duration::from_millis(rem)).await;
+                        TimerOutcome::UntilUnixMillis(ms) => loop {
+                            let now_ms = current_now_ms().await?;
+                            let rem = ms.saturating_sub(now_ms);
+                            if rem == 0 {
+                                break;
                             }
-                        }
+                            crate::rt::sleep(std::time::Duration::from_millis(rem)).await;
+                        },
                     }
                 }
                 Ok::<(), CanoError>(())

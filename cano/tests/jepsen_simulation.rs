@@ -1546,3 +1546,72 @@ async fn jepsen_cron_fast_clock_node_cannot_steal_future_ticks() {
         "last_tick {last_tick} must track server clock rather than skewed local clock {local_now}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 9. TimerTask anchors persisted deadline and resume waits to store.now_ms()
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn jepsen_timer_task_uses_authoritative_store_clock_under_skew() {
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    enum TimerState {
+        Wait,
+        Done,
+    }
+
+    struct SkewTimer;
+    #[task::timer]
+    impl TimerTask<TimerState> for SkewTimer {
+        async fn wait(&self, _res: &Resources) -> Result<TimerOutcome, CanoError> {
+            Ok(TimerOutcome::Duration(Duration::from_millis(80)))
+        }
+        async fn after_wait(&self, _res: &Resources) -> Result<TimerState, CanoError> {
+            Ok(TimerState::Done)
+        }
+    }
+
+    let nem = NemesisState::new(0x71DE_0001);
+    {
+        let mut cfg = nem.cfg.lock();
+        // Server clock is 30 seconds ahead of local clock.
+        cfg.server_offset_ms = 30_000;
+        // Fail right after committing TimerDeadline (append 0 = StateEntry, append 1 = TimerDeadline).
+        cfg.crash_on_append = Some(1);
+        cfg.crash_after_commit = true;
+    }
+
+    let local_before_ms = Utc::now().timestamp_millis() as u64;
+    let wf1 = Workflow::bare()
+        .register(TimerState::Wait, SkewTimer)
+        .add_exit_state(TimerState::Done)
+        .with_checkpoint_store(Arc::new(nem.node("t1")))
+        .with_workflow_id("timer-skew");
+    let _ = wf1.orchestrate(TimerState::Wait).await;
+
+    let rows = nem.inner_ckpt.load_run("timer-skew").await.unwrap();
+    let deadline_row = rows
+        .iter()
+        .find(|r| r.kind == RowKind::TimerDeadline)
+        .expect("TimerDeadline must be persisted");
+    let persisted_ms = deadline_row.deadline_ms().unwrap();
+    assert!(
+        persisted_ms >= local_before_ms + 29_000,
+        "persisted deadline {persisted_ms} must be anchored to store.now_ms(), not local {local_before_ms}"
+    );
+
+    // Heal faults while keeping server clock 30 seconds ahead, and resume.
+    // If resume used local clock, it would sleep ~30 seconds instead of <= 80 ms.
+    nem.heal_all();
+    let wf2 = Workflow::bare()
+        .register(TimerState::Wait, SkewTimer)
+        .add_exit_state(TimerState::Done)
+        .with_checkpoint_store(Arc::new(nem.node("t2")))
+        .with_workflow_id("timer-skew");
+    let started = tokio::time::Instant::now();
+    let res = tokio::time::timeout(Duration::from_secs(2), wf2.resume_from("timer-skew"))
+        .await
+        .expect("resume must use store.now_ms() instead of sleeping 30s on local clock")
+        .unwrap();
+    assert_eq!(res, TimerState::Done);
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
