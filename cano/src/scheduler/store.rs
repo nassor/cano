@@ -47,9 +47,9 @@ pub enum CasOutcome {
 ///   from one version, exactly one is written.
 /// - A written record gets a version different from every earlier version of that id.
 /// - A store that retries a swap whose acknowledgement was lost must report
-///   [`CasOutcome::Written`] when the stored value equals the value it sent: the
-///   scheduler's values carry the writer's identity and a timestamp, so equal bytes mean
-///   the earlier attempt landed.
+///   [`CasOutcome::Written`] when the stored value carries its own write identity;
+///   if the outcome cannot be confirmed after a prior attempt was sent, it must
+///   return an `Err` (indeterminate) rather than a false [`CasOutcome::Conflict`].
 /// - [`remove`](Self::remove) deletes one id; removing an unknown id is `Ok`.
 /// - Ids are arbitrary UTF-8 (spaces, `.`, `/`, `*`, non-ASCII, 200+ characters) and stay
 ///   isolated from each other.

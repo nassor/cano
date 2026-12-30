@@ -1062,16 +1062,19 @@ pub async fn scenario_compare_and_swap_identical_payload_race_with_lost_ack(
     };
     toxi.heal().await;
 
-    let outcome_a = task_a.await.unwrap().expect("A's retry returns Conflict");
-    assert_eq!(
-        outcome_a,
-        CasOutcome::Conflict,
-        "A must not absorb B's identical-payload CAS"
+    let err = task_a
+        .await
+        .unwrap()
+        .expect_err("A's ambiguous retry must return an indeterminate error, not absorb B's write");
+    assert_eq!(err.category(), "scheduler_store", "{err}");
+    assert!(
+        err.to_string().contains("indeterminate"),
+        "expected indeterminate error, got: {err}"
     );
 }
 
 /// Lost-ACK on `compare_and_swap(id, None, v1)` followed by `remove` must not resurrect
-/// the deleted record when the first client retries.
+/// the deleted record when the first client retries, and must report indeterminate error.
 pub async fn scenario_compare_and_swap_create_lost_ack_plus_remove_never_resurrects(
     store_a: Arc<dyn SchedulerStore>,
     store_b: Arc<dyn SchedulerStore>,
@@ -1106,7 +1109,15 @@ pub async fn scenario_compare_and_swap_create_lost_ack_plus_remove_never_resurre
     tokio::time::sleep(Duration::from_millis(750)).await;
     toxi.heal().await;
 
-    let _ = task_a.await.unwrap();
+    let err = task_a
+        .await
+        .unwrap()
+        .expect_err("A's lost-ack create after rival remove must return indeterminate error");
+    assert_eq!(err.category(), "scheduler_store", "{err}");
+    assert!(
+        err.to_string().contains("indeterminate"),
+        "expected indeterminate error, got: {err}"
+    );
     assert!(
         store_b.load("resurrect").await.unwrap().is_none(),
         "retried create must not resurrect a removed record"

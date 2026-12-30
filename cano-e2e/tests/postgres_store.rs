@@ -704,6 +704,39 @@ async fn compare_and_swap_create_lost_ack_plus_remove_never_resurrects() {
 }
 
 #[tokio::test]
+async fn compare_and_swap_create_precommit_timeout_is_indeterminate_not_conflict() {
+    let pg = PgFixture::start().await;
+    let store = PostgresStore::builder()
+        .with_operation_timeout(Duration::from_millis(500))
+        .with_retry(RetryMode::fixed(10, Duration::from_millis(100)))
+        .connect(&pg.proxied_dsn())
+        .await
+        .unwrap();
+    store
+        .compare_and_swap("warm-indet", None, b"w".to_vec())
+        .await
+        .unwrap();
+
+    pg.toxi.blackhole().await;
+    let api = pg.toxi.api();
+    let healer = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(650)).await;
+        api.heal().await;
+    });
+    let err = store
+        .compare_and_swap("empty-indet", None, b"v1".to_vec())
+        .await
+        .expect_err("ambiguous retried create on empty key must return indeterminate error");
+    healer.await.unwrap();
+    assert_eq!(err.category(), "scheduler_store", "{err}");
+    assert!(
+        err.to_string().contains("indeterminate"),
+        "expected indeterminate error, got: {err}"
+    );
+    assert!(store.load("empty-indet").await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn prepared_statement_survives_schema_migration_alter_table() {
     let pg = PgFixture::start().await;
     let store = PostgresStore::builder()

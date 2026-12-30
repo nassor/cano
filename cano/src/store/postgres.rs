@@ -912,8 +912,10 @@ impl PostgresStore {
                 {
                     return Ok((CasOutcome::Written(record.version), server_now));
                 }
-                return Ok((CasOutcome::Conflict, server_now));
             }
+            return Err(Failure::fatal(CanoError::scheduler_store(format!(
+                "postgres scheduler swap: outcome indeterminate for flow_id={flow_id:?} after lost acknowledgement"
+            ))));
         }
         Ok((CasOutcome::Conflict, None))
     }

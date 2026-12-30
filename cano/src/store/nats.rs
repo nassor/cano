@@ -819,6 +819,11 @@ impl NatsStore {
                 {
                     return Ok(CasOutcome::Written(entry.revision));
                 }
+                _ if prior_sent => {
+                    return Err(Failure::fatal(CanoError::scheduler_store(format!(
+                        "nats scheduler swap: outcome indeterminate for key={key:?} after lost acknowledgement"
+                    ))));
+                }
                 _ => return Ok(CasOutcome::Conflict),
             }
         }
