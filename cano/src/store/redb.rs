@@ -177,6 +177,7 @@ fn stored_to_row(
         workflow_version,
         created_at_ms: 0,
         metadata: std::collections::BTreeMap::new(),
+        state_snapshot: None,
     }
 }
 
@@ -211,7 +212,10 @@ impl RedbStore {
     /// checkpoint table (and, with the `scheduler` feature, the scheduler tables) exists.
     /// The parent directory must exist.
     pub fn new(path: impl AsRef<Path>) -> Result<Self, CanoError> {
-        let db = Database::create(path).map_err(redb_err)?;
+        let path_ref = path.as_ref();
+        #[cfg(unix)]
+        let existed = path_ref.exists();
+        let db = Database::create(path_ref).map_err(redb_err)?;
         // Materialize the tables up front so `begin_read` + `open_table` in
         // `load_run` and `load` cannot fail on a freshly created database.
         let tx = db.begin_write().map_err(redb_err)?;
@@ -224,6 +228,15 @@ impl RedbStore {
             }
         }
         tx.commit().map_err(redb_err)?;
+        // Fsync parent directory once after initial database creation so power loss
+        // on Linux filesystems cannot drop the directory entry itself.
+        #[cfg(unix)]
+        if !existed
+            && let Some(parent) = path_ref.parent().filter(|p| !p.as_os_str().is_empty())
+            && let Ok(dir) = std::fs::File::open(parent)
+        {
+            let _ = dir.sync_all();
+        }
         Ok(Self { db: Arc::new(db) })
     }
 
@@ -472,6 +485,56 @@ impl CheckpointStore for RedbStore {
         })
         .await
         .map_err(|e| CanoError::CheckpointStore(format!("checkpoint clear task panicked: {e}")))?
+    }
+
+    async fn clear_if_max_sequence(
+        &self,
+        workflow_id: &str,
+        expected_max_sequence: u64,
+    ) -> Result<bool, CanoError> {
+        let (_cancel, cancelled) = CallerCancelled::new();
+        let db = Arc::clone(&self.db);
+        let wf_id = workflow_id.to_string();
+        tokio::task::spawn_blocking(move || -> Result<bool, CanoError> {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(redb_err("checkpoint clear_if_max_sequence cancelled"));
+            }
+            let tx = db.begin_write().map_err(redb_err)?;
+            if cancelled.load(Ordering::Acquire) {
+                return Err(redb_err("checkpoint clear_if_max_sequence cancelled"));
+            }
+            let cleared = {
+                let mut table = tx.open_table(CHECKPOINTS).map_err(redb_err)?;
+                let mut max_seq: Option<u64> = None;
+                for entry in table.range(workflow_range(&wf_id)).map_err(redb_err)? {
+                    let (key, _) = entry.map_err(redb_err)?;
+                    let seq = key.value().1;
+                    max_seq = Some(max_seq.map_or(seq, |m| m.max(seq)));
+                }
+                if max_seq == Some(expected_max_sequence) {
+                    table
+                        .retain_in(workflow_range(&wf_id), |_, _| false)
+                        .map_err(redb_err)?;
+                    true
+                } else {
+                    false
+                }
+            };
+            if !cleared {
+                return Ok(false);
+            }
+            if cancelled.load(Ordering::Acquire) {
+                return Err(redb_err("checkpoint clear_if_max_sequence cancelled"));
+            }
+            tx.commit().map_err(redb_err)?;
+            Ok(true)
+        })
+        .await
+        .map_err(|e| {
+            CanoError::CheckpointStore(format!(
+                "checkpoint clear_if_max_sequence task panicked: {e}"
+            ))
+        })?
     }
 
     async fn list_runs(&self, filter: &RunFilter) -> Result<Vec<RunSummary>, CanoError> {

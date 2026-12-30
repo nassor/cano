@@ -8,6 +8,8 @@
 //! A V4 payload is [`ROW_TAG_V4`] followed by a 16-byte `write_id` and `postcard(StoredRowV3)`.
 //! A V5 payload is [`ROW_TAG_V5`] followed by `postcard(StoredRowV5)` (adds `metadata`).
 //! A V6 payload is [`ROW_TAG_V6`] followed by a 16-byte `write_id` and `postcard(StoredRowV5)`.
+//! A V7 payload is [`ROW_TAG_V7`] followed by `postcard(StoredRowV7)` (adds `state_snapshot`).
+//! A V8 payload is [`ROW_TAG_V8`] followed by a 16-byte `write_id` and `postcard(StoredRowV7)`.
 //! The row's `sequence` is not part of the payload: every store carries it in its key.
 
 use std::collections::BTreeMap;
@@ -43,6 +45,13 @@ pub(super) const ROW_TAG_V5: [u8; 2] = *b"CZ";
 /// followed by `postcard(StoredRowV5)`.
 pub(super) const ROW_TAG_V6: [u8; 2] = *b"C6";
 
+/// Magic prefix stamped on V7 rows (`RedbStore`), carrying `state_snapshot`.
+pub(super) const ROW_TAG_V7: [u8; 2] = *b"C7";
+
+/// Magic prefix stamped on V8 rows (`NatsStore`), carrying a 16-byte `write_id`
+/// followed by `postcard(StoredRowV7)`.
+pub(super) const ROW_TAG_V8: [u8; 2] = *b"C8";
+
 /// `true` when `bytes` carries a recognized version tag.
 #[cfg_attr(not(feature = "store-redb"), allow(dead_code))]
 pub(super) fn is_tagged(bytes: &[u8]) -> bool {
@@ -52,6 +61,8 @@ pub(super) fn is_tagged(bytes: &[u8]) -> bool {
         || bytes.starts_with(&ROW_TAG_V4)
         || bytes.starts_with(&ROW_TAG_V5)
         || bytes.starts_with(&ROW_TAG_V6)
+        || bytes.starts_with(&ROW_TAG_V7)
+        || bytes.starts_with(&ROW_TAG_V8)
 }
 
 /// The payload half of a [`CheckpointRow`] (V1/V2, pre-timestamp).
@@ -87,8 +98,21 @@ pub(super) struct StoredRowV5 {
     pub(super) metadata: BTreeMap<String, String>,
 }
 
+/// The payload half of a [`CheckpointRow`] (V7/V8, adds `state_snapshot`).
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub(super) struct StoredRowV7 {
+    pub(super) state: String,
+    pub(super) task_id: String,
+    pub(super) output_blob: Option<Vec<u8>>,
+    pub(super) kind: RowKind,
+    pub(super) workflow_version: u32,
+    pub(super) created_at_ms: u64,
+    pub(super) metadata: BTreeMap<String, String>,
+    pub(super) state_snapshot: Option<Vec<u8>>,
+}
+
 fn encode_into(row: CheckpointRow, mut out: Vec<u8>) -> Result<Vec<u8>, CanoError> {
-    let payload = StoredRowV5 {
+    let payload = StoredRowV7 {
         state: row.state,
         task_id: row.task_id,
         output_blob: row.output_blob,
@@ -96,6 +120,7 @@ fn encode_into(row: CheckpointRow, mut out: Vec<u8>) -> Result<Vec<u8>, CanoErro
         workflow_version: row.workflow_version,
         created_at_ms: row.created_at_ms,
         metadata: row.metadata,
+        state_snapshot: row.state_snapshot,
     };
     postcard::to_io(&payload, &mut out)
         .map_err(|e| CanoError::CheckpointStore(format!("encode checkpoint row: {e}")))?;
@@ -114,34 +139,35 @@ fn estimated_row_cap(prefix_len: usize, row: &CheckpointRow) -> usize {
         + row.state.len()
         + row.task_id.len()
         + row.output_blob.as_ref().map_or(0, Vec::len)
+        + row.state_snapshot.as_ref().map_or(0, Vec::len)
         + meta_len
-        + 28
+        + 32
 }
 
-/// Encode `row` as `ROW_TAG_V5 ++ postcard(StoredRowV5)`.
+/// Encode `row` as `ROW_TAG_V7 ++ postcard(StoredRowV7)`.
 #[cfg_attr(not(feature = "store-redb"), allow(dead_code))]
 pub(super) fn encode(row: CheckpointRow) -> Result<Vec<u8>, CanoError> {
-    let mut out = Vec::with_capacity(estimated_row_cap(ROW_TAG_V5.len(), &row));
-    out.extend_from_slice(&ROW_TAG_V5);
+    let mut out = Vec::with_capacity(estimated_row_cap(ROW_TAG_V7.len(), &row));
+    out.extend_from_slice(&ROW_TAG_V7);
     encode_into(row, out)
 }
 
-/// Encode `row` as `ROW_TAG_V6 ++ write_id.to_le_bytes() ++ postcard(StoredRowV5)`.
+/// Encode `row` as `ROW_TAG_V8 ++ write_id.to_le_bytes() ++ postcard(StoredRowV7)`.
 #[cfg_attr(not(feature = "store-nats"), allow(dead_code))]
 pub(super) fn encode_with_write_id(
     row: CheckpointRow,
     write_id: u128,
 ) -> Result<Vec<u8>, CanoError> {
     let mut out = Vec::with_capacity(estimated_row_cap(
-        ROW_TAG_V6.len() + std::mem::size_of::<u128>(),
+        ROW_TAG_V8.len() + std::mem::size_of::<u128>(),
         &row,
     ));
-    out.extend_from_slice(&ROW_TAG_V6);
+    out.extend_from_slice(&ROW_TAG_V8);
     out.extend_from_slice(&write_id.to_le_bytes());
     encode_into(row, out)
 }
 
-/// Decode a tagged payload (V1..=V6) into the row at `sequence`.
+/// Decode a tagged payload (V1..=V8) into the row at `sequence`.
 pub(super) fn decode(
     workflow_id: &str,
     sequence: u64,
@@ -157,8 +183,16 @@ pub(super) fn decode(
         V1V2,
         V3V4,
         V5V6,
+        V7V8,
     }
-    let (body, ver) = if let Some(body) = bytes.strip_prefix(&ROW_TAG_V5) {
+    let (body, ver) = if let Some(body) = bytes.strip_prefix(&ROW_TAG_V7) {
+        (body, Version::V7V8)
+    } else if let Some(rest) = bytes.strip_prefix(&ROW_TAG_V8) {
+        let (_, body) = rest
+            .split_at_checked(std::mem::size_of::<u128>())
+            .ok_or_else(|| fail(&"truncated write_id"))?;
+        (body, Version::V7V8)
+    } else if let Some(body) = bytes.strip_prefix(&ROW_TAG_V5) {
         (body, Version::V5V6)
     } else if let Some(rest) = bytes.strip_prefix(&ROW_TAG_V6) {
         let (_, body) = rest
@@ -183,6 +217,27 @@ pub(super) fn decode(
         return Err(fail(&"missing row tag"));
     };
     match ver {
+        Version::V7V8 => {
+            let (stored, rest) =
+                postcard::take_from_bytes::<StoredRowV7>(body).map_err(|e| fail(&e))?;
+            if !rest.is_empty() {
+                return Err(fail(&format!(
+                    "{} trailing bytes after payload",
+                    rest.len()
+                )));
+            }
+            Ok(CheckpointRow {
+                sequence,
+                state: stored.state,
+                task_id: stored.task_id,
+                output_blob: stored.output_blob,
+                kind: stored.kind,
+                workflow_version: stored.workflow_version,
+                created_at_ms: stored.created_at_ms,
+                metadata: stored.metadata,
+                state_snapshot: stored.state_snapshot,
+            })
+        }
         Version::V5V6 => {
             let (stored, rest) =
                 postcard::take_from_bytes::<StoredRowV5>(body).map_err(|e| fail(&e))?;
@@ -201,6 +256,7 @@ pub(super) fn decode(
                 workflow_version: stored.workflow_version,
                 created_at_ms: stored.created_at_ms,
                 metadata: stored.metadata,
+                state_snapshot: None,
             })
         }
         Version::V3V4 => {
@@ -221,6 +277,7 @@ pub(super) fn decode(
                 workflow_version: stored.workflow_version,
                 created_at_ms: stored.created_at_ms,
                 metadata: BTreeMap::new(),
+                state_snapshot: None,
             })
         }
         Version::V1V2 => {
@@ -241,6 +298,7 @@ pub(super) fn decode(
                 workflow_version: stored.workflow_version,
                 created_at_ms: 0,
                 metadata: BTreeMap::new(),
+                state_snapshot: None,
             })
         }
     }
@@ -257,7 +315,7 @@ mod tests {
             .with_workflow_version(4)
             .with_metadata("trace_id", "abc123");
         let bytes = encode(row.clone()).unwrap();
-        assert!(bytes.starts_with(&ROW_TAG_V5));
+        assert!(bytes.starts_with(&ROW_TAG_V7));
         assert!(is_tagged(&bytes));
         assert_eq!(decode("wf", 7, &bytes).unwrap(), row);
     }
@@ -273,7 +331,7 @@ mod tests {
         let bytes_a = encode_with_write_id(row.clone(), id_a).unwrap();
         let bytes_b = encode_with_write_id(row.clone(), id_b).unwrap();
 
-        assert!(bytes_a.starts_with(&ROW_TAG_V6));
+        assert!(bytes_a.starts_with(&ROW_TAG_V8));
         assert!(is_tagged(&bytes_a));
         assert_eq!(&bytes_a[2..18], &id_a.to_le_bytes());
         assert_ne!(

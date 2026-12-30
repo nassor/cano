@@ -137,8 +137,8 @@ pub enum StreamWindow {
 pub enum WindowSignal<TState> {
     /// Keep consuming the stream.
     Continue,
-    /// Stop and transition the FSM to this result. The driver commits the window's
-    /// cursor first.
+    /// Stop and transition the FSM to this result. The driver transitions directly
+    /// via the next `StateEntry` row instead of writing a trailing `StepCursor`.
     Stop(TState),
 }
 
@@ -624,8 +624,9 @@ where
 pub(crate) enum ErasedWindowStep<TState> {
     /// A full window flushed; persist `cursor` and continue.
     Window { cursor: Option<Vec<u8>> },
-    /// Natural termination: persist `final_cursor` (if any) then transition to `result`.
+    /// Natural termination: transition to `result`.
     Done {
+        #[allow(dead_code)]
         final_cursor: Option<Vec<u8>>,
         result: TState,
     },
@@ -1776,8 +1777,8 @@ mod tests {
         );
         assert_eq!(
             step_cursors(&store),
-            vec![1u64, 3, 4],
-            "each duration flush commits its last item's cursor"
+            vec![1u64, 3],
+            "intermediate duration flushes commit their last item's cursor; terminal Done commits the next StateEntry directly"
         );
     }
 
@@ -2308,8 +2309,9 @@ mod tests {
     async fn exhaust_partial_window_commits_its_cursor() {
         use crate::workflow::Workflow;
 
-        // Count(2) over 5 items: [1,2], [3,4], then the terminal partial [5] flushes on
-        // exhaustion and its cursor (5) commits before on_close transitions.
+        // Count(2) over 5 items: [1,2], [3,4] commit their cursors, then the terminal
+        // partial [5] flushes on exhaustion and transitions directly via the next StateEntry
+        // (no trailing StepCursor on Done).
         let flushes = Arc::new(Mutex::new(Vec::new()));
         let task = CountingFlush {
             len: 5,
@@ -2328,7 +2330,7 @@ mod tests {
             *flushes.lock().unwrap(),
             vec![vec![1u64, 2], vec![3, 4], vec![5]]
         );
-        assert_eq!(step_cursors(&store), vec![2u64, 4, 5]);
+        assert_eq!(step_cursors(&store), vec![2u64, 4]);
     }
 
     // -----------------------------------------------------------------------

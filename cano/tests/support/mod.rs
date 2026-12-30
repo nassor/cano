@@ -31,10 +31,7 @@ impl MemStore {
         let mut runs = self.0.lock();
         let rows = runs.entry(workflow_id.to_string()).or_default();
         if rows.iter().any(|r| r.sequence == row.sequence) {
-            return Err(CanoError::checkpoint_store(format!(
-                "duplicate sequence {} for {workflow_id:?}",
-                row.sequence
-            )));
+            return Err(CanoError::checkpoint_conflict(workflow_id, row.sequence));
         }
         rows.push(row);
         Ok(())

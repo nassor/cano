@@ -74,4 +74,31 @@ pub trait SchedulerStore: Send + Sync + 'static {
 
     /// Delete the record for `flow_id`. A no-op for an unknown id.
     async fn remove(&self, flow_id: &str) -> Result<(), CanoError>;
+
+    /// Like [`load`](Self::load), optionally returning the store server's current UTC
+    /// clock so all scheduler nodes agree on lease expiry and schedule timestamps
+    /// regardless of local clock skew. Defaults to `(load(flow_id), None)`.
+    async fn load_stamped(
+        &self,
+        flow_id: &str,
+    ) -> Result<
+        (
+            Option<VersionedRecord>,
+            Option<chrono::DateTime<chrono::Utc>>,
+        ),
+        CanoError,
+    > {
+        Ok((self.load(flow_id).await?, None))
+    }
+
+    /// Like [`compare_and_swap`](Self::compare_and_swap), optionally returning the store
+    /// server's current UTC clock. Defaults to `(compare_and_swap(...), None)`.
+    async fn compare_and_swap_stamped(
+        &self,
+        flow_id: &str,
+        expected: Option<u64>,
+        value: Vec<u8>,
+    ) -> Result<(CasOutcome, Option<chrono::DateTime<chrono::Utc>>), CanoError> {
+        Ok((self.compare_and_swap(flow_id, expected, value).await?, None))
+    }
 }
