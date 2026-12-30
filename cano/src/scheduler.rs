@@ -304,13 +304,16 @@ struct FlowCell {
     /// Standalone pause flag persisted across in-flight runs so pausing while
     /// running transitions to `Status::Paused` once the run finishes.
     paused: bool,
+    /// Set by `remove_flow` before waiting for in-flight runs to settle so a racing
+    /// `trigger` cannot reserve or run the flow after teardown begins.
+    removed: bool,
 }
 
 /// Everything a running scheduler keeps per flow.
 struct FlowRuntime {
     flow: Arc<dyn Flow>,
     schedule: ParsedSchedule,
-    policy: BackoffPolicy,
+    policy: parking_lot::RwLock<BackoffPolicy>,
     cell: tokio::sync::watch::Sender<FlowCell>,
     /// Per-flow stop token (child of the scheduler's `shutdown`), cancelled by
     /// `remove_flow` so a single flow loop can exit cleanly.

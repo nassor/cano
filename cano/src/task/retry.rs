@@ -125,6 +125,9 @@ impl RetryMode {
                 jitter,
             } => {
                 if attempt < *max_retries {
+                    if base_delay.is_zero() || max_delay.is_zero() {
+                        return Some(Duration::ZERO);
+                    }
                     // Sanitize against bad inputs. The struct fields are `pub`
                     // and the `ExponentialBackoff { .. }` variant can be
                     // constructed directly with non-finite or non-positive
@@ -486,6 +489,8 @@ where
                 if let Some(delay) = delay
                     && !delay.is_zero()
                 {
+                    #[cfg(feature = "tracing")]
+                    debug!(delay_ms = delay.as_millis(), "Waiting before retry");
                     crate::rt::sleep(delay).await;
                 }
             }
@@ -738,6 +743,7 @@ where
                     }
                     Err(e) => {
                         if e.is_permanent()
+                            || matches!(e.inner(), CanoError::CompensationFailed { .. })
                             || config.retry_if.as_ref().is_some_and(|pred| !pred(&e))
                         {
                             #[cfg(feature = "tracing")]
@@ -786,15 +792,10 @@ where
                         } else {
                             None
                         };
-                        #[cfg(feature = "tracing")]
-                        if let Some(delay) =
-                            delay_override.or_else(|| config.retry_mode.delay_for_attempt(attempt))
-                        {
-                            debug!(delay_ms = delay.as_millis(), "Waiting before retry");
-                        }
                         // Guard zero delays (a legitimately configured zero base delay,
                         // possibly collapsed by jitter) so the loop doesn't re-register a
-                        // timer for nothing — `run_retry_loop` applies that guard.
+                        // timer for nothing — `run_retry_loop` applies that guard and logs
+                        // the single computed delay once.
                         RetryStep::Retry {
                             error: e,
                             delay_override,
@@ -1846,5 +1847,17 @@ mod error_classification_tests {
 
         assert_eq!(res.unwrap(), 7);
         assert_eq!(start.elapsed(), Duration::from_secs(10));
+    }
+
+    #[test]
+    fn exponential_backoff_zero_base_delay_at_high_attempt_is_zero() {
+        let mode = RetryMode::ExponentialBackoff {
+            max_retries: 2048,
+            base_delay: Duration::ZERO,
+            multiplier: 2.0,
+            max_delay: Duration::from_secs(60),
+            jitter: 0.0,
+        };
+        assert_eq!(mode.delay_for_attempt(1024), Some(Duration::ZERO));
     }
 }

@@ -150,6 +150,10 @@ pub(super) struct FlowRecord {
     pub(super) last_run: Option<DateTime<Utc>>,
     /// The cron firing the last claimed run belongs to.
     pub(super) last_tick: Option<DateTime<Utc>>,
+    /// Timestamp of the last completed/finished `once_at` run (so crashed one-shot
+    /// leases still fail over to another instance instead of looking already done).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) once_ran_at: Option<DateTime<Utc>>,
     pub(super) failure_streak: u32,
     pub(super) next_eligible: Option<DateTime<Utc>>,
     pub(super) last_error: Option<String>,
@@ -159,10 +163,12 @@ pub(super) struct FlowRecord {
     /// and prevents `Due::Trigger` from bypassing pause.
     #[serde(default)]
     pub(super) paused: bool,
-    /// When set to the active lease's id, the lease holder cancels its in-flight run
-    /// on the next renewal round (`RunningScheduler::cancel_flow_cluster`).
+    /// When set to the active lease's `(session, id)`, the lease holder cancels its
+    /// in-flight run on the next renewal round (`RunningScheduler::cancel_flow_cluster`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) cancel_requested_lease_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) cancel_requested_session: Option<u64>,
     /// Writer, session, write time and per-coordinator counter: two writes never have
     /// equal bytes, even within one clock tick or across processes sharing an instance
     /// id, so a store retrying an ambiguous swap can tell its own write from a rival's.
@@ -232,10 +238,22 @@ impl FlowRecord {
         self.state = FlowState::Completed;
     }
 
+    fn clear_cancel_request(&mut self) {
+        self.cancel_requested_lease_id = None;
+        self.cancel_requested_session = None;
+    }
+
+    fn cancel_matches(&self, session: u64, lease_id: u64) -> bool {
+        self.cancel_requested_lease_id == Some(lease_id)
+            && self.cancel_requested_session.is_none_or(|s| s == session)
+    }
+
     /// A deliberate cancel is not a fault: leave streak and window untouched, restoring
     /// `Backoff` if an earlier backoff window is still active at `now`.
     fn cancelled(&mut self, now: DateTime<Utc>) {
-        if self.failure_streak > 0 && self.in_backoff(now) {
+        if self.paused {
+            self.state = FlowState::Paused;
+        } else if self.failure_streak > 0 && self.in_backoff(now) {
             self.state = FlowState::Backoff;
         } else {
             self.state = FlowState::Idle;
@@ -248,6 +266,7 @@ impl FlowRecord {
         result: &CanoResult<()>,
         now: DateTime<Utc>,
     ) {
+        self.once_ran_at = Some(now);
         match result {
             Ok(()) => {
                 self.succeed();
@@ -257,9 +276,6 @@ impl FlowRecord {
             }
             Err(e) if e.is_cancelled() => {
                 self.cancelled(now);
-                if self.paused && self.state == FlowState::Idle {
-                    self.state = FlowState::Paused;
-                }
             }
             Err(e) => {
                 self.fail(policy, e.to_string(), now);
@@ -269,7 +285,7 @@ impl FlowRecord {
             }
         }
         self.lease = None;
-        self.cancel_requested_lease_id = None;
+        self.clear_cancel_request();
     }
 }
 
@@ -311,7 +327,7 @@ impl Due {
             Due::OnceAt(run_at) => {
                 !record.in_backoff(now)
                     && now >= run_at
-                    && record.last_run.is_none_or(|last| last < run_at)
+                    && record.once_ran_at.is_none_or(|ran| ran < run_at)
             }
         }
     }
@@ -682,6 +698,7 @@ impl Coordinator {
                         lease.restore_into(&mut record);
                         record.cancelled(now);
                         record.lease = None;
+                        record.clear_cancel_request();
                         resolved_unstarted = Some(lease.id);
                         pending_unstarted_cleanup = Some(lease.id);
                     }
@@ -692,6 +709,7 @@ impl Coordinator {
                     lease.restore_into(&mut record);
                     record.cancelled(now);
                     record.lease = None;
+                    record.clear_cancel_request();
                     resolved_unstarted = Some(lease.id);
                     pending_unstarted_cleanup = Some(lease.id);
                 } else {
@@ -703,7 +721,11 @@ impl Coordinator {
                         format!("lease expired: instance '{}' stopped renewing", lease.owner),
                         failed_at,
                     );
+                    if record.paused && record.state != FlowState::Tripped {
+                        record.state = FlowState::Paused;
+                    }
                     record.lease = None;
+                    record.clear_cancel_request();
                     abandoned = true;
                 }
             }
@@ -750,6 +772,7 @@ impl Coordinator {
             });
             record.run_count = record.run_count.saturating_add(1);
             record.last_run = Some(now);
+            record.clear_cancel_request();
             if let Due::Cron(tick) = due {
                 record.last_tick = Some(tick);
             }
@@ -846,6 +869,7 @@ impl Coordinator {
         let now = Utc::now();
         lease.restore_into(&mut record);
         record.cancelled(now);
+        record.clear_cancel_request();
         Ok(
             match self.swap(flow_id, Some(version), &mut record).await? {
                 Some(_) => AbortAttempt::Resolved(Box::new(record)),
@@ -865,7 +889,7 @@ impl Coordinator {
         loop {
             // Never sleep past the expiry: a lease that ran out is reported at once.
             tokio::time::sleep(period.min(held.remaining(Utc::now()))).await;
-            match self.renew(flow_id, held).await {
+            match self.renew_inner(flow_id, held, false).await {
                 Renew::Held => {}
                 Renew::CancelRequested => return KeepAliveEnd::CancelRequested,
                 Renew::Lost(record) => return KeepAliveEnd::Lost(record),
@@ -873,10 +897,32 @@ impl Coordinator {
         }
     }
 
+    /// Continue renewing `held` after a cluster cancel was observed, so the run keeps
+    /// ownership of its lease while draining saga compensations.
+    pub(super) async fn keep_alive_after_cancel(
+        &self,
+        flow_id: &str,
+        held: &mut HeldLease,
+    ) -> Option<Box<FlowRecord>> {
+        let period = (self.ttl / 3).max(Duration::from_millis(1));
+        loop {
+            tokio::time::sleep(period.min(held.remaining(Utc::now()))).await;
+            match self.renew_inner(flow_id, held, true).await {
+                Renew::Held | Renew::CancelRequested => {}
+                Renew::Lost(record) => return record,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    async fn renew(&self, flow_id: &str, held: &mut HeldLease) -> Renew {
+        self.renew_inner(flow_id, held, false).await
+    }
+
     /// One renewal round: `Lost` when the lease ran out or belongs to another owner (or
     /// no record is stored); `Held` when renewed, or on a transient store problem while
     /// lease budget remains.
-    async fn renew(&self, flow_id: &str, held: &mut HeldLease) -> Renew {
+    async fn renew_inner(&self, flow_id: &str, held: &mut HeldLease, ignore_cancel: bool) -> Renew {
         for _ in 0..CAS_ATTEMPTS {
             let now = Utc::now();
             let remaining = held.remaining(now);
@@ -887,6 +933,9 @@ impl Coordinator {
             let deadline = crate::workflow::deadline_after(remaining);
 
             let mut next = held.record.clone();
+            if !ignore_cancel && next.cancel_matches(self.session, held.id) {
+                return Renew::CancelRequested;
+            }
             next.lease = Some(Lease {
                 owner: self.instance_id.to_string(),
                 session: self.session,
@@ -921,9 +970,9 @@ impl Coordinator {
                 Err(_) => return Renew::Lost(None),
             }
 
-            // Someone changed the record (`reset_flow` on another instance): follow it
-            // while this exact lease (`held.id`) is still ours, keeping existing
-            // `held.expires_mono` since the lease was not extended here.
+            // Someone changed the record (`reset_flow` / `cancel_flow_cluster` on another
+            // instance): follow it while this exact lease (`held.id`) is still ours,
+            // keeping existing `held.expires_mono` since the lease was not extended here.
             match tokio::time::timeout_at(deadline, self.load(flow_id)).await {
                 Ok(Ok(Some((version, record))))
                     if record
@@ -931,7 +980,7 @@ impl Coordinator {
                         .as_ref()
                         .is_some_and(|lease| self.matches_lease(lease, held.id)) =>
                 {
-                    let cancel_req = record.cancel_requested_lease_id == Some(held.id);
+                    let cancel_req = !ignore_cancel && record.cancel_matches(self.session, held.id);
                     held.version = version;
                     held.record = record;
                     if cancel_req {
@@ -1121,11 +1170,16 @@ impl Coordinator {
                         cleared_same_session = Some(lease.id);
                     }
                     record.lease = None;
+                    record.clear_cancel_request();
                 }
                 record.failure_streak = 0;
                 record.next_eligible = None;
                 record.last_error = None;
-                record.state = FlowState::Idle;
+                record.state = if record.paused {
+                    FlowState::Paused
+                } else {
+                    FlowState::Idle
+                };
                 if self
                     .swap(flow_id, Some(version), &mut record)
                     .await?
@@ -1162,6 +1216,7 @@ impl Coordinator {
                     return Ok(false);
                 };
                 record.cancel_requested_lease_id = Some(lease.id);
+                record.cancel_requested_session = Some(lease.session);
                 if self
                     .swap(flow_id, Some(version), &mut record)
                     .await?
@@ -1200,7 +1255,11 @@ impl Coordinator {
                         record.state = FlowState::Paused;
                     }
                 } else if record.state == FlowState::Paused {
-                    record.state = FlowState::Idle;
+                    if record.failure_streak > 0 && record.in_backoff(Utc::now()) {
+                        record.state = FlowState::Backoff;
+                    } else {
+                        record.state = FlowState::Idle;
+                    }
                 }
                 if self.swap(flow_id, version, &mut record).await?.is_some() {
                     return Ok(record);
@@ -1221,6 +1280,7 @@ impl Coordinator {
     /// is in flight: `Running` always wins over what the store says.
     pub(super) fn mirror(&self, cell: &mut FlowCell, record: &FlowRecord) {
         cell.mirrored = Some(record.clone());
+        cell.paused = record.paused;
         let info = &mut cell.info;
         info.run_count = record.run_count;
         info.last_run = record.last_run;

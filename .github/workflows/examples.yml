@@ -1,10 +1,9 @@
 name: Examples
 
 # Actually *runs* every example (a smoke test that they still work against the
-# current code), unlike the main CI which only `cargo check`s them. Slower — a
-# couple of examples download books over the network — so it lives in its own
-# workflow, and like CI it only fires for pull requests against `main` and for
-# pushes to `main`.
+# current code), unlike the main CI which only `cargo check`s them. Slower than
+# unit tests because several examples exercise timers and schedulers, so it
+# lives in its own workflow and only fires for PRs against `main` and pushes to `main`.
 on:
   push:
     branches: [ "main" ]

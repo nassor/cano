@@ -284,8 +284,9 @@ let workflow = build(join_config, 100);
 Joins as soon as <code>n</code> tasks have succeeded and aborts the rest. Failures along the way are
 tolerated and reported to observers. If the split ends with fewer than <code>n</code> successes, the join
 fails with a <code>CanoError::Workflow</code> error that lists the task errors. Use it
-when latency matters and some failures are acceptable. <code>cargo run --example workflow_partial_results</code>
-walks through it.
+when latency matters and some failures are acceptable. <code>cargo run --example join_strategies</code>
+walks through it alongside <code>Any</code>, <code>Quorum</code>, <code>Percentage</code>, and
+<code>SplitTasks</code>.
 </p>
 
 <div class="diagram-frame">

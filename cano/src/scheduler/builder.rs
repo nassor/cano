@@ -186,7 +186,7 @@ impl Scheduler {
     pub fn with_backoff(mut self, id: &str, policy: BackoffPolicy) -> Self {
         match self.flows.iter_mut().find(|(flow_id, _)| &**flow_id == id) {
             Some((_, flow)) => {
-                flow.policy = policy;
+                *flow.policy.write() = policy;
                 self
             }
             None => self.fail(CanoError::configuration(format!(
@@ -361,10 +361,13 @@ where
     Ok(ParsedSchedule::CronTz(Arc::new(
         move |after_utc: DateTime<Utc>| {
             let after_tz = after_utc.with_timezone(&tz);
+            // `cron` returns `LocalResult::Ambiguous`'s *earlier* instant during DST
+            // fall-back even when that instant is already in the past relative to
+            // `after_utc`; skip any non-future instant to prevent a zero-delay hot loop.
             parsed
                 .after(&after_tz)
-                .next()
                 .map(|dt| dt.with_timezone(&Utc))
+                .find(|&utc| utc > after_utc)
         },
     )))
 }
@@ -393,6 +396,7 @@ where
         claiming: false,
         aborted: false,
         paused: false,
+        removed: false,
     };
     FlowRuntime {
         flow: Arc::new(WorkflowFlow {
@@ -400,7 +404,7 @@ where
             initial_state,
         }),
         schedule,
-        policy: BackoffPolicy::default(),
+        policy: parking_lot::RwLock::new(BackoffPolicy::default()),
         cell: tokio::sync::watch::Sender::new(cell),
         stop: tokio_util::sync::CancellationToken::new(),
         coordinator: None,
@@ -475,5 +479,73 @@ mod tests {
         )
         .await;
         assert!(err.to_string().contains("Invalid cron expression"), "{err}");
+    }
+
+    #[test]
+    fn parse_cron_tz_dst_fallback_advances_past_repeated_hour() {
+        use chrono::{FixedOffset, LocalResult, NaiveDate, NaiveDateTime, TimeZone, Utc};
+
+        // Custom TimeZone with a fall-back transition at 2026-11-01 06:00:00Z:
+        // local 01:00..02:00 is ambiguous between -04:00 (earliest) and -05:00 (latest).
+        #[derive(Clone, Debug)]
+        struct FallBackTz;
+        impl TimeZone for FallBackTz {
+            type Offset = FixedOffset;
+            fn from_offset(offset: &Self::Offset) -> Self {
+                let _ = offset;
+                Self
+            }
+            fn offset_from_local_date(&self, _local: &NaiveDate) -> LocalResult<Self::Offset> {
+                LocalResult::Single(FixedOffset::west_opt(5 * 3600).unwrap())
+            }
+            fn offset_from_local_datetime(
+                &self,
+                local: &NaiveDateTime,
+            ) -> LocalResult<Self::Offset> {
+                let start = NaiveDate::from_ymd_opt(2026, 11, 1)
+                    .unwrap()
+                    .and_hms_opt(1, 0, 0)
+                    .unwrap();
+                let end = NaiveDate::from_ymd_opt(2026, 11, 1)
+                    .unwrap()
+                    .and_hms_opt(2, 0, 0)
+                    .unwrap();
+                if *local >= start && *local < end {
+                    LocalResult::Ambiguous(
+                        FixedOffset::west_opt(4 * 3600).unwrap(),
+                        FixedOffset::west_opt(5 * 3600).unwrap(),
+                    )
+                } else if *local < start {
+                    LocalResult::Single(FixedOffset::west_opt(4 * 3600).unwrap())
+                } else {
+                    LocalResult::Single(FixedOffset::west_opt(5 * 3600).unwrap())
+                }
+            }
+            fn offset_from_utc_date(&self, _utc: &NaiveDate) -> Self::Offset {
+                FixedOffset::west_opt(5 * 3600).unwrap()
+            }
+            fn offset_from_utc_datetime(&self, utc: &NaiveDateTime) -> Self::Offset {
+                let cut = NaiveDate::from_ymd_opt(2026, 11, 1)
+                    .unwrap()
+                    .and_hms_opt(6, 0, 0)
+                    .unwrap();
+                if *utc < cut {
+                    FixedOffset::west_opt(4 * 3600).unwrap()
+                } else {
+                    FixedOffset::west_opt(5 * 3600).unwrap()
+                }
+            }
+        }
+
+        let ParsedSchedule::CronTz(next_fn) = parse_cron_tz("0 30 1 * * *", FallBackTz).unwrap()
+        else {
+            panic!("expected CronTz");
+        };
+        // 06:15Z is 01:15 (-05:00) during the repeated hour; `parse_cron_tz` must skip
+        // any non-future instant and return the strictly future firing (2026-11-01 06:30Z).
+        let after = Utc.with_ymd_and_hms(2026, 11, 1, 6, 15, 0).unwrap();
+        let next = next_fn(after).expect("must find strictly future occurrence");
+        assert!(next > after, "next {next} must be strictly after {after}");
+        assert_eq!(next, Utc.with_ymd_and_hms(2026, 11, 1, 6, 30, 0).unwrap());
     }
 }

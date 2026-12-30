@@ -292,7 +292,7 @@ async fn main() -> Result<(), CanoError> {
 
 </div>
 
-<p>Run a working version with <code>cargo run --example workflow_simple</code>. The <code>task_simple</code> example runs a two-task generate and count workflow, and <code>workflow_bare</code> shows tasks without resources.</p>
+<p>Run a working version with <code>cargo run --example workflow_simple</code>. Use <code>workflow_bare</code> for tasks without resources.</p>
 
 <h2>Where to go next</h2>
 <p>New to Cano? Read the docs in this order:</p>

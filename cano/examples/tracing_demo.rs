@@ -288,15 +288,15 @@ async fn main() -> CanoResult<()> {
             "traced_workflow",
             scheduled_workflow,
             WorkflowState::Start,
-            Duration::from_secs(2),
+            Duration::from_millis(500),
         );
 
         info!("Starting scheduler...");
         let running = scheduler.start().await?;
 
         // Let it run for a few iterations
-        info!("Letting scheduler run for 6 seconds...");
-        tokio::time::sleep(Duration::from_secs(6)).await;
+        info!("Letting scheduler run for 1.5 seconds...");
+        tokio::time::sleep(Duration::from_millis(1500)).await;
 
         // Check status
         if let Some(flow_info) = running.status("traced_workflow") {

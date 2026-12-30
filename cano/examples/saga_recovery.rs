@@ -2,35 +2,33 @@
 //!
 //! Run with: `cargo run --example saga_recovery`
 //!
-//! Combines [`CompensatableTask`] (saga) with [`RedbStore`] (recovery) to show
-//! what happens when a workflow fails partway through a chain of compensatable steps:
+//! Combines [`CompensatableTask`] (saga) with [`RedbStore`] (recovery) to show:
 //!
-//! - Compensations drain the stack **LIFO** — the most recent step rolls back first.
-//! - A *clean* rollback (all `compensate` calls succeed) returns the **original error**
-//!   and clears the checkpoint log — no recovery log left behind.
+//! 1. **Rehydrating compensations across a crash**: `Reserve` and `Authorize`
+//!    persist their `CompensationCompletion` rows. When `Charge` crashes on run 1,
+//!    `resume_from` rehydrates both entries from disk.
+//! 2. **Retrying and resuming failed compensations**: on run 2, `Charge` fails
+//!    permanently and LIFO rollback begins. `Authorize.compensate` uses
+//!    `compensate_config` (fixed retry) while the payment gateway is down, so
+//!    rollback halts with [`CanoError::CompensationFailed`] and leaves the run in
+//!    [`RunStatus::Compensating`].
+//! 3. **Completing rollback**: once the gateway recovers, a final `resume_from`
+//!    continues draining the remaining stack (`Authorize` then `Reserve`) and
+//!    clears the checkpoint log.
 //!
 //! Workflow shape:
 //!
 //! ```text
 //!   Reserve ──► Authorize ──► Charge ──► Done
 //! ```
-//!
-//! `Reserve` and `Authorize` are compensatable (`#[saga::task]`). `Charge` is a plain
-//! task that always fails (simulating an external outage). The failure triggers LIFO
-//! compensation: `Authorize.compensate` runs first, then `Reserve.compensate`.
-//!
-//! Demo (b): after the clean rollback, `checkpoint_store.load_run(id)` returns an empty vec —
-//! the engine cleared the log on success of the compensation chain.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::Duration;
 
 use cano::RedbStore;
 use cano::prelude::*;
 use serde::{Deserialize, Serialize};
-
-// ---------------------------------------------------------------------------
-// State enum
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Step {
@@ -39,10 +37,6 @@ enum Step {
     Charge,
     Done,
 }
-
-// ---------------------------------------------------------------------------
-// Output types — handed to the matching `compensate` to undo the step.
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Reservation {
@@ -56,21 +50,25 @@ struct Authorization {
     amount_cents: u64,
 }
 
-// ---------------------------------------------------------------------------
-// Task structs
-// ---------------------------------------------------------------------------
+/// Shared fault toggles standing in for external services.
+#[derive(Clone, Default)]
+struct Outage {
+    void_gateway_down: Arc<AtomicBool>,
+    void_attempts: Arc<AtomicU32>,
+}
+
+#[resource]
+impl Resource for Outage {}
 
 struct ReserveItem;
-struct AuthorizePayment;
-struct ChargePayment;
-
-// ---------------------------------------------------------------------------
-// Compensatable task: ReserveItem
-// ---------------------------------------------------------------------------
 
 #[saga::task(state = Step)]
 impl ReserveItem {
     type Output = Reservation;
+
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("ReserveItem")
+    }
 
     async fn run(&self, _res: &Resources) -> Result<(Step, Reservation), CanoError> {
         let r = Reservation {
@@ -90,13 +88,16 @@ impl ReserveItem {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Compensatable task: AuthorizePayment
-// ---------------------------------------------------------------------------
+struct AuthorizePayment;
 
 #[saga::task(state = Step)]
 impl AuthorizePayment {
     type Output = Authorization;
+
+    fn compensate_config(&self) -> TaskConfig {
+        // Retry transient void failures once before surfacing CompensationFailed.
+        TaskConfig::new().with_fixed_retry(1, Duration::from_millis(10))
+    }
 
     async fn run(&self, _res: &Resources) -> Result<(Step, Authorization), CanoError> {
         let a = Authorization {
@@ -110,78 +111,119 @@ impl AuthorizePayment {
         Ok((Step::Charge, a))
     }
 
-    async fn compensate(&self, _res: &Resources, a: Authorization) -> Result<(), CanoError> {
+    async fn compensate(&self, res: &Resources, a: Authorization) -> Result<(), CanoError> {
+        let outage = res.get::<Outage>()?;
+        let attempt = outage.void_attempts.fetch_add(1, Ordering::SeqCst) + 1;
+        if outage.void_gateway_down.load(Ordering::SeqCst) {
+            println!(
+                "authorize  : void attempt {attempt} for {} failed (gateway down)",
+                a.auth_code
+            );
+            return Err(CanoError::task_execution("void endpoint unavailable"));
+        }
         println!(
-            "authorize  : voiding auth {} ({} cents)  (rollback)",
+            "authorize  : voided auth {} ({} cents) on attempt {attempt}  (rollback)",
             a.auth_code, a.amount_cents
         );
         Ok(())
     }
 }
 
-// ---------------------------------------------------------------------------
-// Plain task: ChargePayment — always fails to trigger compensation.
-// ---------------------------------------------------------------------------
+struct ChargePayment;
 
 #[task(state = Step)]
 impl ChargePayment {
     fn config(&self) -> TaskConfig {
-        TaskConfig::new() // no retries — let the error escape immediately
+        TaskConfig::new()
     }
 
-    async fn run(&self) -> Result<Step, CanoError> {
-        println!("charge     : payment gateway unreachable — failing");
-        Err(CanoError::task_execution("payment gateway unreachable"))
+    async fn run(&self, _res: &Resources) -> Result<Step, CanoError> {
+        println!("charge     : permanent card decline (triggers rollback)");
+        Err(CanoError::permanent(CanoError::task_execution(
+            "card declined",
+        )))
     }
 }
 
-// ---------------------------------------------------------------------------
-// Entry point
-// ---------------------------------------------------------------------------
+fn build_workflow(outage: Outage, store: Arc<RedbStore>, run_id: &str) -> Workflow<Step> {
+    Workflow::new(Resources::new().insert(outage))
+        .register(Step::Reserve, ReserveItem)
+        .register(Step::Authorize, AuthorizePayment)
+        .register(Step::Charge, ChargePayment)
+        .add_exit_state(Step::Done)
+        .with_checkpoint_store(store)
+        .with_workflow_id(run_id)
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Build a unique path in the OS temp dir so multiple runs don't collide.
-    let db_path =
-        std::env::temp_dir().join(format!("cano_saga_recovery_{}.redb", std::process::id()));
-    let checkpoint_store = Arc::new(RedbStore::new(&db_path)?);
+    let dir = tempfile::tempdir()?;
+    let store = Arc::new(RedbStore::new(dir.path().join("saga_recovery.redb"))?);
     let run_id = "saga-recovery-demo";
+    let outage = Outage::default();
+    // Simulate a gateway outage during the first rollback attempt.
+    outage.void_gateway_down.store(true, Ordering::SeqCst);
 
-    println!("=== Saga + Recovery Demo ===");
-    println!("checkpoint db: {}", db_path.display());
-    println!();
+    println!("=== Saga + Recovery Demo ===\n");
 
-    let workflow = Workflow::bare()
-        .register(Step::Reserve, ReserveItem)
-        .register(Step::Authorize, AuthorizePayment)
-        .register(Step::Charge, ChargePayment) // plain — always fails
-        .add_exit_state(Step::Done)
-        .with_checkpoint_store(checkpoint_store.clone())
-        .with_workflow_id(run_id);
+    // Run 1: Reserve and Authorize succeed (persisting compensation entries),
+    // Charge fails permanently, and Authorize.compensate retries then halts.
+    println!(
+        "--- run 1: Reserve → Authorize → Charge fails → Authorize.compensate retries & halts ---"
+    );
+    let wf = build_workflow(outage.clone(), store.clone(), run_id);
+    let err = wf.orchestrate(Step::Reserve).await.unwrap_err();
+    println!("  returned: {err}");
+    assert!(matches!(err, CanoError::CompensationFailed { .. }));
+    assert_eq!(outage.void_attempts.load(Ordering::SeqCst), 2); // initial + 1 retry
 
-    // --- (a) First run: Charge fails; compensations drain LIFO. ----------
-    println!("--- run: Reserve → Authorize → Charge (fails) → compensate LIFO ---\n");
-    match workflow.orchestrate(Step::Reserve).await {
-        Ok(s) => println!("\ncompleted at {s:?} (unexpected)"),
-        Err(e) => println!("\nfailed + rolled back: {e}"),
+    let summary = wf
+        .inspect_run(run_id)
+        .await?
+        .expect("run should remain in store");
+    println!(
+        "  inspect_run: status={:?}, last_state={}, rows={}",
+        summary.status, summary.last_state, summary.row_count
+    );
+    assert_eq!(summary.status, RunStatus::Compensating);
+
+    // Run 2: void gateway recovers; resume_from finishes draining the stack LIFO.
+    println!("\n--- run 2: gateway recovers → resume_from completes rollback ---");
+    outage.void_gateway_down.store(false, Ordering::SeqCst);
+    let wf2 = build_workflow(outage.clone(), store.clone(), run_id);
+    let err2 = wf2.resume_from(run_id).await.unwrap_err();
+    println!("  returned original rollback error: {err2}");
+
+    // Log is cleared once the entire compensation stack drains cleanly.
+    let rows = store.load_run(run_id).await?;
+    assert!(rows.is_empty());
+    println!(
+        "  checkpoint log after clean rollback: {} row(s) (cleared)",
+        rows.len()
+    );
+
+    // Demonstrate rehydrating persisted compensations across a forward-step resume:
+    // keep a new run parked via RedbStore before failing in Charge on a second workflow.
+    let run_id_2 = "saga-rehydrate-demo";
+    let outage2 = Outage::default();
+    let seed = vec![
+        CheckpointRow::new(0, "Reserve", "ReserveItem"),
+        CheckpointRow::new(1, "Reserve", "ReserveItem").with_output(serde_json::to_vec(
+            &Reservation {
+                item_id: "SKU-99".into(),
+                qty: 1,
+            },
+        )?),
+        CheckpointRow::new(2, "Charge", "ChargePayment"),
+    ];
+    for row in seed {
+        store.append(run_id_2, row).await?;
     }
-
-    // --- (b) Checkpoint log cleared on clean rollback. -------------------
-    println!("\nCheckpoint log after clean rollback:");
-    let rows = checkpoint_store.load_run(run_id).await?;
-    if rows.is_empty() {
-        println!("  (empty — engine cleared the log after a clean compensation run)");
-    } else {
-        for row in &rows {
-            println!(
-                "  seq={} state={} kind={:?}",
-                row.sequence, row.state, row.kind
-            );
-        }
-    }
-
-    // Clean up the temp file — `RedbStore` is not a `tempfile`.
-    std::fs::remove_file(&db_path).ok();
+    println!("\n--- run 3: resume_from rehydrates Reserve's compensation entry from disk ---");
+    let wf3 = build_workflow(outage2, store.clone(), run_id_2);
+    let err3 = wf3.resume_from(run_id_2).await.unwrap_err();
+    println!("  returned: {err3}");
+    assert!(store.load_run(run_id_2).await?.is_empty());
 
     println!("\n=== Done ===");
     Ok(())

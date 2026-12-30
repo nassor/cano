@@ -57,17 +57,15 @@ async fn main() {
     metrics::set_global_recorder(recorder).expect("install metrics recorder");
     cano::metrics::describe();
 
-    // Run the workflow 3 times directly.
+    // Build one workflow and reuse it directly and under the scheduler.
+    let wf = workflow();
     for _ in 0..3 {
-        workflow()
-            .orchestrate(Step::Fetch)
-            .await
-            .expect("workflow run");
+        wf.orchestrate(Step::Fetch).await.expect("workflow run");
     }
 
     // Run the same workflow under the scheduler for ~1.2s, firing every 1s.
     let running = Scheduler::new()
-        .every("demo_flow", workflow(), Step::Fetch, Duration::from_secs(1))
+        .every("demo_flow", wf, Step::Fetch, Duration::from_secs(1))
         .start()
         .await
         .expect("start scheduler");

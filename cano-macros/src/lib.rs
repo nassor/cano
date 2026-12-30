@@ -120,14 +120,15 @@ pub fn task(attr: TokenStream, item: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Apply to `impl Resource for ...` blocks (or the `Resource` trait definition itself).
+/// Apply to `impl cano::Resource for ...` blocks (or the `Resource` trait definition itself).
 ///
 /// **Availability:** since `0.10.0` · **wasm-supported**
 ///
 /// Rewrites every `async fn` method into a method returning
-/// `Pin<Box<dyn Future<Output = ...> + Send + 'async_trait>>`. Behaviorally
-/// identical to [`task`]; the separate name makes the attribute
-/// self-documenting at impl sites.
+/// `Pin<Box<dyn Future<Output = ...> + Send + 'async_trait>>` and emits
+/// `__cano_has_setup` / `__cano_has_teardown` hints when `setup` / `teardown` are
+/// absent so stateless resources skip no-op lifecycle calls. Do not apply to an
+/// unrelated local trait also named `Resource`.
 #[proc_macro_attribute]
 pub fn resource(attr: TokenStream, item: TokenStream) -> TokenStream {
     if !attr.is_empty() {

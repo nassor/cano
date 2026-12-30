@@ -122,6 +122,11 @@ pub enum RowKind {
     /// `output_blob` optionally carries the 8-byte little-endian sequence of the matching
     /// [`RowKind::CompensationCompletion`] row.
     Compensated,
+    /// Marks a parked [`SuspendTask`](crate::SuspendTask) run whose deadline expired as
+    /// claimed for [`SuspendTask::on_timeout`](crate::SuspendTask::on_timeout). Prevents
+    /// concurrent sweepers from double-firing `on_timeout` and lets `resume_from` re-run
+    /// `on_timeout` after a crash.
+    SuspendExpired,
 }
 
 /// One recorded FSM transition.
@@ -233,6 +238,14 @@ impl CheckpointRow {
         self
     }
 
+    /// Mark this row as [`RowKind::SuspendExpired`]: an expired `SuspendTask` run has
+    /// been claimed for `on_timeout` handling.
+    pub fn suspend_expired(mut self) -> Self {
+        self.kind = RowKind::SuspendExpired;
+        self.output_blob = None;
+        self
+    }
+
     /// Decode an 8-byte little-endian Unix epoch millisecond deadline from
     /// [`RowKind::TimerDeadline`] or [`RowKind::Suspended`] rows.
     #[must_use]
@@ -331,48 +344,86 @@ pub struct RunSummary {
     pub suspend_deadline_ms: Option<u64>,
 }
 
+/// Streaming O(1)-memory accumulator for building a [`RunSummary`] without
+/// retaining every [`CheckpointRow`] (or its `output_blob`/`metadata`) in memory.
+#[derive(Debug, Default)]
+pub(crate) struct RunSummaryBuilder {
+    last_sequence: u64,
+    last_state: String,
+    last_kind: RowKind,
+    workflow_version: u32,
+    created_at_ms: u64,
+    updated_at_ms: u64,
+    row_count: usize,
+    suspend_deadline_ms: Option<u64>,
+}
+
+impl RunSummaryBuilder {
+    pub(crate) fn push(&mut self, row: &CheckpointRow) {
+        if self.row_count == 0 || row.sequence >= self.last_sequence {
+            self.last_sequence = row.sequence;
+            self.last_state.clone_from(&row.state);
+            self.last_kind = row.kind;
+            self.workflow_version = row.workflow_version;
+            self.suspend_deadline_ms = if row.kind == RowKind::Suspended {
+                row.deadline_ms()
+            } else {
+                None
+            };
+        }
+        if self.row_count == 0 {
+            self.created_at_ms = row.created_at_ms;
+            self.updated_at_ms = row.created_at_ms;
+        } else {
+            if row.created_at_ms > 0
+                && (self.created_at_ms == 0 || row.created_at_ms < self.created_at_ms)
+            {
+                self.created_at_ms = row.created_at_ms;
+            }
+            if row.created_at_ms > self.updated_at_ms {
+                self.updated_at_ms = row.created_at_ms;
+            }
+        }
+        self.row_count += 1;
+    }
+
+    pub(crate) fn finish(self, workflow_id: impl Into<String>) -> Option<RunSummary> {
+        if self.row_count == 0 {
+            return None;
+        }
+        let status = match self.last_kind {
+            RowKind::Suspended => RunStatus::Suspended,
+            RowKind::ResumeInput | RowKind::SuspendExpired => RunStatus::ResumePending,
+            RowKind::CompensationStarted | RowKind::Compensated => RunStatus::Compensating,
+            _ => RunStatus::InProgress,
+        };
+        Some(RunSummary {
+            workflow_id: workflow_id.into(),
+            last_sequence: self.last_sequence,
+            last_state: self.last_state,
+            last_kind: self.last_kind,
+            workflow_version: self.workflow_version,
+            created_at_ms: self.created_at_ms,
+            updated_at_ms: self.updated_at_ms,
+            row_count: self.row_count,
+            status,
+            suspend_deadline_ms: self.suspend_deadline_ms,
+        })
+    }
+}
+
 impl RunSummary {
     /// Compute a [`RunSummary`] from a run's rows. Returns `None` if `rows` is empty.
     #[must_use]
     pub fn from_rows(workflow_id: impl Into<String>, rows: &[CheckpointRow]) -> Option<Self> {
-        let first = rows.first()?;
-        let mut last = first;
-        let mut created_at_ms = first.created_at_ms;
-        let mut updated_at_ms = first.created_at_ms;
-        for row in &rows[1..] {
-            if row.sequence >= last.sequence {
-                last = row;
-            }
-            if row.created_at_ms > 0 && (created_at_ms == 0 || row.created_at_ms < created_at_ms) {
-                created_at_ms = row.created_at_ms;
-            }
-            if row.created_at_ms > updated_at_ms {
-                updated_at_ms = row.created_at_ms;
-            }
+        if rows.is_empty() {
+            return None;
         }
-        let status = match last.kind {
-            RowKind::Suspended => RunStatus::Suspended,
-            RowKind::ResumeInput => RunStatus::ResumePending,
-            RowKind::CompensationStarted | RowKind::Compensated => RunStatus::Compensating,
-            _ => RunStatus::InProgress,
-        };
-        let suspend_deadline_ms = if last.kind == RowKind::Suspended {
-            last.deadline_ms()
-        } else {
-            None
-        };
-        Some(Self {
-            workflow_id: workflow_id.into(),
-            last_sequence: last.sequence,
-            last_state: last.state.clone(),
-            last_kind: last.kind,
-            workflow_version: last.workflow_version,
-            created_at_ms,
-            updated_at_ms,
-            row_count: rows.len(),
-            status,
-            suspend_deadline_ms,
-        })
+        let mut builder = RunSummaryBuilder::default();
+        for row in rows {
+            builder.push(row);
+        }
+        builder.finish(workflow_id)
     }
 }
 
@@ -495,6 +546,9 @@ pub trait CheckpointStore: Send + Sync + 'static {
 
     /// Delete every stored run whose latest row timestamp is strictly older than
     /// `cutoff_ms` (Unix epoch milliseconds). Returns the number of pruned runs.
+    ///
+    /// Runs whose latest row has `created_at_ms == 0` (legacy untimestamped rows)
+    /// are skipped so upgrading does not wipe older in-flight or suspended logs.
     ///
     /// Backends that do not override this method return a `CanoError::CheckpointStore`
     /// explaining that `prune_older_than` is unsupported.

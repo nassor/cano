@@ -71,8 +71,15 @@ impl Charge {
 // rollback of every compensatable step that ran before it.
 #[task(state = Step)]
 impl Ship {
-    async fn run(&self) -> Result<Step, CanoError> {
-        println!("ship     : dispatching shipment (this will overrun the 200ms budget)…");
+    async fn run(&self, res: &Resources) -> Result<Step, CanoError> {
+        if let Some(remaining) = res.run_context().and_then(|c| c.remaining_budget()) {
+            println!(
+                "ship     : dispatching shipment (~{}ms remaining in budget)…",
+                remaining.as_millis()
+            );
+        } else {
+            println!("ship     : dispatching shipment (no budget set)…");
+        }
         tokio::time::sleep(Duration::from_secs(2)).await;
         println!("ship     : this line should never print");
         Ok(Step::Done)

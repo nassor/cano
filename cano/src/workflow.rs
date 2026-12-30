@@ -583,10 +583,19 @@ where
         let mut branches: Vec<SplitBranch<TState>> = Vec::new();
         let mut names: Vec<Cow<'static, str>> = Vec::new();
         for t in tasks {
-            let config = t.config();
-            names.push(t.name());
+            let mut slot = Some(t);
+            let boxed: Box<dyn Task<TState>> = if let Some(already) = (&mut slot
+                as &mut dyn std::any::Any)
+                .downcast_mut::<Option<Box<dyn Task<TState>>>>()
+            {
+                already.take().expect("slot just initialized to Some")
+            } else {
+                Box::new(slot.take().expect("slot just initialized to Some"))
+            };
+            let config = boxed.config();
+            names.push(boxed.name());
             branches.push(SplitBranch {
-                task: Box::new(t),
+                task: boxed,
                 config,
             });
         }
@@ -801,6 +810,19 @@ where
         self
     }
 
+    /// Whether `label` matches one of this workflow's cached exit-state labels.
+    fn is_exit_label(&self, label: &str) -> bool {
+        self.exit_states
+            .iter()
+            .zip(self.exit_labels.iter())
+            .any(|(state, cached)| {
+                cached
+                    .get_or_init(|| Arc::from(format!("{state:?}")))
+                    .as_ref()
+                    == label
+            })
+    }
+
     /// Inspect the persisted checkpoint summary for `workflow_id`.
     ///
     /// Returns `Ok(None)` when no rows exist for `workflow_id`. Runs whose latest
@@ -825,11 +847,10 @@ where
             summary.last_kind,
             crate::checkpoint::RowKind::Suspended
                 | crate::checkpoint::RowKind::ResumeInput
+                | crate::checkpoint::RowKind::SuspendExpired
                 | crate::checkpoint::RowKind::CompensationStarted
                 | crate::checkpoint::RowKind::Compensated
-        ) && self
-            .state_from_label(&summary.last_state)
-            .is_some_and(|s| self.exit_states.contains(&s))
+        ) && self.is_exit_label(&summary.last_state)
         {
             summary.status = crate::checkpoint::RunStatus::Completed;
         }
@@ -856,7 +877,7 @@ where
             )
         ) {
             crate::checkpoint::RunFilter {
-                status: None,
+                status: Some(crate::checkpoint::RunStatus::InProgress),
                 limit: None,
                 prefix: filter.prefix.clone(),
                 older_than_ms: filter.older_than_ms,
@@ -870,11 +891,10 @@ where
                 summary.last_kind,
                 crate::checkpoint::RowKind::Suspended
                     | crate::checkpoint::RowKind::ResumeInput
+                    | crate::checkpoint::RowKind::SuspendExpired
                     | crate::checkpoint::RowKind::CompensationStarted
                     | crate::checkpoint::RowKind::Compensated
-            ) && self
-                .state_from_label(&summary.last_state)
-                .is_some_and(|s| self.exit_states.contains(&s))
+            ) && self.is_exit_label(&summary.last_state)
             {
                 summary.status = crate::checkpoint::RunStatus::Completed;
             }
@@ -982,14 +1002,27 @@ where
         }
         // Check duplicate compensator names across currently registered states.
         let mut seen_comp_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut seen_subwf_names: std::collections::HashSet<&str> =
+            std::collections::HashSet::new();
         for slot in self.states.values() {
-            if let Entry::Compensatable { name, .. } = &slot.entry
-                && !seen_comp_names.insert(name.as_ref())
-            {
-                return Err(CanoError::configuration(format!(
-                    "two compensatable states share the task name {name:?}; \
-                     override `name()` on one of them"
-                )));
+            match &slot.entry {
+                Entry::Compensatable { name, .. } => {
+                    if !seen_comp_names.insert(name.as_ref()) {
+                        return Err(CanoError::configuration(format!(
+                            "two compensatable states share the task name {name:?}; \
+                             override `name()` on one of them"
+                        )));
+                    }
+                }
+                Entry::SubWorkflow { task, name, .. }
+                    if task.has_checkpoint_store() && !seen_subwf_names.insert(name.as_ref()) =>
+                {
+                    return Err(CanoError::configuration(format!(
+                        "two checkpointed subworkflow states share the name {name:?}; \
+                         call `with_name(...)` on one of them"
+                    )));
+                }
+                _ => {}
             }
         }
         if self.checkpoint_store.is_none() && self.has_suspend_states() {
@@ -1129,101 +1162,60 @@ where
                             None,
                             None,
                             None,
-                            metadata.clone(),
+                            Arc::new(metadata.clone()),
                         ),
                     )))
                 }
             };
 
-            match (overlay, fallback_resources) {
-                (Some(per_run), _) => {
-                    let effective = Resources::overlay(&self.resources, per_run);
-                    if run_base {
-                        self.resources.setup_all().await?;
-                    }
-                    let setup_res = effective.setup_all().await;
-                    let result = match setup_res {
-                        Ok(()) => {
-                            let meta_view = with_meta(&effective);
-                            let run_res = meta_view.as_ref().unwrap_or(&effective);
-                            let r = self
-                                .run_workflow_with_opts(
-                                    run_res,
-                                    initial_state,
-                                    wf_id,
-                                    token.as_ref(),
-                                    timeout_override,
-                                )
-                                .await;
-                            let td = effective.teardown_all_result().await;
-                            match (r, td) {
-                                (Err(e), _) | (Ok(_), Err(e)) => Err(e),
-                                (Ok(s), Ok(())) => Ok(s),
-                            }
-                        }
-                        Err(e) => Err(e),
-                    };
-                    if run_base {
-                        let base_td = self.resources.teardown_all_result().await;
-                        match (result, base_td) {
+            let has_per_run = overlay.is_some();
+            let effective = match (overlay, fallback_resources) {
+                (Some(per_run), _) => Some(Resources::overlay(&self.resources, per_run)),
+                (None, Some(fallback)) => Some(Resources::with_fallback(&self.resources, fallback)),
+                (None, None) => None,
+            };
+            if run_base {
+                self.resources.setup_all().await?;
+            }
+            let base_res = effective.as_ref().unwrap_or(&self.resources);
+            let setup_res = if has_per_run {
+                base_res.setup_all().await
+            } else {
+                Ok(())
+            };
+            let result = match setup_res {
+                Ok(()) => {
+                    let meta_view = with_meta(base_res);
+                    let run_res = meta_view.as_ref().unwrap_or(base_res);
+                    let r = self
+                        .run_workflow_with_opts(
+                            run_res,
+                            initial_state,
+                            wf_id,
+                            token.as_ref(),
+                            timeout_override,
+                        )
+                        .await;
+                    if has_per_run {
+                        let td = base_res.teardown_all_result().await;
+                        match (r, td) {
                             (Err(e), _) | (Ok(_), Err(e)) => Err(e),
                             (Ok(s), Ok(())) => Ok(s),
                         }
                     } else {
-                        result
+                        r
                     }
                 }
-                (None, Some(fallback)) => {
-                    let effective = Resources::with_fallback(&self.resources, fallback);
-                    let meta_view = with_meta(&effective);
-                    let run_res = meta_view.as_ref().unwrap_or(&effective);
-                    if run_base {
-                        self.with_lifecycle(|| {
-                            self.run_workflow_with_opts(
-                                run_res,
-                                initial_state,
-                                wf_id,
-                                token.as_ref(),
-                                timeout_override,
-                            )
-                        })
-                        .await
-                    } else {
-                        self.run_workflow_with_opts(
-                            run_res,
-                            initial_state,
-                            wf_id,
-                            token.as_ref(),
-                            timeout_override,
-                        )
-                        .await
-                    }
+                Err(e) => Err(e),
+            };
+            if run_base {
+                let base_td = self.resources.teardown_all_result().await;
+                match (result, base_td) {
+                    (Err(e), _) | (Ok(_), Err(e)) => Err(e),
+                    (Ok(s), Ok(())) => Ok(s),
                 }
-                (None, None) => {
-                    let meta_view = with_meta(&self.resources);
-                    let run_res = meta_view.as_ref().unwrap_or(&self.resources);
-                    if run_base {
-                        self.with_lifecycle(|| {
-                            self.run_workflow_with_opts(
-                                run_res,
-                                initial_state,
-                                wf_id,
-                                token.as_ref(),
-                                timeout_override,
-                            )
-                        })
-                        .await
-                    } else {
-                        self.run_workflow_with_opts(
-                            run_res,
-                            initial_state,
-                            wf_id,
-                            token.as_ref(),
-                            timeout_override,
-                        )
-                        .await
-                    }
-                }
+            } else {
+                result
             }
         };
         #[cfg(feature = "tracing")]
@@ -1378,12 +1370,11 @@ where
                         last.kind,
                         crate::checkpoint::RowKind::Suspended
                             | crate::checkpoint::RowKind::ResumeInput
+                            | crate::checkpoint::RowKind::SuspendExpired
                             | crate::checkpoint::RowKind::CompensationStarted
                             | crate::checkpoint::RowKind::Compensated
                     )
-                    && self
-                        .state_from_label(&last.state)
-                        .is_some_and(|s| self.exit_states.contains(&s));
+                    && self.is_exit_label(&last.state);
                 if is_completed_exit {
                     store.clear(&wf_id).await?;
                 } else {
@@ -1398,6 +1389,49 @@ where
             return run.instrument(span).await;
         }
         run.await
+    }
+
+    /// Run a child workflow fresh or resume it from a single `load_run` check.
+    /// Completed retained exit-state logs are cleared so revisited sub-workflows
+    /// execute again instead of returning a stale exit state.
+    pub(crate) async fn orchestrate_or_resume_with(
+        &self,
+        initial_state: TState,
+        options: RunOptions,
+    ) -> Result<TState, CanoError> {
+        let mut resume_rows = None;
+        if let Some(store) = self.checkpoint_store.clone()
+            && let Some(id) = options
+                .workflow_id
+                .clone()
+                .or_else(|| self.workflow_id.clone())
+        {
+            let mut rows = store.load_run(&id).await.map_err(|e| {
+                CanoError::checkpoint_store(format!("load checkpoint run {id:?}: {e}"))
+            })?;
+            rows.sort_by_key(|r| r.sequence);
+            if let Some(last) = rows.last() {
+                let is_completed_exit = last.workflow_version == self.workflow_version
+                    && !matches!(
+                        last.kind,
+                        crate::checkpoint::RowKind::Suspended
+                            | crate::checkpoint::RowKind::ResumeInput
+                            | crate::checkpoint::RowKind::SuspendExpired
+                            | crate::checkpoint::RowKind::CompensationStarted
+                            | crate::checkpoint::RowKind::Compensated
+                    )
+                    && self.is_exit_label(&last.state);
+                if is_completed_exit {
+                    store.clear(&id).await?;
+                } else {
+                    resume_rows = Some((id, rows));
+                }
+            }
+        }
+        match resume_rows {
+            Some((id, rows)) => Box::pin(self.resume_from_rows_with(id, rows, options)).await,
+            None => Box::pin(self.orchestrate_with(initial_state, options)).await,
+        }
     }
 
     /// Like [`run_once`](Self::run_once), applying per-run [`RunOptions`] overlays
@@ -1419,7 +1453,32 @@ where
             metadata,
             ..
         } = options;
-        let effective_token = opt_token.as_ref().or(token);
+        // Link both tokens when present so a user `RunOptions::with_token` can never
+        // disable scheduler `cancel_flow`, `cancel_flow_cluster`, lease loss, or `stop`.
+        struct AbortForwarder(tokio::task::JoinHandle<()>);
+        impl Drop for AbortForwarder {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let linked: Option<(CancellationToken, AbortForwarder)> = match (token, opt_token.as_ref())
+        {
+            (Some(sched_tok), Some(user_tok)) => {
+                let child = sched_tok.child_token();
+                let u = user_tok.clone();
+                let c = child.clone();
+                let handle = tokio::spawn(async move {
+                    u.cancelled().await;
+                    c.cancel();
+                });
+                Some((child, AbortForwarder(handle)))
+            }
+            _ => None,
+        };
+        let effective_token = match &linked {
+            Some((child, _)) => Some(child),
+            None => opt_token.as_ref().or(token),
+        };
         if overlay.is_none()
             && total_timeout.is_none()
             && wf_id_override.is_none()
@@ -1453,11 +1512,11 @@ where
                 None,
                 None,
                 None,
-                metadata.clone(),
+                Arc::new(metadata.clone()),
             )))
         });
         let run_res = meta_view.as_ref().unwrap_or(base);
-        let outcome = async {
+        let run = async {
             if let (Some(store), Some(id)) = (self.checkpoint_store.as_ref(), wf_id.as_ref()) {
                 let mut rows = store.load_run(id).await.map_err(|e| {
                     CanoError::checkpoint_store(format!("load checkpoint run {id:?}: {e}"))
@@ -1469,12 +1528,11 @@ where
                             last.kind,
                             crate::checkpoint::RowKind::Suspended
                                 | crate::checkpoint::RowKind::ResumeInput
+                                | crate::checkpoint::RowKind::SuspendExpired
                                 | crate::checkpoint::RowKind::CompensationStarted
                                 | crate::checkpoint::RowKind::Compensated
                         )
-                        && self
-                            .state_from_label(&last.state)
-                            .is_some_and(|s| self.exit_states.contains(&s));
+                        && self.is_exit_label(&last.state);
                     if is_completed_exit {
                         store.clear(id).await?;
                     } else {
@@ -1498,8 +1556,15 @@ where
                 total_timeout,
             )
             .await
-        }
-        .await;
+        };
+        #[cfg(feature = "tracing")]
+        let outcome = if let Some(span) = self.tracing_span.clone() {
+            run.instrument(span).await
+        } else {
+            run.await
+        };
+        #[cfg(not(feature = "tracing"))]
+        let outcome = run.await;
         if has_overlay && let Some(eff) = effective {
             let td = eff.teardown_all_result().await;
             match (outcome, td) {
@@ -1571,7 +1636,9 @@ where
                 std::collections::HashMap::new(),
                 std::collections::HashMap::new(),
                 None,
+                false,
                 Vec::new(),
+                0,
                 0,
                 total_budget,
                 token,

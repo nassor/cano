@@ -122,7 +122,7 @@ impl GeneratorTask {
 </div>
 
 <div class="callout callout-tip">
-<p>Runnable example: <code>cargo run --example task_simple</code>, a two-task generate and count workflow
+<p>Runnable example: <code>cargo run --example workflow_simple</code>, a generate-filter-count workflow
 like the snippet above.</p>
 </div>
 

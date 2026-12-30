@@ -374,7 +374,8 @@ where
         } else {
             let items_ref = items.as_slice();
             let retry_ref = &retry_mode;
-            let mut indexed: Vec<(usize, Result<B::ItemOutput, CanoError>)> = Vec::with_capacity(n);
+            let mut slots: Vec<Option<Result<B::ItemOutput, CanoError>>> =
+                (0..n).map(|_| None).collect();
             #[cfg(feature = "metrics")]
             let mut ok_count = 0usize;
             let mut stream = futures_util::stream::iter(0..n)
@@ -388,13 +389,14 @@ where
                 if r.is_ok() {
                     ok_count += 1;
                 }
-                indexed.push((i, r));
+                slots[i] = Some(r);
             }
-            // Restore input order — `buffer_unordered` may settle items out of order.
-            indexed.sort_unstable_by_key(|(i, _)| *i);
             #[cfg(feature = "metrics")]
             crate::metrics::batch_items(ok_count, n - ok_count);
-            indexed.into_iter().map(|(_, r)| r).collect()
+            slots
+                .into_iter()
+                .map(|s| s.expect("every batch item index processed"))
+                .collect()
         };
 
         b.finish(res, outputs).await

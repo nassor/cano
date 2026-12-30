@@ -355,7 +355,7 @@ let join_config = JoinConfig::new(JoinStrategy::All, State::Aggregate)
 <p>
 A loader writes input data into the blackboard, three processors fan out in parallel, the <code>All</code>
 strategy waits for every one of them, and an aggregator reads the per-task results back out. Run the
-full version with <code>cargo run --example workflow_split_join</code>.
+full version with <code>cargo run --example join_strategies</code>.
 </p>
 
 ```rust

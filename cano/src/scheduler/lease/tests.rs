@@ -2814,3 +2814,54 @@ fn last_error_over_1mib_is_utf8_safely_truncated_to_4096() {
     assert_eq!(stored.len(), 4091 + 3);
     assert!(serde_json::to_vec(&rec).unwrap().len() <= 8192);
 }
+
+#[tokio::test]
+async fn cancel_request_matches_session_and_clears_on_reset() {
+    let store = faulty();
+    let policy = BackoffPolicy::default();
+    let c1 = super::Coordinator::new(
+        Arc::clone(&store) as Arc<dyn SchedulerStore>,
+        Arc::from("node-1"),
+        Duration::from_secs(5),
+    );
+    let Some(super::Claim::Won(mut held)) = c1
+        .claim(
+            "cf",
+            c1.next_lease_id(),
+            &policy,
+            Due::Trigger,
+            None,
+            &AtomicBool::new(false),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("claim must win");
+    };
+    assert!(c1.request_cancel("cf").await.unwrap());
+    assert!(matches!(
+        c1.renew("cf", &mut held).await,
+        super::Renew::CancelRequested
+    ));
+    // Lease renewal after cancel request ignores cancel and keeps lease held.
+    assert!(matches!(
+        c1.renew_inner("cf", &mut held, true).await,
+        super::Renew::Held
+    ));
+    // Releasing the lease clears the cancel request too.
+    let _ = c1
+        .release("cf", &held, &policy, &Err(CanoError::cancelled()))
+        .await;
+    let loaded = c1.snapshot("cf").await.unwrap();
+    assert!(loaded.cancel_requested_session.is_none());
+    assert!(loaded.cancel_requested_lease_id.is_none());
+}
+
+#[test]
+fn once_at_is_due_skips_when_once_ran_at_covers_run_at() {
+    let run_at = Utc::now();
+    let mut rec = FlowRecord::default();
+    assert!(Due::OnceAt(run_at).is_due(&rec, run_at));
+    rec.once_ran_at = Some(run_at);
+    assert!(!Due::OnceAt(run_at).is_due(&rec, run_at));
+}

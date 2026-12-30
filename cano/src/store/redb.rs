@@ -11,15 +11,15 @@
 //! ## Checkpoint layout
 //!
 //! One table, `cano_checkpoints`, maps `(workflow_id, sequence)` to a
-//! version-tagged, [`postcard`]-encoded [`StoredRow`] (the [`CheckpointRow`]
+//! version-tagged, [`postcard`]-encoded [`StoredRowV5`] (the [`CheckpointRow`]
 //! fields *other than* `sequence` — which is already the second key component, so
 //! there's no need to store it twice). Every row written by this version of the
-//! store is prefixed with the two-byte magic [`ROW_TAG_V1`] (`b"CV"`) so
+//! store is prefixed with the two-byte magic [`ROW_TAG_V5`] (`b"CZ"`) so
 //! `load_run` can tell versioned rows apart from legacy rows written before
 //! tagging *without guessing from decode success*: a corrupt versioned row fails
 //! loudly instead of being silently misread as a plausible-looking legacy row.
-//! Untagged values (pre-tagging databases) are decoded with the old heuristic —
-//! current shape first, then the pre-`workflow_version` shape. redb orders
+//! Untagged values (pre-tagging databases) and earlier tagged payloads (`V1`..`V4`)
+//! remain readable. redb orders
 //! composite keys element by element, so within one `workflow_id` the rows are
 //! stored — and range-scanned — in ascending `sequence` order, which is exactly
 //! what [`CheckpointStore::load_run`] returns.
@@ -47,7 +47,9 @@ use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 
 use super::codec::{self, StoredRow};
 use super::conflict_error;
-use crate::checkpoint::{CheckpointRow, CheckpointStore, RowKind, RunFilter, RunSummary};
+use crate::checkpoint::{
+    CheckpointRow, CheckpointStore, RowKind, RunFilter, RunSummary, RunSummaryBuilder,
+};
 use crate::error::CanoError;
 #[cfg(feature = "scheduler")]
 use crate::scheduler::{CasOutcome, SchedulerStore, VersionedRecord};
@@ -55,8 +57,8 @@ use cano_macros::checkpoint_store;
 #[cfg(feature = "scheduler")]
 use cano_macros::scheduler_store;
 
-/// `(workflow_id, sequence) -> [ROW_TAG_V1][postcard(StoredRow)]` (or an untagged
-/// legacy payload for databases written before version tagging).
+/// `(workflow_id, sequence) -> [ROW_TAG_V5][postcard(StoredRowV5)]` (or an earlier
+/// tagged/untagged legacy payload).
 const CHECKPOINTS: TableDefinition<(&str, u64), &[u8]> = TableDefinition::new("cano_checkpoints");
 
 /// `flow_id -> (version, value)`: the scheduler's flow records.
@@ -115,6 +117,40 @@ impl CallerCancelled {
 impl Drop for CallerCancelled {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Release);
+    }
+}
+
+/// Decode a single redb checkpoint row (tagged V1..=V6 or legacy untagged).
+fn decode_redb_row(wf_id: &str, sequence: u64, bytes: &[u8]) -> Result<CheckpointRow, CanoError> {
+    if codec::is_tagged(bytes) {
+        return codec::decode(wf_id, sequence, bytes);
+    }
+    match postcard::take_from_bytes::<StoredRow>(bytes) {
+        Ok((payload, [])) => Ok(stored_to_row(
+            sequence,
+            payload.state,
+            payload.task_id,
+            payload.output_blob,
+            payload.kind,
+            payload.workflow_version,
+        )),
+        Ok((_, rest)) => Err(CanoError::CheckpointStore(format!(
+            "decode checkpoint row at workflow_id={wf_id:?} sequence={sequence}: {} trailing bytes after payload",
+            rest.len()
+        ))),
+        Err(new_err) => match postcard::take_from_bytes::<StoredRowV0>(bytes) {
+            Ok((legacy, [])) => Ok(stored_to_row(
+                sequence,
+                legacy.state,
+                legacy.task_id,
+                legacy.output_blob,
+                legacy.kind,
+                0,
+            )),
+            _ => Err(CanoError::CheckpointStore(format!(
+                "decode checkpoint row at workflow_id={wf_id:?} sequence={sequence}: {new_err}"
+            ))),
+        },
     }
 }
 
@@ -394,60 +430,13 @@ impl CheckpointStore for RedbStore {
             for entry in table.range(workflow_range(&wf_id)).map_err(redb_err)? {
                 let (key, value) = entry.map_err(redb_err)?;
                 let sequence = key.value().1;
-                let bytes = value.value();
-                let row = if codec::is_tagged(bytes) {
-                    // Explicitly versioned row. A decode failure here is genuine
-                    // corruption — surface it instead of falling back to the legacy
-                    // shape (the V0 fallback would silently mask a corrupt V1 row
-                    // as a plausible-looking legacy one).
-                    codec::decode(&wf_id, sequence, bytes)?
-                } else {
-                    // Untagged row written before version tagging: try the current
-                    // shape, then the pre-`workflow_version` shape. Only this legacy
-                    // path keeps the heuristic fallback.
-                    match postcard::take_from_bytes::<StoredRow>(bytes) {
-                        Ok((payload, [])) => stored_to_row(
-                            sequence,
-                            payload.state,
-                            payload.task_id,
-                            payload.output_blob,
-                            payload.kind,
-                            payload.workflow_version,
-                        ),
-                        Ok((_, rest)) => {
-                            return Err(CanoError::CheckpointStore(format!(
-                                "decode checkpoint row at workflow_id={wf_id:?} sequence={sequence}: {} trailing bytes after payload",
-                                rest.len()
-                            )));
-                        }
-                        Err(new_err) => match postcard::take_from_bytes::<StoredRowV0>(bytes) {
-                            Ok((legacy, [])) => stored_to_row(
-                                sequence,
-                                legacy.state,
-                                legacy.task_id,
-                                legacy.output_blob,
-                                legacy.kind,
-                                0,
-                            ),
-                            _ => {
-                                // Surface both workflow id and sequence so an operator
-                                // can locate the bad row directly via redb CLI or repair
-                                // tooling — the postcard error alone leaves no anchor.
-                                return Err(CanoError::CheckpointStore(format!(
-                                    "decode checkpoint row at workflow_id={wf_id:?} sequence={sequence}: {new_err}"
-                                )));
-                            }
-                        },
-                    }
-                };
+                let row = decode_redb_row(&wf_id, sequence, value.value())?;
                 rows.push(row);
             }
             Ok(rows)
         })
         .await
-        .map_err(|e| {
-            CanoError::CheckpointStore(format!("checkpoint load task panicked: {e}"))
-        })?
+        .map_err(|e| CanoError::CheckpointStore(format!("checkpoint load task panicked: {e}")))?
     }
 
     async fn clear(&self, workflow_id: &str) -> Result<(), CanoError> {
@@ -486,6 +475,9 @@ impl CheckpointStore for RedbStore {
     }
 
     async fn list_runs(&self, filter: &RunFilter) -> Result<Vec<RunSummary>, CanoError> {
+        if filter.limit == Some(0) {
+            return Ok(Vec::new());
+        }
         let db = Arc::clone(&self.db);
         let filter = filter.clone();
         tokio::task::spawn_blocking(move || -> Result<Vec<RunSummary>, CanoError> {
@@ -493,98 +485,104 @@ impl CheckpointStore for RedbStore {
             let table = tx.open_table(CHECKPOINTS).map_err(redb_err)?;
             let mut results = Vec::new();
             let mut current_id: Option<String> = None;
-            let mut current_rows: Vec<CheckpointRow> = Vec::new();
+            let mut builder = RunSummaryBuilder::default();
 
             let flush = |id: String,
-                         rows: &mut Vec<CheckpointRow>,
+                         builder: &mut RunSummaryBuilder,
                          results: &mut Vec<RunSummary>,
                          filter: &RunFilter| {
-                if let Some(summary) = RunSummary::from_rows(id, rows)
+                if let Some(summary) = std::mem::take(builder).finish(id)
                     && filter.matches(&summary)
                 {
                     results.push(summary);
                 }
-                rows.clear();
             };
 
-            for entry in table.iter().map_err(redb_err)? {
+            let iter = match &filter.prefix {
+                Some(prefix) => table.range((prefix.as_str(), 0u64)..).map_err(redb_err)?,
+                None => table.iter().map_err(redb_err)?,
+            };
+            for entry in iter {
                 let (key, value) = entry.map_err(redb_err)?;
                 let (wf_id, sequence) = key.value();
                 if let Some(prefix) = &filter.prefix
                     && !wf_id.starts_with(prefix)
                 {
-                    continue;
+                    break;
                 }
-                let bytes = value.value();
-                let row = if codec::is_tagged(bytes) {
-                    codec::decode(wf_id, sequence, bytes)?
-                } else {
-                    match postcard::take_from_bytes::<StoredRow>(bytes) {
-                        Ok((payload, [])) => stored_to_row(
-                            sequence,
-                            payload.state,
-                            payload.task_id,
-                            payload.output_blob,
-                            payload.kind,
-                            payload.workflow_version,
-                        ),
-                        _ => match postcard::take_from_bytes::<StoredRowV0>(bytes) {
-                            Ok((legacy, [])) => stored_to_row(
-                                sequence,
-                                legacy.state,
-                                legacy.task_id,
-                                legacy.output_blob,
-                                legacy.kind,
-                                0,
-                            ),
-                            _ => {
-                                return Err(CanoError::CheckpointStore(format!(
-                                    "decode checkpoint row at workflow_id={wf_id:?} sequence={sequence}"
-                                )));
-                            }
-                        },
-                    }
-                };
                 if current_id.as_deref() != Some(wf_id) {
                     if let Some(prev_id) = current_id.take() {
-                        flush(prev_id, &mut current_rows, &mut results, &filter);
+                        flush(prev_id, &mut builder, &mut results, &filter);
                         if filter.limit.is_some_and(|l| results.len() >= l) {
                             break;
                         }
                     }
                     current_id = Some(wf_id.to_string());
                 }
-                current_rows.push(row);
+                let row = decode_redb_row(wf_id, sequence, value.value())?;
+                builder.push(&row);
             }
             if let Some(prev_id) = current_id
                 && filter.limit.is_none_or(|l| results.len() < l)
             {
-                flush(prev_id, &mut current_rows, &mut results, &filter);
-            }
-            if let Some(limit) = filter.limit {
-                results.truncate(limit);
+                flush(prev_id, &mut builder, &mut results, &filter);
             }
             Ok(results)
         })
         .await
-        .map_err(|e| CanoError::CheckpointStore(format!("checkpoint list_runs task panicked: {e}")))?
+        .map_err(|e| {
+            CanoError::CheckpointStore(format!("checkpoint list_runs task panicked: {e}"))
+        })?
     }
 
     async fn prune_older_than(&self, cutoff_ms: u64) -> Result<u64, CanoError> {
-        let summaries = self
-            .list_runs(&RunFilter::new().with_older_than_ms(cutoff_ms))
-            .await?;
-        if summaries.is_empty() {
-            return Ok(0);
-        }
-        let ids: Vec<String> = summaries.into_iter().map(|s| s.workflow_id).collect();
+        let (_cancel, cancelled) = CallerCancelled::new();
         let db = Arc::clone(&self.db);
         tokio::task::spawn_blocking(move || -> Result<u64, CanoError> {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(redb_err("checkpoint prune cancelled"));
+            }
             let tx = db.begin_write().map_err(redb_err)?;
+            if cancelled.load(Ordering::Acquire) {
+                return Err(redb_err("checkpoint prune cancelled"));
+            }
+            let mut doomed = Vec::new();
+            {
+                let table = tx.open_table(CHECKPOINTS).map_err(redb_err)?;
+                let mut current_id: Option<String> = None;
+                let mut builder = RunSummaryBuilder::default();
+                let flush =
+                    |id: String, builder: &mut RunSummaryBuilder, doomed: &mut Vec<String>| {
+                        if let Some(summary) = std::mem::take(builder).finish(id)
+                            && summary.updated_at_ms > 0
+                            && summary.updated_at_ms < cutoff_ms
+                        {
+                            doomed.push(summary.workflow_id);
+                        }
+                    };
+                for entry in table.iter().map_err(redb_err)? {
+                    let (key, value) = entry.map_err(redb_err)?;
+                    let (wf_id, sequence) = key.value();
+                    if current_id.as_deref() != Some(wf_id) {
+                        if let Some(prev_id) = current_id.take() {
+                            flush(prev_id, &mut builder, &mut doomed);
+                        }
+                        current_id = Some(wf_id.to_string());
+                    }
+                    let row = decode_redb_row(wf_id, sequence, value.value())?;
+                    builder.push(&row);
+                }
+                if let Some(prev_id) = current_id {
+                    flush(prev_id, &mut builder, &mut doomed);
+                }
+            }
+            if doomed.is_empty() {
+                return Ok(0);
+            }
             let mut pruned = 0u64;
             {
                 let mut table = tx.open_table(CHECKPOINTS).map_err(redb_err)?;
-                for wf_id in &ids {
+                for wf_id in &doomed {
                     let mut removed = false;
                     table
                         .retain_in(workflow_range(wf_id), |_, _| {
@@ -596,6 +594,9 @@ impl CheckpointStore for RedbStore {
                         pruned += 1;
                     }
                 }
+            }
+            if cancelled.load(Ordering::Acquire) {
+                return Err(redb_err("checkpoint prune cancelled"));
             }
             tx.commit().map_err(redb_err)?;
             Ok(pruned)
@@ -1675,5 +1676,36 @@ mod tests {
             assert_eq!(rec.version, keep_ver);
             assert_eq!(rec.value, b"keep");
         }
+    }
+
+    #[tokio::test]
+    async fn list_runs_limit_zero_and_prune_skips_zero_timestamp() {
+        let dir = tempdir().unwrap();
+        let store = RedbStore::new(dir.path().join("ckpt.redb")).unwrap();
+        store
+            .append(
+                "untagged-ts",
+                CheckpointRow::new(0, "Start", "t").with_created_at_ms(0),
+            )
+            .await
+            .unwrap();
+        store
+            .append(
+                "old-ts",
+                CheckpointRow::new(0, "Start", "t").with_created_at_ms(1_000),
+            )
+            .await
+            .unwrap();
+
+        let zero_limit = store
+            .list_runs(&crate::checkpoint::RunFilter::new().with_limit(0))
+            .await
+            .unwrap();
+        assert!(zero_limit.is_empty());
+
+        let pruned = store.prune_older_than(5_000).await.unwrap();
+        assert_eq!(pruned, 1, "created_at_ms == 0 must not be pruned");
+        assert!(!store.load_run("untagged-ts").await.unwrap().is_empty());
+        assert!(store.load_run("old-ts").await.unwrap().is_empty());
     }
 }

@@ -12,8 +12,8 @@
 //! The long task below is usually mid-run when the signal arrives; the drain
 //! phase lets it print its completion line before "Shutdown complete!".
 //!
-//! On Unix the example sends itself SIGINT after 15 seconds so it terminates on
-//! its own; elsewhere press Ctrl-C.
+//! A background timer triggers shutdown automatically after ~2 seconds on every
+//! platform so the example terminates on its own (you can also press Ctrl-C earlier).
 //!
 //! Run with:
 //! ```bash
@@ -104,7 +104,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let board = Blackboard::new();
 
     let long_flow = Workflow::new(Resources::new().insert(board.clone()))
-        .register(MyState::Start, LongProcessingTask::new(5))
+        .register(MyState::Start, LongProcessingTask::new(2))
         .register(MyState::Processing, ProcessingTask)
         .add_exit_state(MyState::End);
 
@@ -113,51 +113,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .add_exit_state(MyState::End);
 
     println!("Scheduling workflows:");
-    println!("  Long task: Every 10 seconds (takes 5s to complete + 1s processing)");
-    println!("  Quick task: Every 2 seconds (instant completion)\n");
+    println!("  Long task: Every 5 seconds (takes 2s to complete + 1s processing)");
+    println!("  Quick task: Every 1 second (instant completion)\n");
 
     let running = Scheduler::new()
         .every(
             "long_task",
             long_flow,
             MyState::Start,
-            Duration::from_secs(10),
+            Duration::from_secs(5),
         )
         .every(
             "quick_task",
             quick_flow,
             MyState::Start,
-            Duration::from_secs(2),
+            Duration::from_secs(1),
         )
-        .with_drain_timeout(Duration::from_secs(20))
+        .with_drain_timeout(Duration::from_secs(10))
         .start()
         .await?;
     println!("Scheduler started");
-    println!("Press Ctrl+C to trigger graceful shutdown\n");
+    println!("Press Ctrl+C to trigger graceful shutdown (or wait ~1.2s for auto-shutdown)\n");
 
-    // DEMO: interrupt ourselves after 15 seconds so the example terminates on its own.
-    let pid = std::process::id();
-    tokio::spawn(async move {
-        println!("Demo will automatically trigger Ctrl+C in 15 seconds...");
-        sleep(Duration::from_secs(15)).await;
-        println!("\nDemo time limit reached - sending SIGINT...");
+    let demo_timer = async {
+        sleep(Duration::from_millis(1200)).await;
+        println!("\nDemo timer reached - initiating graceful shutdown...");
+    };
 
-        #[cfg(unix)]
-        let _ = std::process::Command::new("kill")
-            .arg("-s")
-            .arg("INT")
-            .arg(pid.to_string())
-            .output();
-
-        #[cfg(not(unix))]
-        println!(
-            "Automatic SIGINT not supported on this platform, please press Ctrl+C manually \
-             (or terminate pid {pid})"
-        );
-    });
-
-    cano::scheduler::shutdown_signal().await?;
-    println!("\n\nShutdown signal received - draining in-flight workflows...");
+    tokio::select! {
+        res = cano::scheduler::shutdown_signal() => {
+            res?;
+            println!("\n\nShutdown signal received - draining in-flight workflows...");
+        }
+        _ = demo_timer => {
+            println!("Draining in-flight workflows...");
+        }
+    }
     running.stop().await?;
 
     println!("\nShutdown complete!");

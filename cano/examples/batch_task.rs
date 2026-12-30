@@ -2,62 +2,52 @@
 //!
 //! Run with: `cargo run --example batch_task`
 //!
-//! Demonstrates three progressively-richer [`BatchTask`] shapes, all in one workflow:
+//! Demonstrates [`BatchTask`] paired with a plain [`Task`] aggregator:
 //!
-//! 1. **`ParseUrls`** — parse and validate URL strings in parallel; fail fast on
-//!    unrecognised schemes while tolerating other parse errors.
-//! 2. **`FetchUrls`** — "fetch" each valid URL concurrently (simulated with a
-//!    50 ms sleep); `item_retry()` retries each item up to twice so transient
-//!    failures don't abort the whole batch.
-//! 3. **`Summarise`** — aggregate fetch results; at least 50% must succeed,
-//!    otherwise the whole task fails.
+//! 1. **`ParseUrls`** — validate URL strings concurrently. Unsupported schemes (`ftp://`)
+//!    return `CanoError::permanent(...)` so retry policies skip them immediately.
+//! 2. **`FetchUrls`** — fetch each valid URL concurrently with `item_retry()`. One URL fails
+//!    on its first attempt to show per-item retry recovering without aborting the batch.
+//! 3. **`Summarise`** — a plain `#[task]` that aggregates results and enforces a 50%
+//!    minimum success threshold.
 //!
 //! Workflow shape:
 //!
 //! ```text
 //!   ParseUrls ──► FetchUrls ──► Summarise ──► Done
 //! ```
-//!
-//! Key BatchTask concepts shown:
-//! - `concurrency()` to bound parallel `process_item` calls
-//! - `item_retry()` for per-item transient-failure recovery
-//! - Partial-failure tolerance in `finish`
-//! - Passing data between states via [`Blackboard`]
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use cano::prelude::*;
 
-// ---------------------------------------------------------------------------
-// State enum
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Step {
-    /// Fan-out: validate the input URL list.
     ParseUrls,
-    /// Fan-out: fetch each valid URL concurrently.
     FetchUrls,
-    /// Fan-out: aggregate fetch results and decide final status.
     Summarise,
-    /// Terminal exit state.
     Done,
 }
 
-// ---------------------------------------------------------------------------
-// Task 1: ParseUrls — validate URL strings
-// ---------------------------------------------------------------------------
+#[derive(Clone, Default)]
+struct FlakyTracker {
+    flaky_attempts: Arc<AtomicU32>,
+}
 
-/// Validate URL strings in parallel. Unsupported schemes (`ftp://`, etc.) are
-/// fatal — the task returns `Err` immediately. Malformed URLs that might be
-/// valid under a looser definition are tolerated: they produce an `Err` slot in
-/// `outputs` that `finish` counts and either accepts or rejects.
+/// Validate URL strings in parallel. Invalid URLs produce an `Err` slot in `outputs`
+/// that `finish` skips rather than aborting the whole batch.
 struct ParseUrls;
 
 #[task::batch(state = Step)]
 impl ParseUrls {
     fn concurrency(&self) -> usize {
         4
+    }
+
+    fn item_retry(&self) -> RetryMode {
+        RetryMode::fixed(2, Duration::from_millis(5))
     }
 
     async fn load(&self, res: &Resources) -> Result<Vec<String>, CanoError> {
@@ -68,20 +58,18 @@ impl ParseUrls {
     }
 
     async fn process_item(&self, item: &String) -> Result<String, CanoError> {
-        // Reject unsupported schemes immediately (these become batch-level errors
-        // when finish receives an Err slot and decides the policy).
         if item.starts_with("ftp://") {
-            return Err(CanoError::task_execution(format!(
+            // Permanent errors skip `item_retry()` immediately.
+            return Err(CanoError::permanent(CanoError::task_execution(format!(
                 "unsupported scheme in {item}"
-            )));
+            ))));
         }
-        // Simulate very light parsing work.
         if item.starts_with("http://") || item.starts_with("https://") {
             Ok(item.clone())
         } else {
-            Err(CanoError::task_execution(format!(
+            Err(CanoError::permanent(CanoError::task_execution(format!(
                 "cannot parse URL: {item}"
-            )))
+            ))))
         }
     }
 
@@ -90,26 +78,36 @@ impl ParseUrls {
         res: &Resources,
         outputs: Vec<Result<String, CanoError>>,
     ) -> Result<Step, CanoError> {
-        let valid: Vec<String> = outputs.into_iter().filter_map(|r| r.ok()).collect();
-        println!("parse urls : {} valid URLs after validation", valid.len());
+        let mut valid = Vec::new();
+        let mut rejected = 0usize;
+        for out in outputs {
+            match out {
+                Ok(url) => valid.push(url),
+                Err(e) => {
+                    rejected += 1;
+                    println!("parse urls : skipped ({e})");
+                }
+            }
+        }
+        println!(
+            "parse urls : {}/{} valid",
+            valid.len(),
+            valid.len() + rejected
+        );
 
         if valid.is_empty() {
             return Err(CanoError::task_execution("no valid URLs to fetch"));
         }
 
-        let board = res.get::<Blackboard>()?;
-        board.put("valid_urls", valid);
+        res.get::<Blackboard>()?.put("valid_urls", valid);
         Ok(Step::FetchUrls)
     }
 }
 
-// ---------------------------------------------------------------------------
-// Task 2: FetchUrls — fetch each URL concurrently with per-item retry
-// ---------------------------------------------------------------------------
-
-/// Simulate fetching each URL. Up to 3 concurrent fetches; each item retries
-/// twice on failure so transient network blips don't abort the whole batch.
-struct FetchUrls;
+/// Fetch each valid URL concurrently. `page2` fails once to prove `item_retry()` works.
+struct FetchUrls {
+    tracker: FlakyTracker,
+}
 
 #[task::batch(state = Step)]
 impl FetchUrls {
@@ -122,19 +120,25 @@ impl FetchUrls {
     }
 
     async fn load(&self, res: &Resources) -> Result<Vec<String>, CanoError> {
-        let board = res.get::<Blackboard>()?;
-        let urls: Vec<String> = board.get("valid_urls")?;
+        let urls: Vec<String> = res.get::<Blackboard>()?.get("valid_urls")?;
         println!(
-            "fetch urls : fetching {} URLs (concurrency=3, retry=2)",
+            "fetch urls : fetching {} URLs (concurrency=3, item_retry=2)",
             urls.len()
         );
         Ok(urls)
     }
 
     async fn process_item(&self, item: &String) -> Result<(String, usize), CanoError> {
-        // Simulate a fetch: 50ms latency + a byte count.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let bytes = item.len() * 100; // placeholder "response size"
+        if item.ends_with("/page2") {
+            let attempt = self.tracker.flaky_attempts.fetch_add(1, Ordering::SeqCst) + 1;
+            if attempt == 1 {
+                println!("fetch urls : transient error on {item} (attempt {attempt}) — will retry");
+                return Err(CanoError::task_execution("503 service unavailable"));
+            }
+            println!("fetch urls : recovered {item} on attempt {attempt}");
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let bytes = item.len() * 100;
         println!("fetch urls : fetched {item} → {bytes} bytes");
         Ok((item.clone(), bytes))
     }
@@ -144,45 +148,24 @@ impl FetchUrls {
         res: &Resources,
         outputs: Vec<Result<(String, usize), CanoError>>,
     ) -> Result<Step, CanoError> {
-        let results: Vec<(String, usize)> = outputs.into_iter().filter_map(|r| r.ok()).collect();
+        let results: Vec<(String, usize)> = outputs.into_iter().filter_map(Result::ok).collect();
         println!("fetch urls : {} URLs fetched successfully", results.len());
-
-        let board = res.get::<Blackboard>()?;
-        board.put("fetch_results", results);
+        res.get::<Blackboard>()?.put("fetch_results", results);
         Ok(Step::Summarise)
     }
 }
 
-// ---------------------------------------------------------------------------
-// Task 3: Summarise — aggregate and decide final state
-// ---------------------------------------------------------------------------
-
-/// Aggregate all fetch results. The policy here: at least 50 % of the original
-/// URLs must have been fetched successfully or the task fails.
+/// Plain task that aggregates fetch results and enforces the 50% threshold.
 struct Summarise {
     url_count: usize,
 }
 
-#[task::batch(state = Step)]
+#[task(state = Step)]
 impl Summarise {
-    async fn load(&self, res: &Resources) -> Result<Vec<(String, usize)>, CanoError> {
-        let board = res.get::<Blackboard>()?;
-        let results: Vec<(String, usize)> = board.get("fetch_results")?;
-        Ok(results)
-    }
-
-    async fn process_item(&self, item: &(String, usize)) -> Result<usize, CanoError> {
-        // Each item just extracts its byte count; the "processing" is trivial here.
-        Ok(item.1)
-    }
-
-    async fn finish(
-        &self,
-        _res: &Resources,
-        outputs: Vec<Result<usize, CanoError>>,
-    ) -> Result<Step, CanoError> {
-        let total_bytes: usize = outputs.iter().filter_map(|r| r.as_ref().ok()).sum();
-        let success_count = outputs.iter().filter(|r| r.is_ok()).count();
+    async fn run(&self, res: &Resources) -> Result<Step, CanoError> {
+        let results: Vec<(String, usize)> = res.get::<Blackboard>()?.get("fetch_results")?;
+        let success_count = results.len();
+        let total_bytes: usize = results.iter().map(|(_, b)| b).sum();
         let pct = (success_count * 100)
             .checked_div(self.url_count)
             .unwrap_or(0);
@@ -190,30 +173,24 @@ impl Summarise {
             "summarise  : {success_count}/{} succeeded ({pct}%), {total_bytes} bytes total",
             self.url_count
         );
-
         if pct < 50 {
             return Err(CanoError::task_execution(format!(
                 "only {pct}% of URLs succeeded — below the 50% threshold"
             )));
         }
-
         Ok(Step::Done)
     }
 }
-
-// ---------------------------------------------------------------------------
-// Entry point
-// ---------------------------------------------------------------------------
 
 #[tokio::main]
 async fn main() -> CanoResult<()> {
     let input_urls = vec![
         "https://example.com/page1".to_string(),
-        "https://example.com/page2".to_string(),
+        "https://example.com/page2".to_string(), // fails once, succeeds on retry
         "https://example.com/page3".to_string(),
         "http://legacy.example.com/api".to_string(),
-        "ftp://old-server.example.com/data".to_string(), // will fail parsing
-        "not-a-url".to_string(),                         // will fail parsing
+        "ftp://old-server.example.com/data".to_string(), // permanent rejection
+        "not-a-url".to_string(),                         // permanent rejection
     ];
 
     println!("=== batch_task example ===");
@@ -222,17 +199,24 @@ async fn main() -> CanoResult<()> {
     let board = Blackboard::new();
     board.put("input_urls", input_urls.clone());
 
+    let tracker = FlakyTracker::default();
     let resources = Resources::new().insert(board);
 
     let url_count = input_urls.len();
     let workflow = Workflow::new(resources)
         .register(Step::ParseUrls, ParseUrls)
-        .register(Step::FetchUrls, FetchUrls)
+        .register(
+            Step::FetchUrls,
+            FetchUrls {
+                tracker: tracker.clone(),
+            },
+        )
         .register(Step::Summarise, Summarise { url_count })
         .add_exit_state(Step::Done);
 
     let result = workflow.orchestrate(Step::ParseUrls).await?;
     assert_eq!(result, Step::Done);
+    assert_eq!(tracker.flaky_attempts.load(Ordering::SeqCst), 2);
     println!("\ncompleted at {result:?}");
 
     Ok(())

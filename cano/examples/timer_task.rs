@@ -2,50 +2,45 @@
 //!
 //! Run with: `cargo run --example timer_task`
 //!
-//! Demonstrates [`TimerTask`] as a "pause, then continue" processing unit. The `CoolDown`
-//! timer sleeps for a fixed [`Duration`] (the engine schedules a *single* `tokio::time::sleep`,
-//! not a polling loop), then transitions to the processing step.
+//! Demonstrates [`TimerTask`] with both a relative delay (`TimerOutcome::Duration`) and a
+//! durable wall-clock deadline (`TimerOutcome::UntilUnixMillis`) backed by [`RedbStore`].
+//!
+//! When a checkpoint store is attached and `wait()` returns a wall-clock deadline
+//! (`TimerOutcome::UntilUnixMillis` or `TimerOutcome::until_utc`), the engine writes a
+//! `RowKind::TimerDeadline` row. If the process crashes while waiting or inside `after_wait`,
+//! [`Workflow::resume_from`] reuses the persisted deadline instead of restarting the wait.
 //!
 //! Workflow shape:
 //!
 //! ```text
-//!   CoolDown ──(sleep 50ms)──► Process ──► Done
+//!   CoolDown ──(duration 40ms)──► ScheduledWait ──(wall-clock 120ms)──► Process ──► Done
 //! ```
-//!
-//! Contrast with [`PollTask`](cano::PollTask): a poll task re-evaluates a condition on every
-//! wake-up, whereas a timer wakes exactly once. Reach for a `TimerTask` when you just need a
-//! deliberate delay — a cool-down between phases, a debounce, or resuming after a known delay via
-//! a monotonic [`Instant`](std::time::Instant) and [`TimerOutcome::Until`].
-//!
-//! To cap the wait, `config()` can return `TaskConfig::new().with_attempt_timeout(dur)`; the
-//! engine enforces it and produces `CanoError::Timeout` if the timer hasn't fired in time.
-//!
-//! Note: a `TimerTask` is checkpointed like any single-task state, so a resumed run re-runs
-//! `wait()` and the delay restarts from scratch after a crash.
 
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use cano::RedbStore;
 use cano::prelude::*;
-
-// ---------------------------------------------------------------------------
-// State enum
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Step {
-    /// Timer state: pauses for a fixed cool-down before continuing.
     CoolDown,
-    /// Processing state: runs after the cool-down elapses.
+    ScheduledWait,
     Process,
-    /// Terminal exit state.
     Done,
 }
 
-// ---------------------------------------------------------------------------
-// Timer task — waits a fixed cool-down, then transitions
-// ---------------------------------------------------------------------------
+#[derive(Clone, Default)]
+struct CrashSwitch {
+    crash_after_wait: Arc<AtomicBool>,
+    wait_calls: Arc<AtomicU32>,
+}
 
-/// Waits a fixed duration before letting the workflow continue.
+#[resource]
+impl Resource for CrashSwitch {}
+
+/// Relative delay: sleeps once for `delay` (not persisted across crashes).
 struct CoolDown {
     delay: Duration,
 }
@@ -54,55 +49,115 @@ struct CoolDown {
 impl CoolDown {
     async fn wait(&self, _res: &Resources) -> Result<TimerOutcome, CanoError> {
         println!(
-            "cool down  : sleeping for {:?} (single scheduled wake-up)",
+            "cool down      : sleeping {:?} (TimerOutcome::Duration)",
             self.delay
         );
         Ok(TimerOutcome::Duration(self.delay))
     }
 
     async fn after_wait(&self, _res: &Resources) -> Result<Step, CanoError> {
-        // `wait` can also return `TimerOutcome::Until(instant)`; see the module docs.
-        println!("cool down  : elapsed — continuing");
+        println!("cool down      : elapsed");
+        Ok(Step::ScheduledWait)
+    }
+}
+
+/// Durable wall-clock wait: persists a `TimerDeadline` row so resume skips already-elapsed time.
+struct ScheduledWait {
+    delay: Duration,
+}
+
+#[task::timer(state = Step)]
+impl ScheduledWait {
+    async fn wait(&self, res: &Resources) -> Result<TimerOutcome, CanoError> {
+        let calls = res
+            .get::<CrashSwitch>()?
+            .wait_calls
+            .fetch_add(1, Ordering::SeqCst)
+            + 1;
+        let deadline_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .saturating_add(self.delay)
+            .as_millis() as u64;
+        println!("scheduled wait : wait() call #{calls} returning UntilUnixMillis({deadline_ms})");
+        Ok(TimerOutcome::UntilUnixMillis(deadline_ms))
+    }
+
+    async fn after_wait(&self, res: &Resources) -> Result<Step, CanoError> {
+        let switch = res.get::<CrashSwitch>()?;
+        if switch.crash_after_wait.swap(false, Ordering::SeqCst) {
+            println!("scheduled wait : simulated crash in after_wait() after deadline elapsed");
+            return Err(CanoError::task_execution("simulated crash after wait"));
+        }
+        println!("scheduled wait : deadline elapsed — continuing");
         Ok(Step::Process)
     }
 }
 
-// ---------------------------------------------------------------------------
-// Processing task — runs after the cool-down
-// ---------------------------------------------------------------------------
-
-/// Simple post-cool-down processor that transitions to the exit state.
 struct Process;
 
 #[task(state = Step)]
 impl Process {
     async fn run(&self) -> Result<Step, CanoError> {
-        println!("process    : handling work after the cool-down");
+        println!("process        : handling work after the timer fired");
         Ok(Step::Done)
     }
 }
 
-// ---------------------------------------------------------------------------
-// Entry point
-// ---------------------------------------------------------------------------
-
 #[tokio::main]
-async fn main() -> CanoResult<()> {
-    println!("=== timer_task example ===\n");
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let store = Arc::new(RedbStore::new(dir.path().join("timer.redb"))?);
+    let run_id = "timer-demo";
 
-    let workflow = Workflow::bare()
+    let switch = CrashSwitch::default();
+    switch.crash_after_wait.store(true, Ordering::SeqCst);
+
+    let workflow = Workflow::new(Resources::new().insert(switch.clone()))
         .register(
             Step::CoolDown,
             CoolDown {
-                delay: Duration::from_millis(50),
+                delay: Duration::from_millis(40),
+            },
+        )
+        .register(
+            Step::ScheduledWait,
+            ScheduledWait {
+                delay: Duration::from_millis(120),
             },
         )
         .register(Step::Process, Process)
-        .add_exit_state(Step::Done);
+        .add_exit_state(Step::Done)
+        .with_checkpoint_store(store.clone())
+        .with_workflow_id(run_id);
 
-    let result = workflow.orchestrate(Step::CoolDown).await?;
+    println!("=== timer_task example ===\n");
+
+    // Run 1: waits 40ms + 120ms, persists TimerDeadline, then crashes in after_wait.
+    let err = workflow.orchestrate(Step::CoolDown).await.unwrap_err();
+    println!("run 1 stopped  : {err}");
+
+    let rows = store.load_run(run_id).await?;
+    let has_deadline = rows.iter().any(|r| r.kind == RowKind::TimerDeadline);
+    println!(
+        "checkpoint log : {} row(s), has TimerDeadline={has_deadline}",
+        rows.len()
+    );
+    assert!(has_deadline);
+
+    // Run 2: resumes directly with the persisted deadline — wait() is NOT called again
+    // and the elapsed deadline fires immediately.
+    let t0 = Instant::now();
+    let result = workflow.resume_from(run_id).await?;
+    let resume_elapsed = t0.elapsed();
     assert_eq!(result, Step::Done);
-    println!("\ncompleted at {result:?}");
+    assert_eq!(switch.wait_calls.load(Ordering::SeqCst), 1);
+
+    println!(
+        "\nrun 2 completed at {result:?} in {resume_elapsed:?} (wait() called {} time total)",
+        switch.wait_calls.load(Ordering::SeqCst)
+    );
+    assert!(store.load_run(run_id).await?.is_empty());
 
     Ok(())
 }

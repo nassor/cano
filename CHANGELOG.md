@@ -5,7 +5,7 @@
 ### Added
 
 - `cano::testing` additions (`testing` feature): `FailingCheckpointStore` (fault injection wrapper
-  around any `CheckpointStore`), `StubTask`, `FailNTimesTask`, and
+  around any `CheckpointStore`, with `clear_faults`), `StubTask`, `FailNTimesTask`, and
   `RecordingObserver::to_mermaid` / `RecordingObserver::to_dot` trace exporters.
 - **Breaking:** `CheckpointRow` now includes `metadata: BTreeMap<String, String>`
   (with `with_metadata` / `with_metadata_map` builders; `store::codec` writes `ROW_TAG_V5`/`V6`
@@ -14,15 +14,16 @@
   `RunContext::metadata()` / `Resources::metadata()`. Added
   `Workflow::with_retain_completed_checkpoints(bool)` and optional
   `CheckpointStore::prune_older_than(cutoff_ms)` (implemented across `RedbStore`, `PostgresStore`,
-  `NatsStore`, and `InMemoryCheckpointStore`).
+  `NatsStore`, and `InMemoryCheckpointStore`, skipping legacy `created_at_ms == 0` rows).
 - Scheduler enhancements (`scheduler` feature): timezone-aware `cron_tz`, one-shot `once_at`,
   `Status::Paused` / `pause_flow` / `resume_flow`, `trigger_with(id, RunOptions)`, cluster-wide
   `cancel_flow_cluster`, and dynamic `add_every` / `add_cron` / `add_cron_tz` / `add_manual` /
-  `add_once_at` / `remove_flow` on `RunningScheduler`.
+  `add_once_at` / `remove_flow` / `set_backoff` on `RunningScheduler`.
 - `SubWorkflow` (`cano::workflow::SubWorkflow`, re-exported at root and prelude) for composing
   nested `Workflow` instances as standard tasks or split branches with propagated namespaced
   `workflow_id`, child `CancellationToken`, tightest remaining timeout budget, lifecycle-free
-  resource inheritance, and automatic resume when child checkpoints already exist.
+  resource inheritance, `with_base_lifecycle`, and automatic resume when child checkpoints already
+  exist.
 - Opt-in `CompensatableTask::compensate_config` (defaults to `TaskConfig::new()` with no retries,
   inheriting `config().attempt_timeout` when unset) and durable saga rollback resume via
   `RowKind::CompensationStarted` (index `7`) and `RowKind::Compensated` (index `8`), allowing
@@ -31,7 +32,9 @@
 - Durable wall-clock `TimerTask` recovery via `RowKind::TimerDeadline` (index `6`) and
   `TimerOutcome::UntilUnixMillis` (`until_utc` with `scheduler`), plus `SuspendTask::deadline`,
   `SuspendTask::on_timeout`, `CheckpointRow::suspended_until`, `CheckpointRow::deadline_ms`,
-  `RunSummary::suspend_deadline_ms`, `Workflow::resume_expired`, and `Workflow::sweep_expired`.
+  `RunSummary::suspend_deadline_ms`, `RowKind::SuspendExpired` (index `9`),
+  `Workflow::resume_with_options`, `Workflow::resume_expired`, `Workflow::resume_expired_with`,
+  and `Workflow::sweep_expired`.
 - `DurableBlackboard` (`cano::blackboard::DurableBlackboard`, re-exported at root and prelude) and
   `RowKind::StateSnapshot` (index `5`) for automatic JSON checkpointing and restore of run state
   across crashes and `SuspendTask` pauses.

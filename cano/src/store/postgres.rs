@@ -23,6 +23,7 @@
 //!     task_id          text        NOT NULL,
 //!     output_blob      bytea,
 //!     write_id         bytea,
+//!     metadata         bytea,
 //!     PRIMARY KEY (workflow_id, sequence)
 //! );
 //! ```
@@ -31,7 +32,8 @@
 //! `load_run` and `clear` each read one range of it.
 //! `created_at` is for operators and is not indexed. `kind` stores [`RowKind`] as
 //! `StateEntry = 0`, `CompensationCompletion = 1`, `StepCursor = 2`, `Suspended = 3`,
-//! `ResumeInput = 4`.
+//! `ResumeInput = 4`, `StateSnapshot = 5`, `TimerDeadline = 6`,
+//! `CompensationStarted = 7`, `Compensated = 8`, `SuspendExpired = 9`.
 //!
 //! By default the store creates the table on connect, under an advisory lock so that
 //! processes starting together do not race. Turn that off with
@@ -161,6 +163,26 @@ pub const DEFAULT_APPLICATION_NAME: &str = "cano";
 /// another.
 pub const DEFAULT_OPERATION_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Maximum epoch millisecond timestamp accepted by PostgreSQL `timestamptz` (294276 AD).
+const MAX_PG_EPOCH_MS: i64 = 9_214_560_000_000_000;
+
+/// Compute the exclusive upper bound for a `COLLATE "C"` prefix range scan
+/// (`workflow_id >= prefix AND workflow_id < next_bound`), or `None` when
+/// every scalar in `prefix` is `'\u{10FFFF}'`.
+fn next_prefix_bound(prefix: &str) -> Option<String> {
+    let mut chars: Vec<char> = prefix.chars().collect();
+    while let Some(last) = chars.pop() {
+        let mut next = last as u32 + 1;
+        if (0xD800..=0xDFFF).contains(&next) {
+            next = 0xE000;
+        }
+        if let Some(ch) = char::from_u32(next) {
+            chars.push(ch);
+            return Some(chars.into_iter().collect());
+        }
+    }
+    None
+}
 /// `0x63616e6f636b7074`, `"canockpt"`: serializes concurrent first connects in the migration.
 const MIGRATION_LOCK: i64 = 7161126307184210036;
 
@@ -262,7 +284,9 @@ impl PostgresStore {
             .map_err(|e| statement_failure("append", &e))?;
         let write_id_slice: &[u8] = write_id;
         let prior_sent = sent.swap(true, std::sync::atomic::Ordering::Relaxed);
-        let created_at_ms = i64::try_from(row.created_at_ms).unwrap_or(i64::MAX);
+        let created_at_ms = i64::try_from(row.created_at_ms)
+            .unwrap_or(MAX_PG_EPOCH_MS)
+            .min(MAX_PG_EPOCH_MS);
         let metadata_bytes: Option<Vec<u8>> = if row.metadata.is_empty() {
             None
         } else {
@@ -343,11 +367,42 @@ impl PostgresStore {
     }
 
     async fn list_runs_once(&self, filter: &RunFilter) -> Result<Vec<RunSummary>, Failure> {
+        if filter.limit == Some(0) || filter.status == Some(RunStatus::Completed) {
+            return Ok(Vec::new());
+        }
         let client = Checkout::get(&self.pool, "list_runs").await?;
-        let like_pattern = filter.prefix.as_deref().map(escape_like_prefix);
+        let older_than_ms: Option<i64> = filter.older_than_ms.map(|ms| {
+            i64::try_from(ms)
+                .unwrap_or(MAX_PG_EPOCH_MS)
+                .min(MAX_PG_EPOCH_MS)
+        });
+        let status_code: Option<i16> = filter.status.map(|s| match s {
+            RunStatus::InProgress => 0,
+            RunStatus::Suspended => 1,
+            RunStatus::ResumePending => 2,
+            RunStatus::Compensating => 3,
+            RunStatus::Completed => 4,
+        });
+        let limit_param: Option<i64> = filter.limit.map(|l| i64::try_from(l).unwrap_or(i64::MAX));
         let result = async {
-            let stmt = client.prepare_cached(&self.sql.list_runs).await?;
-            client.query(&stmt, &[&like_pattern]).await
+            match filter.prefix.as_deref() {
+                Some(prefix) => {
+                    let upper = next_prefix_bound(prefix);
+                    let stmt = client.prepare_cached(&self.sql.list_runs_prefix).await?;
+                    client
+                        .query(
+                            &stmt,
+                            &[&prefix, &upper, &older_than_ms, &status_code, &limit_param],
+                        )
+                        .await
+                }
+                None => {
+                    let stmt = client.prepare_cached(&self.sql.list_runs_all).await?;
+                    client
+                        .query(&stmt, &[&older_than_ms, &status_code, &limit_param])
+                        .await
+                }
+            }
         }
         .await
         .map_err(|e| statement_failure("list_runs", &e));
@@ -355,6 +410,9 @@ impl PostgresStore {
         let rows = result?;
         let mut out = Vec::new();
         for r in rows {
+            if filter.limit.is_some_and(|l| out.len() >= l) {
+                break;
+            }
             let workflow_id: String = r.try_get(0).map_err(|e| {
                 Failure::fatal(CanoError::checkpoint_store(format!(
                     "postgres list_runs: {e}"
@@ -413,7 +471,7 @@ impl PostgresStore {
             };
             let status = match last_kind {
                 RowKind::Suspended => RunStatus::Suspended,
-                RowKind::ResumeInput => RunStatus::ResumePending,
+                RowKind::ResumeInput | RowKind::SuspendExpired => RunStatus::ResumePending,
                 RowKind::CompensationStarted | RowKind::Compensated => RunStatus::Compensating,
                 _ => RunStatus::InProgress,
             };
@@ -431,25 +489,10 @@ impl PostgresStore {
             };
             if filter.matches(&summary) {
                 out.push(summary);
-                if filter.limit.is_some_and(|l| out.len() >= l) {
-                    break;
-                }
             }
         }
         Ok(out)
     }
-}
-
-fn escape_like_prefix(prefix: &str) -> String {
-    let mut out = String::with_capacity(prefix.len() + 1);
-    for ch in prefix.chars() {
-        if matches!(ch, '\\' | '%' | '_') {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out.push('%');
-    out
 }
 
 #[checkpoint_store]
@@ -518,7 +561,9 @@ impl CheckpointStore for PostgresStore {
 impl PostgresStore {
     async fn prune_once(&self, cutoff_ms: u64) -> Result<u64, Failure> {
         let client = Checkout::get(&self.pool, "prune_older_than").await?;
-        let cutoff = i64::try_from(cutoff_ms).unwrap_or(i64::MAX);
+        let cutoff = i64::try_from(cutoff_ms)
+            .unwrap_or(MAX_PG_EPOCH_MS)
+            .min(MAX_PG_EPOCH_MS);
         let result = async {
             let stmt = client.prepare_cached(&self.sql.prune_older_than).await?;
             client.query_one(&stmt, &[&cutoff]).await
@@ -1037,14 +1082,15 @@ CREATE SEQUENCE IF NOT EXISTS {sequence};"
     )
 }
 
-/// The four statements, rendered once for the configured table.
+/// The SQL statements, rendered once for the configured table.
 struct Statements {
     table: String,
     insert: String,
     select_run: String,
     select_row: String,
     delete: String,
-    list_runs: String,
+    list_runs_all: String,
+    list_runs_prefix: String,
     prune_older_than: String,
 }
 
@@ -1053,7 +1099,7 @@ impl Statements {
         Self {
             insert: format!(
                 "INSERT INTO {table} (workflow_id, sequence, state, task_id, kind, workflow_version, output_blob, write_id, created_at, metadata) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CASE WHEN $9::bigint > 0 THEN to_timestamp($9::bigint / 1000.0) ELSE now() END, $10) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, to_timestamp($9::bigint / 1000.0), $10) \
                  ON CONFLICT (workflow_id, sequence) DO NOTHING"
             ),
             select_run: format!(
@@ -1065,27 +1111,63 @@ impl Statements {
                  WHERE workflow_id = $1 AND sequence = $2"
             ),
             delete: format!("DELETE FROM {table} WHERE workflow_id = $1"),
-            list_runs: format!(
+            list_runs_all: format!(
                 "WITH agg AS ( \
                     SELECT workflow_id, COUNT(*)::bigint AS row_count, \
                            (EXTRACT(EPOCH FROM MIN(created_at)) * 1000)::bigint AS created_at_ms, \
                            (EXTRACT(EPOCH FROM MAX(created_at)) * 1000)::bigint AS updated_at_ms, \
                            MAX(sequence) AS last_seq \
                     FROM {table} \
-                    WHERE ($1::text IS NULL OR workflow_id LIKE $1 ESCAPE '\\') \
                     GROUP BY workflow_id \
+                    HAVING ($1::bigint IS NULL OR (EXTRACT(EPOCH FROM MAX(created_at)) * 1000)::bigint < $1::bigint) \
                  ) \
                  SELECT t.workflow_id, t.sequence, t.state, t.kind, t.workflow_version, \
-                        agg.row_count, agg.created_at_ms, agg.updated_at_ms, t.output_blob \
+                        agg.row_count, agg.created_at_ms, agg.updated_at_ms, \
+                        CASE WHEN t.kind = 3 THEN t.output_blob ELSE NULL END \
                  FROM agg JOIN {table} t \
                    ON t.workflow_id = agg.workflow_id AND t.sequence = agg.last_seq \
-                 ORDER BY t.workflow_id"
+                 WHERE ($2::smallint IS NULL OR ( \
+                     CASE \
+                         WHEN t.kind = 3 THEN 1 \
+                         WHEN t.kind IN (4, 9) THEN 2 \
+                         WHEN t.kind IN (7, 8) THEN 3 \
+                         ELSE 0 \
+                     END) = $2::smallint) \
+                 ORDER BY t.workflow_id \
+                 LIMIT $3::bigint"
+            ),
+            list_runs_prefix: format!(
+                "WITH agg AS ( \
+                    SELECT workflow_id, COUNT(*)::bigint AS row_count, \
+                           (EXTRACT(EPOCH FROM MIN(created_at)) * 1000)::bigint AS created_at_ms, \
+                           (EXTRACT(EPOCH FROM MAX(created_at)) * 1000)::bigint AS updated_at_ms, \
+                           MAX(sequence) AS last_seq \
+                    FROM {table} \
+                    WHERE workflow_id >= $1 AND ($2::text IS NULL OR workflow_id < $2) \
+                    GROUP BY workflow_id \
+                    HAVING ($3::bigint IS NULL OR (EXTRACT(EPOCH FROM MAX(created_at)) * 1000)::bigint < $3::bigint) \
+                 ) \
+                 SELECT t.workflow_id, t.sequence, t.state, t.kind, t.workflow_version, \
+                        agg.row_count, agg.created_at_ms, agg.updated_at_ms, \
+                        CASE WHEN t.kind = 3 THEN t.output_blob ELSE NULL END \
+                 FROM agg JOIN {table} t \
+                   ON t.workflow_id = agg.workflow_id AND t.sequence = agg.last_seq \
+                 WHERE ($4::smallint IS NULL OR ( \
+                     CASE \
+                         WHEN t.kind = 3 THEN 1 \
+                         WHEN t.kind IN (4, 9) THEN 2 \
+                         WHEN t.kind IN (7, 8) THEN 3 \
+                         ELSE 0 \
+                     END) = $4::smallint) \
+                 ORDER BY t.workflow_id \
+                 LIMIT $5::bigint"
             ),
             prune_older_than: format!(
                 "WITH doomed AS ( \
                     SELECT workflow_id FROM {table} \
                     GROUP BY workflow_id \
-                    HAVING (EXTRACT(EPOCH FROM MAX(created_at)) * 1000)::bigint < $1::bigint \
+                    HAVING (EXTRACT(EPOCH FROM MAX(created_at)) * 1000)::bigint > 0 \
+                       AND (EXTRACT(EPOCH FROM MAX(created_at)) * 1000)::bigint < $1::bigint \
                  ), deleted AS ( \
                     DELETE FROM {table} USING doomed \
                     WHERE {table}.workflow_id = doomed.workflow_id \
@@ -1235,6 +1317,7 @@ fn kind_to_db(kind: RowKind) -> i16 {
         RowKind::TimerDeadline => 6,
         RowKind::CompensationStarted => 7,
         RowKind::Compensated => 8,
+        RowKind::SuspendExpired => 9,
     }
 }
 
@@ -1249,6 +1332,7 @@ fn kind_from_db(kind: i16) -> Option<RowKind> {
         6 => RowKind::TimerDeadline,
         7 => RowKind::CompensationStarted,
         8 => RowKind::Compensated,
+        9 => RowKind::SuspendExpired,
         _ => return None,
     })
 }

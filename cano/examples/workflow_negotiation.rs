@@ -170,13 +170,11 @@ impl BuyerTask {
         let acceptable = Self::evaluate_offer(&state);
 
         if acceptable {
-            if state.current_offer <= state.buyer_budget {
-                println!(
-                    "Buyer: Great! This offer (${}) fits my budget (${})",
-                    state.current_offer, state.buyer_budget
-                );
-                println!("Buyer: I accept this deal!");
-            }
+            println!(
+                "Buyer: Great! This offer (${}) fits my budget (${})",
+                state.current_offer, state.buyer_budget
+            );
+            println!("Buyer: I accept this deal!");
         } else {
             let offer_ratio = state.current_offer as f64 / state.buyer_budget as f64;
 
@@ -231,10 +229,11 @@ async fn run_negotiation_workflow() -> Result<(), CanoError> {
 
     let board = Blackboard::new();
 
-    // Create a Workflow that handles the negotiation process
+    // Create a Workflow that handles the negotiation process, capped by max_transitions.
     let workflow = Workflow::new(Resources::new().insert(board.clone()))
         .register(NegotiationAction::StartSelling, SellerTask::new())
         .register(NegotiationAction::BuyerEvaluate, BuyerTask::new())
+        .with_max_transitions(32)
         .add_exit_states(vec![
             NegotiationAction::Deal,
             NegotiationAction::NoDeal,

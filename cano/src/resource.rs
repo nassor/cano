@@ -311,13 +311,25 @@ struct LifecycleEntry {
 /// Gives tasks read access to the active `workflow_id`, cooperative
 /// [`CancellationToken`], current 1-based retry attempt, and remaining wall-clock
 /// budget from [`Workflow::with_total_timeout`](crate::workflow::Workflow::with_total_timeout).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct RunContext {
     workflow_id: Option<Arc<str>>,
     token: Option<CancellationToken>,
-    attempt: Arc<AtomicU32>,
+    attempt: AtomicU32,
     deadline: Option<Instant>,
-    metadata: std::collections::BTreeMap<String, String>,
+    metadata: Arc<std::collections::BTreeMap<String, String>>,
+}
+
+impl Clone for RunContext {
+    fn clone(&self) -> Self {
+        Self {
+            workflow_id: self.workflow_id.clone(),
+            token: self.token.clone(),
+            attempt: AtomicU32::new(self.attempt.load(Ordering::Relaxed)),
+            deadline: self.deadline,
+            metadata: Arc::clone(&self.metadata),
+        }
+    }
 }
 
 impl RunContext {
@@ -325,13 +337,19 @@ impl RunContext {
         workflow_id: Option<Arc<str>>,
         token: Option<CancellationToken>,
         total_budget: Option<(Instant, Duration)>,
-        metadata: std::collections::BTreeMap<String, String>,
+        metadata: Arc<std::collections::BTreeMap<String, String>>,
     ) -> Self {
-        let deadline = total_budget.and_then(|(start, limit)| start.checked_add(limit));
+        let deadline = total_budget.map(|(start, limit)| {
+            start.checked_add(limit).unwrap_or_else(|| {
+                start
+                    .checked_add(Duration::from_secs(u32::MAX as u64))
+                    .unwrap_or(start)
+            })
+        });
         Self {
             workflow_id,
             token,
-            attempt: Arc::new(AtomicU32::new(1)),
+            attempt: AtomicU32::new(1),
             deadline,
             metadata,
         }
@@ -374,6 +392,11 @@ impl RunContext {
     /// Arbitrary metadata propagated from the workflow and [`RunOptions`](crate::RunOptions).
     #[inline]
     pub fn metadata(&self) -> &std::collections::BTreeMap<String, String> {
+        self.metadata.as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn metadata_arc(&self) -> &Arc<std::collections::BTreeMap<String, String>> {
         &self.metadata
     }
 
@@ -387,9 +410,9 @@ impl RunContext {
         Self {
             workflow_id: self.workflow_id.clone(),
             token: self.token.clone(),
-            attempt: Arc::new(AtomicU32::new(1)),
+            attempt: AtomicU32::new(1),
             deadline: self.deadline,
-            metadata: self.metadata.clone(),
+            metadata: Arc::clone(&self.metadata),
         }
     }
 }
@@ -461,7 +484,18 @@ impl Resources {
             Some(parent) => parent.by_name.clone(),
             None => self.inner.by_name.clone(),
         };
-        if self.parent.is_some() {
+        let mut lifecycle = Vec::with_capacity(
+            self.parent.as_ref().map_or(0, |p| p.lifecycle.len()) + self.inner.lifecycle.len(),
+        );
+        if let Some(parent) = &self.parent {
+            for entry in &parent.lifecycle {
+                lifecycle.push(LifecycleEntry {
+                    label: entry.label.clone(),
+                    resource: Arc::clone(&entry.resource),
+                    has_setup: false,
+                    has_teardown: false,
+                });
+            }
             by_type.extend(self.inner.by_type.iter().map(|(k, v)| (*k, Arc::clone(v))));
             by_name.extend(
                 self.inner
@@ -470,11 +504,19 @@ impl Resources {
                     .map(|(k, v)| (k.clone(), Arc::clone(v))),
             );
         }
+        for entry in &self.inner.lifecycle {
+            lifecycle.push(LifecycleEntry {
+                label: entry.label.clone(),
+                resource: Arc::clone(&entry.resource),
+                has_setup: false,
+                has_teardown: false,
+            });
+        }
         Self {
             inner: Arc::new(ResourcesInner {
                 by_type,
                 by_name,
-                lifecycle: Vec::new(),
+                lifecycle,
                 has_any_setup: false,
                 has_any_teardown: false,
             }),
@@ -843,25 +885,41 @@ impl Resources {
         }
     }
 
-    /// Call [`Resource::health`] on every resource, in insertion order. Each status is
-    /// labelled with the resource's name, or its type name when it was inserted unnamed.
+    /// Call [`Resource::health`] on every resource, in insertion order (base/parent
+    /// resources first, then overlay resources). Each status is labelled with the
+    /// resource's name, or its type name when it was inserted unnamed.
     ///
     /// Checks run sequentially, so a slow `health` implementation delays the rest.
     pub async fn check_all_health(&self) -> Vec<(Cow<'static, str>, HealthStatus)> {
-        let mut out = Vec::with_capacity(self.inner.lifecycle.len());
+        let parent_len = self.parent.as_ref().map_or(0, |p| p.lifecycle.len());
+        let mut out = Vec::with_capacity(parent_len + self.inner.lifecycle.len());
+        if let Some(parent) = &self.parent {
+            for entry in &parent.lifecycle {
+                out.push((entry.label.clone(), entry.resource.health().await));
+            }
+        }
         for entry in &self.inner.lifecycle {
             out.push((entry.label.clone(), entry.resource.health().await));
         }
         out
     }
 
-    /// Call [`Resource::health`] on every resource and fold the results into the single
-    /// worst status (`Healthy` < `Degraded` < `Unhealthy`).
+    /// Call [`Resource::health`] on every resource (including base/parent resources on
+    /// an overlay) and fold the results into the single worst status
+    /// (`Healthy` < `Degraded` < `Unhealthy`).
     ///
     /// Checks run sequentially in insertion order. Returns [`HealthStatus::Healthy`] when no
     /// resources are registered.
     pub async fn aggregate_health(&self) -> HealthStatus {
         let mut worst = HealthStatus::Healthy;
+        if let Some(parent) = &self.parent {
+            for entry in &parent.lifecycle {
+                let status = entry.resource.health().await;
+                if status.severity() > worst.severity() {
+                    worst = status;
+                }
+            }
+        }
         for entry in &self.inner.lifecycle {
             let status = entry.resource.health().await;
             if status.severity() > worst.severity() {
@@ -874,8 +932,11 @@ impl Resources {
 
 impl fmt::Debug for Resources {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list()
-            .entries(self.inner.lifecycle.iter().map(|entry| &entry.label))
+        let mut list = f.debug_list();
+        if let Some(parent) = &self.parent {
+            list.entries(parent.lifecycle.iter().map(|entry| &entry.label));
+        }
+        list.entries(self.inner.lifecycle.iter().map(|entry| &entry.label))
             .finish()
     }
 }
@@ -1374,6 +1435,35 @@ mod tests {
                 "teardown:manual",
                 "teardown:S1",
             ]
+        );
+    }
+
+    #[test]
+    fn run_context_with_metadata_clamps_duration_max_deadline() {
+        let ctx = RunContext::with_metadata(
+            None,
+            None,
+            Some((std::time::Instant::now(), Duration::MAX)),
+            Arc::new(std::collections::BTreeMap::new()),
+        );
+        assert!(ctx.remaining_budget().is_some());
+    }
+
+    #[tokio::test]
+    async fn aggregate_health_checks_parent_and_overlay() {
+        struct Unhealthy;
+        #[crate::resource]
+        impl Resource for Unhealthy {
+            async fn health(&self) -> HealthStatus {
+                HealthStatus::Unhealthy("db down".into())
+            }
+        }
+        let parent = Resources::new().insert(Unhealthy);
+        let overlay = Resources::overlay(&parent, Resources::new());
+        let report = overlay.aggregate_health().await;
+        assert!(
+            !matches!(report, HealthStatus::Healthy),
+            "overlay must surface parent unhealthy resource: {report:?}"
         );
     }
 }

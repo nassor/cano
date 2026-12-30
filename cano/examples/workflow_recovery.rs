@@ -104,11 +104,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .add_exit_state(Step::Done)
         .with_checkpoint_store(checkpoint_store.clone())
         .with_workflow_id(run_id)
+        .with_checkpoint_metadata("service", "billing")
         .with_observer(Arc::new(Watcher));
 
     println!("── run 1: orchestrate (Process will crash) ──");
     if let Err(e) = workflow.orchestrate(Step::Start).await {
         println!("  stopped: {e}");
+    }
+    if let Some(summary) = workflow.inspect_run(run_id).await? {
+        println!(
+            "inspect_run: status={:?}, last_state={}, rows={}",
+            summary.status, summary.last_state, summary.row_count
+        );
+    }
+    let rows = checkpoint_store.load_run(run_id).await?;
+    if let Some(first) = rows.first() {
+        println!("  checkpoint metadata: {:?}", first.metadata);
     }
     println!("checkpoint log after run 1 (the crash left it intact):");
     for row in checkpoint_store.load_run(run_id).await? {

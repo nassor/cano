@@ -3416,7 +3416,7 @@ mod metrics_tests {
             let workflow = Workflow::bare()
                 .register(St::Consume, NeverStops)
                 .add_exit_state(St::Done)
-                .with_total_timeout(std::time::Duration::from_nanos(1));
+                .with_total_timeout(std::time::Duration::from_millis(25));
             workflow.orchestrate(St::Consume).await
         });
         assert!(

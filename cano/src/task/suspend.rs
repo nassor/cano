@@ -114,8 +114,8 @@
 
 use crate::error::CanoError;
 use crate::resource::Resources;
-use crate::task::TaskConfig;
-use crate::task::retry::{ObserverCtx, run_with_retries_observed};
+use crate::task::retry::{ObserverCtx, run_single_attempt_observed, run_with_retries_observed};
+use crate::task::{RetryMode, TaskConfig};
 use futures_util::future::BoxFuture;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -295,8 +295,15 @@ where
     ) -> BoxFuture<'a, Result<TState, CanoError>> {
         Box::pin(async move {
             let input = self.decode::<TState>(input)?;
-            run_with_retries_observed(config, obs.as_ref(), || self.0.resume(res, input.clone()))
+            if matches!(config.retry_mode, RetryMode::None) {
+                run_single_attempt_observed(config, obs.as_ref(), || self.0.resume(res, input))
+                    .await
+            } else {
+                run_with_retries_observed(config, obs.as_ref(), || {
+                    self.0.resume(res, input.clone())
+                })
                 .await
+            }
         })
     }
 

@@ -282,13 +282,8 @@ async fn main() -> Result<(), CanoError> {
         setup_count: Arc::clone(&counter.setup_count),
     };
 
-    // Place the redb file in the OS temp dir so the example doesn't pollute
-    // the working directory. Teardown removes the file.
-    let db_path = std::env::temp_dir().join("cano_workflow_resources_example.redb");
-    // If a previous run was interrupted, start clean.
-    if db_path.exists() {
-        let _ = std::fs::remove_file(&db_path);
-    }
+    let dir = tempfile::tempdir().map_err(|e| CanoError::Generic(format!("tempdir: {e}")))?;
+    let db_path = dir.path().join("cano_workflow_resources_example.redb");
 
     let resources = Resources::new()
         .insert(board.clone())
@@ -319,7 +314,7 @@ async fn main() -> Result<(), CanoError> {
 
     println!();
     println!("Demonstrated:");
-    println!("  - Enum keys for compile-time resource safety");
+    println!("  - Type-keyed Resources for compile-time resource safety");
     println!("  - Custom Resource with setup/teardown lifecycle (CounterResource)");
     println!("  - Persistent ACID resource (RedbResource) with file lifecycle");
     println!("  - Plain config resource (WorkflowParams) with no-op lifecycle");

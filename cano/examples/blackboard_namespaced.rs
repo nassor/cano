@@ -155,6 +155,7 @@ struct LoadLarge;
 impl LoadLarge {
     async fn run(&self, res: &Resources) -> Result<Step, CanoError> {
         let board = res.get::<Blackboard>()?;
+        println!("\n-- Part 2: Blackboard::get_shared (Arc zero-copy sharing) --");
         let payload = LargePayload::new(1_000_000); // 1 MiB
         board.put("payload", payload);
         println!("  LoadLarge: stored 1 MiB payload");
@@ -219,7 +220,6 @@ async fn main() -> Result<(), CanoError> {
         .register(Step::SharedArc, SharedArc)
         .add_exit_state(Step::Done);
 
-    println!("\n-- Part 2: Blackboard::get_shared (Arc zero-copy sharing) --");
     let result = workflow.orchestrate(Step::WriteA).await?;
     println!("\ncompleted at {result:?}");
 

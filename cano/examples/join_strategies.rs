@@ -1,15 +1,14 @@
-//! # Join Strategies — Comparing Any, Quorum, and Percentage
+//! # Join Strategies — Comparing Any, PartialResults, Quorum, and Percentage
 //!
 //! Run with: `cargo run --example join_strategies`
 //!
-//! Demonstrates three [`JoinStrategy`] variants on the **same** set of four parallel
-//! tasks with staggered completion times, so the strategies visibly differ.
+//! Demonstrates four [`JoinStrategy`] variants on the **same** set of four parallel
+//! tasks with staggered completion times, so the strategies visibly differ:
 //!
 //! **Early-exit strategies** abort remaining tasks as soon as the threshold is met:
 //!
-//! - [`JoinStrategy::Any`] — succeeds after the first completion, aborts the rest.
-//! - [`JoinStrategy::PartialResults(n)`] — succeeds after `n` completions (success or
-//!   failure), aborts the rest.
+//! - [`JoinStrategy::Any`] — succeeds after the first success, aborts the rest.
+//! - [`JoinStrategy::PartialResults(n)`] — succeeds after `n` successes, aborts the rest.
 //!
 //! **Wait-for-all strategies** collect every result and then check the threshold:
 //!
@@ -30,7 +29,7 @@
 //!
 //! ```text
 //! Any              → aborts at ~50 ms after A (1 success; B, C, D cancelled)
-//! PartialResults(2)→ aborts at ~150 ms after A+B (2 completions; C, D cancelled)
+//! PartialResults(2)→ aborts at ~150 ms after A+B (2 successes; C, D cancelled)
 //! Quorum(2)        → waits for all 4 (~500 ms), then confirms 4 >= 2
 //! Percentage(0.5)  → waits for all 4 (~500 ms), then confirms 4/4 >= 50 %
 //! ```
@@ -138,9 +137,9 @@ async fn main() -> CanoResult<()> {
     // Any: proceed after the very first success (worker A at ~50 ms); abort B, C, D.
     run_strategy("Any (early-exit after 1st success)", JoinStrategy::Any).await?;
 
-    // PartialResults(2): proceed after 2 completions (workers A+B at ~150 ms); abort C, D.
+    // PartialResults(2): proceed after 2 successes (workers A+B at ~150 ms); abort C, D.
     run_strategy(
-        "PartialResults(2) (early-exit after 2nd completion)",
+        "PartialResults(2) (early-exit after 2nd success)",
         JoinStrategy::PartialResults(2),
     )
     .await?;
@@ -160,6 +159,38 @@ async fn main() -> CanoResult<()> {
         JoinStrategy::Percentage(0.5),
     )
     .await?;
+
+    // ── Heterogeneous fan-out with SplitTasks ───────────────────────────────
+    #[derive(Clone)]
+    struct AuditTask;
+    #[task(state = Step)]
+    impl AuditTask {
+        async fn run(&self, res: &Resources) -> Result<Step, CanoError> {
+            res.get::<Blackboard>()?
+                .put("audit", "recorded".to_string());
+            println!("  [+] audit task done");
+            Ok(Step::Done)
+        }
+    }
+
+    println!("--- SplitTasks (heterogeneous branches) ---");
+    let board = Blackboard::new();
+    let split = SplitTasks::new()
+        .with(Worker::new("fast", 25))
+        .with(AuditTask);
+    let wf = Workflow::new(Resources::new().insert(board.clone()))
+        .register_split(
+            Step::Parallel,
+            split,
+            JoinConfig::new(JoinStrategy::All, Step::Done),
+        )
+        .add_exit_state(Step::Done);
+    let state = wf.orchestrate(Step::Parallel).await?;
+    println!(
+        "  => state={state:?}, fast={:?}, audit={:?}\n",
+        board.get::<String>("fast")?,
+        board.get::<String>("audit")?
+    );
 
     println!("=== Done ===");
     Ok(())

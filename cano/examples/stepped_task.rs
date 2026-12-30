@@ -3,71 +3,45 @@
 //! Run with: `cargo run --example stepped_task`
 //!
 //! Demonstrates [`SteppedTask`] cursor persistence with a [`RedbStore`] attached.
-//! A `Crunch` state processes items in discrete steps; each `StepOutcome::More` persists the cursor
-//! so a crash mid-loop can resume from the last saved position rather than restarting from
-//! the beginning.
+//! A `Crunch` state processes items in discrete steps; each `StepOutcome::More` persists
+//! the cursor as a [`RowKind::StepCursor`] row. On run 1 the task simulates a crash after
+//! item 4 of 8; [`Workflow::resume_from`] reloads the saved cursor and finishes items 5..=8
+//! without redoing the first half.
 //!
 //! Workflow shape:
 //!
 //! ```text
-//!   Crunch ──(step loop)──► Report ──► Done
+//!   Crunch ──(step loop, crash at 4/8)──► resume_from (5..=8) ──► Report ──► Done
 //! ```
-//!
-//! The example shows the most common `SteppedTask` shape:
-//! - A small `Progress` cursor struct tracks how many items have been processed.
-//! - Each `step` call processes one item, prints progress, and returns `StepOutcome::More(cursor)`
-//!   until all items are done, then `StepOutcome::Done(Stage::Report)`.
-//! - A plain `#[task]` at `Report` summarises the run and transitions to `Done`.
-//! - `RedbStore` attached so cursors are persisted to disk after each step.
-//!
-//! On a **successful** run the engine clears the checkpoint log. To see cursor resumption
-//! in action (crash mid-loop + restart), see `tests/stepped_resume_e2e.rs` and the
-//! `stepped_resume` binary.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use cano::RedbStore;
 use cano::prelude::*;
 use serde::{Deserialize, Serialize};
 
-// ---------------------------------------------------------------------------
-// State enum
-// ---------------------------------------------------------------------------
-
-/// Workflow states for this example.
-///
-/// Named `Stage` here; `Step` would also be fine since `cano::StepOutcome` no longer
-/// collides with a plain identifier `Step`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Stage {
-    /// Step-loop state: processes items one by one, advancing the cursor.
     Crunch,
-    /// Post-processing state: summarises the completed run.
     Report,
-    /// Terminal exit state.
     Done,
 }
 
-// ---------------------------------------------------------------------------
-// Cursor — tracks progress across steps
-// ---------------------------------------------------------------------------
-
-/// Serialisable position marker threaded through each `step` call.
-///
-/// The engine persists this struct as a `CheckpointRow` of `kind == RowKind::StepCursor`
-/// after every `StepOutcome::More`, so a crash mid-loop can resume from `processed` rather than
-/// from zero.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Progress {
     processed: u32,
     total: u32,
 }
 
-// ---------------------------------------------------------------------------
-// Crunch — the stepped task
-// ---------------------------------------------------------------------------
+#[derive(Clone, Default)]
+struct CrashSwitch {
+    crash_at_midpoint: Arc<AtomicBool>,
+}
 
-/// Processes `total` items one at a time, advancing `Progress` with each step.
+#[resource]
+impl Resource for CrashSwitch {}
+
 struct Cruncher {
     total: u32,
 }
@@ -76,7 +50,7 @@ struct Cruncher {
 impl Cruncher {
     async fn step(
         &self,
-        _res: &Resources,
+        res: &Resources,
         cursor: Option<Progress>,
     ) -> Result<StepOutcome<Progress, Stage>, CanoError> {
         let p = cursor.unwrap_or(Progress {
@@ -84,12 +58,22 @@ impl Cruncher {
             total: self.total,
         });
 
-        println!("crunch  : item {}/{} processed", p.processed + 1, p.total);
+        let switch = res.get::<CrashSwitch>()?;
+        if p.processed == p.total / 2 && switch.crash_at_midpoint.swap(false, Ordering::SeqCst) {
+            println!(
+                "crunch  : simulated crash before item {}/{} (cursor persisted at {})",
+                p.processed + 1,
+                p.total,
+                p.processed
+            );
+            return Err(CanoError::task_execution("simulated mid-loop crash"));
+        }
 
         let next = Progress {
             processed: p.processed + 1,
             total: p.total,
         };
+        println!("crunch  : item {}/{} processed", next.processed, next.total);
 
         if next.processed >= next.total {
             Ok(StepOutcome::Done(Stage::Report))
@@ -98,10 +82,6 @@ impl Cruncher {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Report — summary task
-// ---------------------------------------------------------------------------
 
 struct Reporter {
     total: u32,
@@ -118,47 +98,51 @@ impl Reporter {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Entry point
-// ---------------------------------------------------------------------------
-
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     const TOTAL: u32 = 8;
     let run_id = "stepped-demo";
 
-    // Create a temporary directory for the checkpoint database.
     let dir = tempfile::tempdir()?;
     let checkpoint_store = Arc::new(RedbStore::new(dir.path().join("stepped.redb"))?);
+    let switch = CrashSwitch::default();
+    switch.crash_at_midpoint.store(true, Ordering::SeqCst);
 
     println!("=== stepped_task example ({TOTAL} items) ===\n");
 
-    let workflow = Workflow::bare()
+    let workflow = Workflow::new(Resources::new().insert(switch))
         .register(Stage::Crunch, Cruncher { total: TOTAL })
         .register(Stage::Report, Reporter { total: TOTAL })
         .add_exit_state(Stage::Done)
         .with_checkpoint_store(checkpoint_store.clone())
         .with_workflow_id(run_id);
 
-    let result = workflow.orchestrate(Stage::Crunch).await?;
-    assert_eq!(result, Stage::Done);
+    // Run 1: processes items 1..=4, persists StepCursor(4), then crashes before item 5.
+    let err = workflow.orchestrate(Stage::Crunch).await.unwrap_err();
+    println!("run 1 stopped: {err}");
 
-    println!("\ncompleted at {result:?}");
-
-    // On a successful run the engine clears the checkpoint log.
     let rows = checkpoint_store.load_run(run_id).await?;
+    let cursor_rows = rows
+        .iter()
+        .filter(|r| r.kind == RowKind::StepCursor)
+        .count();
     println!(
-        "\ncheckpoint log after successful run: {} row(s) (cleared on success)",
+        "checkpoint log: {} row(s), {cursor_rows} StepCursor row(s)\n",
         rows.len()
     );
-    assert!(
-        rows.is_empty(),
-        "checkpoint log should be empty after a successful run"
+    assert!(cursor_rows > 0);
+
+    // Run 2: resume_from reloads the last StepCursor and finishes items 5..=8.
+    let result = workflow.resume_from(run_id).await?;
+    assert_eq!(result, Stage::Done);
+    println!("\ncompleted at {result:?}");
+
+    let rows = checkpoint_store.load_run(run_id).await?;
+    println!(
+        "checkpoint log after successful run: {} row(s) (cleared on success)",
+        rows.len()
     );
+    assert!(rows.is_empty());
 
-    println!("\nNote: to observe cursor persistence and mid-loop resumption,");
-    println!("run `cargo test --features testing --test stepped_resume_e2e`.");
-
-    // The temp directory (and the redb file) is cleaned up when `dir` drops here.
     Ok(())
 }
