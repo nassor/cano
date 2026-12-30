@@ -14,7 +14,7 @@ use std::sync::{Arc, OnceLock};
 use futures_util::FutureExt;
 use smallvec::SmallVec;
 
-use crate::checkpoint::{CheckpointRow, RowKind};
+use crate::checkpoint::CheckpointRow;
 use crate::error::CanoError;
 use crate::resource::{Resources, RunContext};
 use crate::saga::{
@@ -313,15 +313,15 @@ where
     sequence: &'a mut u64,
     board_version: &'a mut u64,
     metadata: Option<&'a std::collections::BTreeMap<String, String>>,
+    failed_row: &'a mut Option<CheckpointRow>,
 }
 
 /// Metadata for a checkpoint append that failed ambiguously (e.g. lost ACK / timeout),
 /// used by `wrap_and_drain` to reconcile the write frontier via `load_run`.
 struct FailedAppend {
-    kind: RowKind,
-    state: String,
-    task_id: String,
+    row: CheckpointRow,
     is_exit_entry: bool,
+    is_suspend_park: bool,
     is_comp_completion: bool,
 }
 
@@ -356,7 +356,9 @@ where
             if let Some((_, bytes)) = pending {
                 row = row.with_attached_snapshot(bytes);
             }
-            self.workflow
+            let row_copy = row.clone();
+            if let Err(err) = self
+                .workflow
                 .append_row(
                     self.workflow_id,
                     self.sequence,
@@ -364,7 +366,11 @@ where
                     "step cursor checkpoint",
                     self.metadata,
                 )
-                .await?;
+                .await
+            {
+                *self.failed_row = Some(row_copy);
+                return Err(err);
+            }
             if let Some(v) = new_ver {
                 *self.board_version = v;
             }
@@ -693,8 +699,7 @@ where
                 if let Some((_, bytes)) = pending_snap {
                     row = row.with_attached_snapshot(bytes);
                 }
-                let row_kind = row.kind;
-                let exit_row_copy = is_exit_now.then(|| row.clone());
+                let row_copy = row.clone();
                 if let Err(err) = self
                     .append_row(
                         wf_id,
@@ -706,10 +711,9 @@ where
                     .await
                 {
                     let failed = FailedAppend {
-                        kind: row_kind,
-                        state: label.to_string(),
-                        task_id: task_id.to_string(),
+                        row: row_copy,
                         is_exit_entry: is_exit_now && !use_resume_entry,
+                        is_suspend_park: false,
                         is_comp_completion: false,
                     };
                     return self
@@ -730,7 +734,7 @@ where
                     board_version = v;
                 }
                 if is_exit_now {
-                    last_exit_row = exit_row_copy;
+                    last_exit_row = Some(row_copy);
                 }
             }
 
@@ -804,6 +808,7 @@ where
             // `on_task_failure` / `on_workflow_timeout` observer fan-out
             // live in `Self::dispatch_with_budget`; each branch supplies
             // only the failure-name fan-out specific to its shape.
+            let mut failed_append_slot: Option<FailedAppend> = None;
             let step: Result<TState, CanoError> = match entry {
                 Entry::Single {
                     task, config, name, ..
@@ -935,6 +940,7 @@ where
                                 if let Some((_, bytes)) = pending_snap {
                                     row = row.with_attached_snapshot(bytes);
                                 }
+                                let row_copy = row.clone();
                                 if let Err(err) = self
                                     .append_row(
                                         wf_id,
@@ -951,10 +957,9 @@ where
                                         completion_sequence: None,
                                     });
                                     let failed = FailedAppend {
-                                        kind: RowKind::CompensationCompletion,
-                                        state: next_label,
-                                        task_id: name.to_string(),
+                                        row: row_copy,
                                         is_exit_entry: false,
+                                        is_suspend_park: false,
                                         is_comp_completion: true,
                                     };
                                     return self
@@ -993,6 +998,7 @@ where
                     let resume_cursor = state_label
                         .as_deref()
                         .and_then(|label| resume_cursors.remove(label));
+                    let mut failed_row = None;
                     let fut = self.execute_stepped_task(
                         &run_resources,
                         task.as_ref(),
@@ -1003,8 +1009,9 @@ where
                         &mut sequence,
                         &mut board_version,
                         resume_cursor,
+                        &mut failed_row,
                     );
-                    Self::dispatch_with_budget(
+                    let res = Self::dispatch_with_budget(
                         step_budget,
                         token,
                         state_label.as_deref(),
@@ -1014,7 +1021,16 @@ where
                             o.on_task_failure(name, err);
                         },
                     )
-                    .await
+                    .await;
+                    if let Some(row) = failed_row {
+                        failed_append_slot = Some(FailedAppend {
+                            row,
+                            is_exit_entry: false,
+                            is_suspend_park: false,
+                            is_comp_completion: false,
+                        });
+                    }
+                    res
                 }
                 Entry::Stream { task, config, name } => {
                     // A stream runs until cancelled/exhausted and must FLUSH the in-flight
@@ -1028,25 +1044,38 @@ where
                     let resume_cursor = state_label
                         .as_deref()
                         .and_then(|label| resume_cursors.remove(label));
-                    self.execute_stream_task(
-                        &run_resources,
-                        task.as_ref(),
-                        config,
-                        name,
-                        workflow_id.as_deref(),
-                        state_label.as_deref().unwrap_or_default(),
-                        &mut sequence,
-                        &mut board_version,
-                        resume_cursor,
-                        token,
-                        step_budget,
-                    )
-                    .await
+                    let mut failed_row = None;
+                    let res = self
+                        .execute_stream_task(
+                            &run_resources,
+                            task.as_ref(),
+                            config,
+                            name,
+                            workflow_id.as_deref(),
+                            state_label.as_deref().unwrap_or_default(),
+                            &mut sequence,
+                            &mut board_version,
+                            resume_cursor,
+                            token,
+                            step_budget,
+                            &mut failed_row,
+                        )
+                        .await;
+                    if let Some(row) = failed_row {
+                        failed_append_slot = Some(FailedAppend {
+                            row,
+                            is_exit_entry: false,
+                            is_suspend_park: false,
+                            is_comp_completion: false,
+                        });
+                    }
+                    res
                 }
                 Entry::Timer { task, config, name } => {
                     let resume_deadline = state_label
                         .as_deref()
                         .and_then(|label| resume_deadlines.remove(label));
+                    let mut failed_row = None;
                     let fut = self.execute_timer_task(
                         &run_resources,
                         task.as_ref(),
@@ -1057,8 +1086,9 @@ where
                         &mut sequence,
                         &mut board_version,
                         resume_deadline,
+                        &mut failed_row,
                     );
-                    Self::dispatch_with_budget(
+                    let res = Self::dispatch_with_budget(
                         step_budget,
                         token,
                         state_label.as_deref(),
@@ -1068,7 +1098,16 @@ where
                             o.on_task_failure(name, err);
                         },
                     )
-                    .await
+                    .await;
+                    if let Some(row) = failed_row {
+                        failed_append_slot = Some(FailedAppend {
+                            row,
+                            is_exit_entry: false,
+                            is_suspend_park: false,
+                            is_comp_completion: false,
+                        });
+                    }
+                    res
                 }
                 Entry::SubWorkflow { task, config, name } => {
                     let obs = ObserverCtx::from_parts(
@@ -1225,6 +1264,7 @@ where
                                                                             bytes,
                                                                         );
                                                                 }
+                                                                let row_copy = row.clone();
                                                                 let res = self
                                                                     .append_row(
                                                                         wf_id,
@@ -1238,6 +1278,15 @@ where
                                                                     && let Some(v) = new_board_ver
                                                                 {
                                                                     board_version = v;
+                                                                } else if res.is_err() {
+                                                                    failed_append_slot =
+                                                                        Some(FailedAppend {
+                                                                            row: row_copy,
+                                                                            is_exit_entry: false,
+                                                                            is_suspend_park: true,
+                                                                            is_comp_completion:
+                                                                                false,
+                                                                        });
                                                                 }
                                                                 res
                                                             }
@@ -1320,7 +1369,7 @@ where
                             e,
                             total_budget,
                             Some(sequence),
-                            None,
+                            failed_append_slot,
                         )
                         .await;
                 }
@@ -1499,9 +1548,9 @@ where
                 let at_expected = rows.iter().find(|r| r.sequence == expected_seq);
                 if let Some(fa) = failed_append.as_ref() {
                     if fa.is_exit_entry
+                        && max_seq == expected_seq
                         && let Some(r) = at_expected
-                        && r.kind == RowKind::StateEntry
-                        && r.state == fa.state
+                        && r.matches_head(&fa.row)
                     {
                         if !self.retain_completed_checkpoints {
                             self.clear_checkpoint_log_if_head(Some(wf_id), Some(r))
@@ -1509,10 +1558,15 @@ where
                         }
                         return Ok(current_state.clone());
                     }
+                    if fa.is_suspend_park
+                        && max_seq == expected_seq
+                        && let Some(r) = at_expected
+                        && r.matches_head(&fa.row)
+                    {
+                        return Ok(current_state.clone());
+                    }
                     if let Some(r) = at_expected {
-                        let matches_ours =
-                            r.kind == fa.kind && r.state == fa.state && r.task_id == fa.task_id;
-                        if !matches_ours {
+                        if !r.matches_head(&fa.row) {
                             let conflict = CanoError::checkpoint_conflict(wf_id, expected_seq);
                             return Err(CanoError::with_state_context(
                                 state_label,
@@ -1696,6 +1750,7 @@ where
         sequence: &'a mut u64,
         board_version: &'a mut u64,
         metadata: Option<&'a std::collections::BTreeMap<String, String>>,
+        failed_row: &'a mut Option<CheckpointRow>,
     ) -> Option<CheckpointSink<'a, TState>> {
         let workflow_id = workflow_id.filter(|_| self.checkpoint_store.is_some())?;
         Some(CheckpointSink {
@@ -1707,6 +1762,7 @@ where
             sequence,
             board_version,
             metadata,
+            failed_row,
         })
     }
 
@@ -1726,6 +1782,7 @@ where
         sequence: &mut u64,
         board_version: &mut u64,
         resume_cursor: Option<Vec<u8>>,
+        failed_row: &mut Option<CheckpointRow>,
     ) -> Result<TState, CanoError> {
         let obs = ObserverCtx::from_parts(&self.observers, task_name, resources.attempt_counter());
         notify_observers(&self.observers, |o| o.on_task_start(task_name));
@@ -1738,6 +1795,7 @@ where
             sequence,
             board_version,
             resources.metadata(),
+            failed_row,
         );
         let run = task.drive(
             resources,
@@ -1777,6 +1835,7 @@ where
         sequence: &mut u64,
         board_version: &mut u64,
         resume_deadline: Option<u64>,
+        failed_row: &mut Option<CheckpointRow>,
     ) -> Result<TState, CanoError> {
         let obs = ObserverCtx::from_parts(&self.observers, task_name, resources.attempt_counter());
         notify_observers(&self.observers, |o| o.on_task_start(task_name));
@@ -1832,14 +1891,20 @@ where
                         if let Some((_, bytes)) = pending_snap {
                             row = row.with_attached_snapshot(bytes);
                         }
-                        self.append_row(
-                            wf_id,
-                            sequence,
-                            row,
-                            "timer deadline",
-                            resources.metadata(),
-                        )
-                        .await?;
+                        let row_copy = row.clone();
+                        if let Err(err) = self
+                            .append_row(
+                                wf_id,
+                                sequence,
+                                row,
+                                "timer deadline",
+                                resources.metadata(),
+                            )
+                            .await
+                        {
+                            *failed_row = Some(row_copy);
+                            return Err(err);
+                        }
                         if let Some(v) = new_ver {
                             *board_version = v;
                         }
@@ -1939,6 +2004,7 @@ where
         resume_cursor: Option<Vec<u8>>,
         token: Option<&CancellationToken>,
         step_budget: Option<(std::time::Instant, std::time::Duration, crate::rt::Instant)>,
+        failed_row: &mut Option<CheckpointRow>,
     ) -> Result<TState, CanoError> {
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -2063,14 +2129,20 @@ where
                     if let Some((_, snap_bytes)) = pending_snap {
                         row = row.with_attached_snapshot(snap_bytes);
                     }
-                    self.append_row(
-                        wf_id,
-                        sequence,
-                        row,
-                        "stream cursor checkpoint",
-                        resources.metadata(),
-                    )
-                    .await?;
+                    let row_copy = row.clone();
+                    if let Err(err) = self
+                        .append_row(
+                            wf_id,
+                            sequence,
+                            row,
+                            "stream cursor checkpoint",
+                            resources.metadata(),
+                        )
+                        .await
+                    {
+                        *failed_row = Some(row_copy);
+                        return Err(err);
+                    }
                     if let Some(v) = new_ver {
                         *board_version = v;
                     }

@@ -503,12 +503,40 @@ where
                         {
                             #[cfg(feature = "tracing")]
                             tracing::warn!(workflow_id = %wf_id, task_id = %entry.task_id, error = %e, "failed to record Compensated marker");
-                            let is_conflict = e.is_checkpoint_conflict();
-                            errors.push(e);
-                            if is_conflict {
+                            if e.is_checkpoint_conflict() {
+                                errors.push(e);
                                 #[cfg(feature = "metrics")]
                                 crate::metrics::compensation_drain(false);
                                 return Err(CanoError::compensation_failed(errors));
+                            }
+                            let mut reconciled = false;
+                            if e.category() == "checkpoint_store"
+                                && let Some(store) = self.checkpoint_store.as_ref()
+                                && let Ok(mut rows) = store.load_run(wf_id).await
+                            {
+                                rows.sort_by_key(|r| r.sequence);
+                                if let Some(max_row) = rows.last() {
+                                    let max_seq = max_row.sequence;
+                                    let at_seq = rows.iter().find(|r| r.sequence == *seq);
+                                    if max_seq == *seq
+                                        && let Some(r) = at_seq
+                                        && r.matches_head(&row_copy)
+                                    {
+                                        if let Some(next) = max_seq.checked_add(1) {
+                                            *seq = next;
+                                        }
+                                        last_written_row = Some(row_copy);
+                                        reconciled = true;
+                                    } else if max_seq >= *seq {
+                                        errors.push(CanoError::checkpoint_conflict(wf_id, *seq));
+                                        #[cfg(feature = "metrics")]
+                                        crate::metrics::compensation_drain(false);
+                                        return Err(CanoError::compensation_failed(errors));
+                                    }
+                                }
+                            }
+                            if !reconciled {
+                                errors.push(e);
                             }
                         } else {
                             last_written_row = Some(row_copy);

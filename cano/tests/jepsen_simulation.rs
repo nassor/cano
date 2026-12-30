@@ -1148,7 +1148,18 @@ async fn jepsen_workflow_exhaustive_crash_at_every_append_boundary() {
             }
             let id = format!("crash-{crash_after}-{k}");
             let (wf1, _) = build_full_workflow(Arc::new(nem.node("n1")), &id, true);
-            let _ = wf1.orchestrate(FullState::Comp).await;
+            let wf1_res = wf1.orchestrate(FullState::Comp).await;
+            if crash_after
+                && baseline_rows
+                    .get(k)
+                    .is_some_and(|r| r.kind == RowKind::Suspended)
+            {
+                assert_eq!(
+                    wf1_res.unwrap(),
+                    FullState::Park,
+                    "Suspended timeout-after-commit at k={k} must reconcile to Ok(Park)"
+                );
+            }
 
             // Heal faults and resume (or restart fresh if a clean rollback cleared the log).
             nem.heal_all();
@@ -1755,4 +1766,216 @@ async fn jepsen_paused_zombie_worker_fenced_from_cleared_and_restarted_runs() {
             "{name}: Run #2 log must remain uncorrupted"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// 12. Timeout-after-commit reconciliation for Suspend, Compensated, and rival rows
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn jepsen_suspend_and_compensated_timeout_after_commit_reconciliation() {
+    // A. Timeout-after-commit on RowKind::Suspended returns Ok(Park) and runs 0 compensations.
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    enum SuspState {
+        Comp,
+        Park,
+        Done,
+    }
+
+    let susp_comps = Arc::new(AtomicUsize::new(0));
+    #[derive(Clone)]
+    struct CompBeforePark(Arc<AtomicUsize>);
+    #[cano::saga::task]
+    impl CompensatableTask<SuspState> for CompBeforePark {
+        type Output = u32;
+        fn name(&self) -> std::borrow::Cow<'static, str> {
+            std::borrow::Cow::Borrowed("comp_before_park")
+        }
+        async fn run(&self, _res: &Resources) -> Result<(SuspState, u32), CanoError> {
+            Ok((SuspState::Park, 7))
+        }
+        async fn compensate(&self, _res: &Resources, _out: u32) -> Result<(), CanoError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct ParkOnly;
+    #[task::suspend]
+    impl SuspendTask<SuspState> for ParkOnly {
+        type Input = ();
+        async fn suspend(&self, _res: &Resources) -> Result<(), CanoError> {
+            Ok(())
+        }
+        async fn resume(&self, _res: &Resources, _input: ()) -> Result<SuspState, CanoError> {
+            Ok(SuspState::Done)
+        }
+    }
+
+    let nem_susp = NemesisState::new(0x5059_0001);
+    {
+        let mut cfg = nem_susp.cfg.lock();
+        // 0 = StateEntry(Comp), 1 = CompensationCompletion(Park), 2 = StateEntry(Park), 3 = Suspended(Park)
+        cfg.crash_on_append = Some(3);
+        cfg.crash_after_commit = true;
+    }
+    let wf_susp = Workflow::bare()
+        .register(SuspState::Comp, CompBeforePark(Arc::clone(&susp_comps)))
+        .register(SuspState::Park, ParkOnly)
+        .add_exit_state(SuspState::Done)
+        .with_checkpoint_store(Arc::new(nem_susp.node("n1")))
+        .with_workflow_id("susp-tac");
+    assert_eq!(
+        wf_susp.orchestrate(SuspState::Comp).await.unwrap(),
+        SuspState::Park,
+        "Suspended timeout-after-commit must reconcile to Ok(Park)"
+    );
+    assert_eq!(
+        susp_comps.load(Ordering::SeqCst),
+        0,
+        "parked run must never compensate prior saga steps"
+    );
+
+    // B. Timeout-after-commit on RowKind::Compensated during a 3-step saga rollback
+    //    reconciles cleanly, compensates all 3 steps, and clears the log.
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    enum Saga3 {
+        S1,
+        S2,
+        S3,
+        Fail,
+        Done,
+    }
+    let undone = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    #[derive(Clone)]
+    struct NamedComp {
+        id: &'static str,
+        next: Saga3,
+        undone: Arc<Mutex<Vec<&'static str>>>,
+    }
+    #[cano::saga::task]
+    impl CompensatableTask<Saga3> for NamedComp {
+        type Output = u32;
+        fn name(&self) -> std::borrow::Cow<'static, str> {
+            std::borrow::Cow::Borrowed(self.id)
+        }
+        async fn run(&self, _res: &Resources) -> Result<(Saga3, u32), CanoError> {
+            Ok((self.next.clone(), 1))
+        }
+        async fn compensate(&self, _res: &Resources, _out: u32) -> Result<(), CanoError> {
+            self.undone.lock().push(self.id);
+            Ok(())
+        }
+    }
+    struct FailTask;
+    #[task]
+    impl Task<Saga3> for FailTask {
+        async fn run(&self, _res: &Resources) -> Result<Saga3, CanoError> {
+            Err(CanoError::task_execution("boom"))
+        }
+    }
+
+    let nem_comp = NemesisState::new(0x5A6A_0003);
+    {
+        let mut cfg = nem_comp.cfg.lock();
+        // 0..=6: 3*(entry+comp) + entry(Fail), 7 = CompensationStarted, 8 = Compensated(S3)
+        cfg.crash_on_append = Some(8);
+        cfg.crash_after_commit = true;
+    }
+    let wf_comp = Workflow::bare()
+        .register(
+            Saga3::S1,
+            NamedComp {
+                id: "s1",
+                next: Saga3::S2,
+                undone: Arc::clone(&undone),
+            },
+        )
+        .register(
+            Saga3::S2,
+            NamedComp {
+                id: "s2",
+                next: Saga3::S3,
+                undone: Arc::clone(&undone),
+            },
+        )
+        .register(
+            Saga3::S3,
+            NamedComp {
+                id: "s3",
+                next: Saga3::Fail,
+                undone: Arc::clone(&undone),
+            },
+        )
+        .register(Saga3::Fail, FailTask)
+        .add_exit_state(Saga3::Done)
+        .with_checkpoint_store(Arc::new(nem_comp.node("n1")))
+        .with_workflow_id("saga3-tac");
+    let err = wf_comp.orchestrate(Saga3::S1).await.unwrap_err();
+    assert!(
+        !matches!(err, CanoError::CompensationFailed { .. }),
+        "Compensated timeout-after-commit must reconcile cleanly, got: {err}"
+    );
+    assert_eq!(*undone.lock(), vec!["s3", "s2", "s1"]);
+    assert!(
+        nem_comp
+            .inner_ckpt
+            .load_run("saga3-tac")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // C. Split-brain timeout on CompensationCompletion where a rival wrote a DIFFERENT
+    //    output_blob at the same sequence must return CheckpointConflict instead of
+    //    absorbing the rival's row.
+    struct RivalInjectStore {
+        inner: Arc<InMemoryCheckpointStore>,
+        rival_blob: Vec<u8>,
+        state_name: &'static str,
+        task_name: &'static str,
+    }
+    #[checkpoint_store]
+    impl CheckpointStore for RivalInjectStore {
+        async fn append(&self, workflow_id: &str, row: CheckpointRow) -> Result<(), CanoError> {
+            if row.kind == RowKind::CompensationCompletion {
+                let rival = CheckpointRow::new(row.sequence, self.state_name, self.task_name)
+                    .with_output(self.rival_blob.clone())
+                    .with_created_at_ms(row.created_at_ms);
+                self.inner.append(workflow_id, rival).await?;
+                return Err(CanoError::checkpoint_store("timeout after rival write"));
+            }
+            self.inner.append(workflow_id, row).await
+        }
+        async fn load_run(&self, workflow_id: &str) -> Result<Vec<CheckpointRow>, CanoError> {
+            self.inner.load_run(workflow_id).await
+        }
+        async fn clear(&self, workflow_id: &str) -> Result<(), CanoError> {
+            self.inner.clear(workflow_id).await
+        }
+    }
+
+    let rival_inner = Arc::new(InMemoryCheckpointStore::new());
+    let rival_comps = Arc::new(AtomicUsize::new(0));
+    let wf_rival = Workflow::bare()
+        .register(SuspState::Comp, CompBeforePark(Arc::clone(&rival_comps)))
+        .register(SuspState::Park, ParkOnly)
+        .add_exit_state(SuspState::Done)
+        .with_checkpoint_store(Arc::new(RivalInjectStore {
+            inner: Arc::clone(&rival_inner),
+            rival_blob: b"999".to_vec(),
+            state_name: "Park",
+            task_name: "comp_before_park",
+        }))
+        .with_workflow_id("rival-absorb");
+    let err = wf_rival.orchestrate(SuspState::Comp).await.unwrap_err();
+    assert!(
+        err.is_checkpoint_conflict(),
+        "rival CompensationCompletion with different payload must return CheckpointConflict, got: {err}"
+    );
+    assert_eq!(
+        rival_comps.load(Ordering::SeqCst),
+        0,
+        "worker must not compensate rival's side effect on conflict"
+    );
 }
