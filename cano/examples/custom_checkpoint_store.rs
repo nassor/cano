@@ -10,9 +10,11 @@
 //! - Enforcing the **no-duplicate-(workflow_id, sequence)** contract with an `Err`.
 //! - Attaching the store to a workflow via [`Workflow::with_checkpoint_store`] +
 //!   [`Workflow::with_workflow_id`].
-//! - Inspecting persisted rows after a first run that ends in error (the checkpoint
-//!   log is kept on failure so `resume_from` can continue).
+//! - Inspecting persisted rows and run summaries via [`Workflow::inspect_run`] and
+//!   [`CheckpointStore::list_runs`] after a crash.
 //! - Calling [`Workflow::resume_from`] to continue from the last checkpoint.
+//! - Retaining completed logs with [`Workflow::with_retain_completed_checkpoints`] and
+//!   cleaning them up via [`CheckpointStore::prune_older_than`].
 //!
 //! Workflow shape:
 //!
@@ -105,7 +107,8 @@ impl MapStore {
             .iter()
             .filter_map(|(id, rows)| {
                 let summary = RunSummary::from_rows(id.clone(), rows)?;
-                (summary.updated_at_ms < cutoff_ms).then_some(id.clone())
+                (summary.updated_at_ms > 0 && summary.updated_at_ms < cutoff_ms)
+                    .then_some(id.clone())
             })
             .collect();
         let count = doomed.len() as u64;
@@ -248,6 +251,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("  seq={} state={}", row.sequence, row.state);
         }
     }
+
+    // --- Third run: retain completed checkpoints, inspect/list/prune. ----
+    let retained_id = "demo-custom-store-retained";
+    let retained_wf = Workflow::new(Resources::new().insert(CrashOnce {
+        attempts: AtomicU32::new(1),
+    }))
+    .register(Step::Init, InitTask)
+    .register(Step::Process, ProcessTask)
+    .register(Step::Finalize, FinalizeTask)
+    .add_exit_state(Step::Done)
+    .with_checkpoint_store(checkpoint_store.clone() as Arc<dyn CheckpointStore>)
+    .with_workflow_id(retained_id)
+    .with_retain_completed_checkpoints(true);
+    let _ = retained_wf.orchestrate(Step::Init).await?;
+    if let Some(summary) = retained_wf.inspect_run(retained_id).await? {
+        println!(
+            "\ninspect_run({retained_id}): status={:?}, last_state={}, rows={}",
+            summary.status, summary.last_state, summary.row_count
+        );
+    }
+    let listed = checkpoint_store.list_runs(&RunFilter::new()).await?;
+    println!("list_runs count: {}", listed.len());
+    let pruned = checkpoint_store.prune_older_than(u64::MAX).await?;
+    println!("prune_older_than(u64::MAX) removed {pruned} run(s)");
 
     println!("\n=== Done ===");
     Ok(())

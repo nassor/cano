@@ -476,6 +476,6 @@ so a later failure can undo it. Attach a <a href="../recovery/">checkpoint store
 mid-workflow keeps its progress, and a <a href="../observers/"><code>WorkflowObserver</code></a> (or
 <code>TracingObserver</code>) to see retries, circuit opens and checkpoints as they happen. The
 <code>circuit_breaker</code>, <code>workflow_recovery</code>, <code>saga_payment</code>,
-<code>workflow_observer</code> and <code>observer_metrics</code> examples each exercise one of these.
+<code>workflow_observer</code> and <code>metrics_demo</code> examples each exercise one of these.
 </p>
 </div>

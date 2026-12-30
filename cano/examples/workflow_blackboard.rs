@@ -140,106 +140,42 @@ async fn main() -> CanoResult<()> {
     println!("=================================\n");
     println!("This example demonstrates how tasks communicate through Blackboard\n");
 
-    // Example 1: Purchase request
-    {
-        println!("Example 1: Purchase Request");
+    // Build the workflow once and reuse it across all requests with per-run overlays.
+    let workflow = Workflow::bare()
+        .register(RequestState::Start, MetricsTask)
+        .register(RequestState::MetricsExtracted, ResponseTask)
+        .add_exit_state(RequestState::Complete);
+
+    let requests = [
+        ("Example 1: Purchase Request", "req_001", "purchase: laptop"),
+        (
+            "Example 2: Subscription Request",
+            "req_002",
+            "subscription: premium plan",
+        ),
+        (
+            "Example 3: Unknown Request Type",
+            "req_003",
+            "query: account balance",
+        ),
+    ];
+
+    for (title, req_id, body) in requests {
+        println!("{title}");
         println!("-------------------------------");
 
         let board = Blackboard::new();
+        board.put("request_id", req_id.to_string());
+        board.put("request_body", body.to_string());
 
-        // Initialize request data in blackboard
-        board.put("request_id", "req_001".to_string());
-        board.put("request_body", "purchase: laptop".to_string());
-
-        // Create workflow
-        let workflow = Workflow::new(Resources::new().insert(board.clone()))
-            .register(RequestState::Start, MetricsTask)
-            .register(RequestState::MetricsExtracted, ResponseTask)
-            .add_exit_state(RequestState::Complete);
-
-        // Execute workflow
         println!("\nStarting workflow...\n");
-        let final_state = workflow.orchestrate(RequestState::Start).await?;
+        let final_state = workflow
+            .orchestrate_with(
+                RequestState::Start,
+                RunOptions::new().with_resources(Resources::new().insert(board.clone())),
+            )
+            .await?;
 
-        // Display results
-        println!("\nFinal Results:");
-        println!("  State: {:?}", final_state);
-        println!(
-            "  Revenue: ${:.2}",
-            board.get::<f64>("revenue").unwrap_or(0.0)
-        );
-        println!(
-            "  Customer: {}",
-            board.get::<String>("customer_id").unwrap_or_default()
-        );
-        println!(
-            "  Response: {}",
-            board.get::<String>("response_message").unwrap_or_default()
-        );
-        println!();
-    }
-
-    // Example 2: Subscription request
-    {
-        println!("Example 2: Subscription Request");
-        println!("-----------------------------------");
-
-        let board = Blackboard::new();
-
-        // Initialize request data
-        board.put("request_id", "req_002".to_string());
-        board.put("request_body", "subscription: premium plan".to_string());
-
-        // Create workflow
-        let workflow = Workflow::new(Resources::new().insert(board.clone()))
-            .register(RequestState::Start, MetricsTask)
-            .register(RequestState::MetricsExtracted, ResponseTask)
-            .add_exit_state(RequestState::Complete);
-
-        // Execute workflow
-        println!("\nStarting workflow...\n");
-        let final_state = workflow.orchestrate(RequestState::Start).await?;
-
-        // Display results
-        println!("\nFinal Results:");
-        println!("  State: {:?}", final_state);
-        println!(
-            "  Revenue: ${:.2}",
-            board.get::<f64>("revenue").unwrap_or(0.0)
-        );
-        println!(
-            "  Customer: {}",
-            board.get::<String>("customer_id").unwrap_or_default()
-        );
-        println!(
-            "  Response: {}",
-            board.get::<String>("response_message").unwrap_or_default()
-        );
-        println!();
-    }
-
-    // Example 3: Unknown request type
-    {
-        println!("Example 3: Unknown Request Type");
-        println!("-----------------------------------");
-
-        let board = Blackboard::new();
-
-        // Initialize request data
-        board.put("request_id", "req_003".to_string());
-        board.put("request_body", "query: account balance".to_string());
-
-        // Create workflow
-        let workflow = Workflow::new(Resources::new().insert(board.clone()))
-            .register(RequestState::Start, MetricsTask)
-            .register(RequestState::MetricsExtracted, ResponseTask)
-            .add_exit_state(RequestState::Complete);
-
-        // Execute workflow
-        println!("\nStarting workflow...\n");
-        let final_state = workflow.orchestrate(RequestState::Start).await?;
-
-        // Display results
         println!("\nFinal Results:");
         println!("  State: {:?}", final_state);
         println!(

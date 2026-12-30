@@ -1,10 +1,11 @@
-//! # Processing Models Tour — Chaining All Four Models in One Workflow
+//! # Processing Models Tour — Chaining Router, Poll, Batch, and Stepped Models
 //!
 //! Run with: `cargo run --example processing_models_tour`
 //!
-//! Demonstrates that all four Cano processing models compose cleanly in a single
-//! workflow, with a [`RedbStore`] attached to observe checkpoint
-//! behaviour across model boundaries.
+//! Demonstrates that `RouterTask`, `PollTask`, `BatchTask`, and `SteppedTask` compose
+//! cleanly in a single workflow, with a [`RedbStore`] and
+//! [`Workflow::with_retain_completed_checkpoints`] enabled so you can inspect the exact
+//! checkpoint rows written across model boundaries.
 //!
 //! Workflow shape:
 //!
@@ -24,9 +25,8 @@
 //!   cursor persisted as a [`RowKind::StepCursor`](cano::checkpoint::RowKind) row.
 //! - **`Done`** — exit state.
 //!
-//! On a successful run the engine clears the checkpoint log. Run
-//! `cargo test -p cano` for the assertion that no `Route` row
-//! was ever written, and that sequence numbers are dense.
+//! Uses `with_retain_completed_checkpoints(true)` to print every written row after
+//! completion (confirming `Route` never writes a checkpoint row).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -240,28 +240,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .register(Stage::Grind, Grinder)
         .add_exit_state(Stage::Done)
         .with_checkpoint_store(checkpoint_store.clone())
-        .with_workflow_id(run_id);
+        .with_workflow_id(run_id)
+        .with_retain_completed_checkpoints(true);
 
     let result = workflow.orchestrate(Stage::Route).await?;
     assert_eq!(result, Stage::Done);
 
     println!("\ncompleted at {result:?}");
 
-    // The checkpoint log is cleared on a successful run.
     let rows = checkpoint_store.load_run(run_id).await?;
-    println!(
-        "\ncheckpoint log after successful run: {} row(s) (cleared on success)",
-        rows.len()
-    );
+    println!("\nretained checkpoint rows ({}):", rows.len());
+    for row in &rows {
+        println!(
+            "  seq={:<2} state={:<8} kind={:?}",
+            row.sequence, row.state, row.kind
+        );
+    }
     assert!(
-        rows.is_empty(),
-        "checkpoint log should be empty after a successful run"
-    );
-
-    println!(
-        "\nNote: the `Route` router state never wrote a checkpoint row; `Wait`, `Crunch`,\n\
-         `Grind` (entry + cursor rows), and `Done` each did during the run.\n\
-         Run `cargo test -p cano` for the cross-model interop assertion."
+        rows.iter().all(|r| r.state != "Route"),
+        "RouterTask state must never write a checkpoint row"
     );
 
     // The temp directory (and the redb file) is cleaned up when `dir` drops here.

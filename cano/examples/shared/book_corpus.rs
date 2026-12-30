@@ -32,7 +32,7 @@ const GEN_PREPOSITIONS: &[&str] = &[
 /// Non-preposition filler words for body text.
 const FILLER: &[&str] = &[
     "the", "a", "and", "cat", "dog", "house", "river", "light", "shadow", "time", "hand", "world",
-    "word", "story", "night", "morning", "walked", "looked", "river", "garden", "letter", "voice",
+    "word", "story", "night", "morning", "walked", "looked", "bridge", "garden", "letter", "voice",
     "window", "candle", "ship", "fire", "snow", "road", "field", "song", "dream", "stone",
 ];
 

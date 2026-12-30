@@ -102,34 +102,36 @@ impl SlowProcessor {
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn build_workflow(use_fast_path: bool) -> Workflow<Step> {
-    let config = Config { use_fast_path };
-    let resources = Resources::new().insert(config);
-
-    Workflow::new(resources)
-        // `register` stores the task as a Router state entry:
-        // dispatched like a normal state but writes no CheckpointRow.
+#[tokio::main]
+async fn main() -> CanoResult<()> {
+    // Build one reusable workflow and pass per-run Config via RunOptions.
+    let workflow = Workflow::bare()
         .register(Step::Classify, Classifier)
         .register(Step::FastPath, FastProcessor)
         .register(Step::SlowPath, SlowProcessor)
-        .add_exit_state(Step::Done)
-}
+        .add_exit_state(Step::Done);
 
-// ---------------------------------------------------------------------------
-// Entry point
-// ---------------------------------------------------------------------------
-
-#[tokio::main]
-async fn main() -> CanoResult<()> {
     println!("=== fast-path run ===");
-    let workflow = build_workflow(true);
-    let result = workflow.orchestrate(Step::Classify).await?;
+    let result = workflow
+        .orchestrate_with(
+            Step::Classify,
+            RunOptions::new().with_resources(Resources::new().insert(Config {
+                use_fast_path: true,
+            })),
+        )
+        .await?;
     assert_eq!(result, Step::Done);
     println!("completed at {result:?}\n");
 
     println!("=== slow-path run ===");
-    let workflow = build_workflow(false);
-    let result = workflow.orchestrate(Step::Classify).await?;
+    let result = workflow
+        .orchestrate_with(
+            Step::Classify,
+            RunOptions::new().with_resources(Resources::new().insert(Config {
+                use_fast_path: false,
+            })),
+        )
+        .await?;
     assert_eq!(result, Step::Done);
     println!("completed at {result:?}");
 

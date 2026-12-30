@@ -59,7 +59,6 @@ enum BookAnalysisState {
     AnalyzeBatch,
     SummarizeBatch,
     Complete,
-    Error,
 }
 
 /// Book data structure
@@ -415,7 +414,7 @@ fn create_batch_workflow(
                 global_results: global_results.clone(),
             },
         )
-        .add_exit_states(vec![BookAnalysisState::Complete, BookAnalysisState::Error])
+        .add_exit_state(BookAnalysisState::Complete)
 }
 
 /// Reduce: Aggregate all batch results and display global rankings
@@ -547,38 +546,20 @@ async fn main() -> Result<(), CanoError> {
         running.trigger(&batch_name).await?;
     }
 
-    // Wait for all workflows to complete
+    // Wait for all triggered batches to finish using wait_idle.
     println!("\n⏳ Waiting for all workflows to complete...\n");
-
-    // Check workflow statuses
-    let mut all_complete = false;
-    for attempt in 0..60 {
-        // Wait up to 10 minutes total
-        tokio::time::sleep(Duration::from_secs(5)).await;
-
-        let workflows = running.list();
-        let completed_count = workflows
-            .iter()
-            .filter(|w| w.status == Status::Completed)
-            .count();
-
-        println!(
-            "  📊 Progress: {}/{} workflows completed (attempt {})",
-            completed_count,
-            workflows.len(),
-            attempt + 1
-        );
-
-        if completed_count == workflows.len() {
-            all_complete = true;
-            println!("  ✅ All workflows completed!");
-            break;
-        }
+    for (batch_name, _) in get_book_batches() {
+        running.wait_idle(&batch_name).await;
     }
-
-    if !all_complete {
-        println!("\n⚠️  Warning: Not all workflows completed in time");
-    }
+    let workflows = running.list();
+    let completed_count = workflows
+        .iter()
+        .filter(|w| w.status == Status::Completed)
+        .count();
+    println!(
+        "  📊 Progress: {completed_count}/{} workflows completed",
+        workflows.len()
+    );
 
     // REDUCE phase: Aggregate results from all batches
     println!("\n🔄 REDUCE PHASE: Aggregating results from all batches...\n");

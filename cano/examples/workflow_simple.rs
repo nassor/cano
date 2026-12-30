@@ -23,13 +23,12 @@ use cano::prelude::*;
 use rand::RngExt;
 use std::sync::Arc;
 
-/// Action enum for controlling workflow workflow
+/// Action enum for controlling workflow execution
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum WorkflowAction {
     Generate,
     Count,
     Complete,
-    Error,
 }
 
 // =============================================================================
@@ -145,7 +144,7 @@ async fn main() -> Result<(), CanoError> {
     let workflow = Workflow::new(resources)
         .register(WorkflowAction::Generate, GeneratorTask)
         .register(WorkflowAction::Count, CounterTask)
-        .add_exit_states(vec![WorkflowAction::Complete, WorkflowAction::Error]);
+        .add_exit_state(WorkflowAction::Complete);
 
     match workflow.orchestrate(WorkflowAction::Generate).await {
         Ok(WorkflowAction::Complete) => {

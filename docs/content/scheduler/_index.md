@@ -333,9 +333,10 @@ async fn main() -> Result<(), CanoError> {
 ```
 
 <div class="callout callout-tip">
-<p>Runnable examples: <code>cargo run --example scheduler_duration_scheduling --features scheduler</code>
-(interval-only) and <code>cargo run --example scheduler_scheduling --features scheduler</code> (intervals
-plus cron and manual flows).</p>
+<p>Runnable examples: <code>cargo run --example scheduler_scheduling --features scheduler</code>
+(intervals, cron, timezone cron, one-shot, and manual flows) and
+<code>cargo run --example scheduler_control_plane --features scheduler,store-redb</code>
+(dynamic flows, pause/resume, <code>trigger_with</code>, and cluster cancel).</p>
 </div>
 
 <h3 id="cron-scheduling"><a href="#cron-scheduling" class="anchor-link" aria-hidden="true">#</a>Cron scheduling</h3>
@@ -686,8 +687,9 @@ async fn main() -> Result<(), CanoError> {
 ```
 
 <div class="callout callout-tip">
-<p>Runnable example: <code>cargo run --example scheduler_mixed_workflows --features scheduler</code>.
-It runs interval, cron, and manual flows side by side and triggers the manual one.</p>
+<p>Runnable example: <code>cargo run --example scheduler_control_plane --features scheduler,store-redb</code>.
+It runs workflows with distinct state enums, timezone cron, one-shot jobs, pause/resume, dynamic
+registration, and cluster cancel.</p>
 </div>
 <hr class="section-divider">
 
@@ -941,10 +943,10 @@ running.cancel_flow_cluster("export").await?;
 <div class="callout callout-tip">
 <p>
 The full runnable program is <code>examples/scheduler_mapreduce_books.rs</code>
-(<code>cargo run --example scheduler_mapreduce_books --features scheduler</code>). It downloads several books
-from Project Gutenberg, splits download and analysis across parallel tasks within each batch workflow, runs
+(<code>cargo run --example scheduler_mapreduce_books --features scheduler</code>). It uses the offline
+book corpus, splits analysis across parallel tasks within each batch workflow, runs
 multiple batch workflows concurrently, and reduces all results into global rankings. See also
-<code>examples/scheduler_book_prepositions.rs</code> for the single-workflow variant.</p>
+<code>examples/workflow_book_prepositions.rs</code> for the single-workflow variant.</p>
 </div>
 
 </div>

@@ -1,273 +1,124 @@
 #![cfg(feature = "scheduler")]
-//! # Scheduler Scheduling Example
+//! # Scheduler Scheduling Modes Example
 //!
-//! This example demonstrates the Scheduler scheduler with multiple flows:
-//! 1. **Hourly Report Workflow**: Runs every minute using cron scheduling
-//! 2. **Data Cleanup Workflow**: Runs every 10 seconds using interval scheduling
-//! 3. **Manual Task Workflow**: Only runs when manually triggered
-//! 4. **One-time Setup Workflow**: Runs once at a specific time
+//! Demonstrates all five scheduling modes in one fast run (~2.5s total):
 //!
-//! The example showcases:
-//! - Different scheduling modes (cron, interval, manual, once)
-//! - Multiple concurrent flows
-//! - Workflow monitoring and status tracking
-//! - Manual workflow triggering
+//! 1. **`every`** — recurring fixed-interval flow (`heartbeat`).
+//! 2. **`cron`** — UTC cron schedule (`utc_sweep`).
+//! 3. **`cron_tz`** — timezone-aware cron schedule (`ny_report`).
+//! 4. **`once_at`** — one-shot scheduled run (`bootstrap`).
+//! 5. **`manual`** — triggered on demand via [`RunningScheduler::trigger`].
 //!
 //! Run with:
 //! ```bash
-//! cargo run --example scheduler_scheduling
+//! cargo run --example scheduler_scheduling --features scheduler
 //! ```
 
 use cano::prelude::*;
-use chrono::Utc;
+use chrono::{Duration as ChronoDuration, FixedOffset, Utc};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use tokio::time::{Duration, sleep};
 
-/// Workflow states for our example flows
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum WorkflowAction {
-    Start,
-    Complete,
-    Error,
+enum Step {
+    Run,
+    Done,
 }
 
-/// Report generation task
+#[derive(Clone, Default)]
+struct RunCounter(Arc<AtomicU32>);
+
+#[resource]
+impl Resource for RunCounter {}
+
 #[derive(Clone)]
-struct ReportTask {
-    report_type: String,
+struct LabelledTask {
+    label: &'static str,
+    counter: RunCounter,
 }
 
-impl ReportTask {
-    fn new(report_type: &str) -> Self {
-        Self {
-            report_type: report_type.to_string(),
-        }
+#[task(state = Step)]
+impl LabelledTask {
+    async fn run(&self) -> Result<Step, CanoError> {
+        let n = self.counter.0.fetch_add(1, Ordering::SeqCst) + 1;
+        println!("  [{}] run #{n}", self.label);
+        sleep(Duration::from_millis(20)).await;
+        Ok(Step::Done)
     }
 }
 
-#[task(state = WorkflowAction)]
-impl ReportTask {
-    async fn run(&self, res: &Resources) -> Result<WorkflowAction, CanoError> {
-        let board = res.get::<Blackboard>()?;
-        println!("Preparing {} report...", self.report_type);
-        board.put("report_start_time", Utc::now().to_rfc3339());
-
-        println!("Generating {} report...", self.report_type);
-        // Simulate longer report generation to see concurrent executions
-        sleep(Duration::from_millis(3000)).await;
-        let result = format!("{} report generated successfully", self.report_type);
-
-        println!("Report completed: {}", result);
-        board.put("report_result", result);
-        Ok(WorkflowAction::Complete)
-    }
-}
-
-/// Data cleanup task
-#[derive(Clone)]
-struct CleanupTask {
-    cleanup_type: String,
-}
-
-impl CleanupTask {
-    fn new(cleanup_type: &str) -> Self {
-        Self {
-            cleanup_type: cleanup_type.to_string(),
-        }
-    }
-}
-
-#[task(state = WorkflowAction)]
-impl CleanupTask {
-    async fn run(&self, res: &Resources) -> Result<WorkflowAction, CanoError> {
-        let board = res.get::<Blackboard>()?;
-        println!("Scanning for {} cleanup...", self.cleanup_type);
-        board.put("cleanup_start", Utc::now().to_rfc3339());
-
-        let items = [
-            "temp_file_1".to_string(),
-            "temp_file_2".to_string(),
-            "old_log".to_string(),
-        ];
-        println!("Cleaning up {} items...", items.len());
-        // Simulate longer cleanup work to see concurrent executions
-        sleep(Duration::from_millis(2000)).await;
-
-        let count = items.len();
-        println!("Cleanup completed: {} items removed", count);
-        board.put("cleanup_count", count.to_string());
-        Ok(WorkflowAction::Complete)
-    }
-}
-
-/// Manual task
-#[derive(Clone)]
-struct ManualTask {
-    task_name: String,
-}
-
-impl ManualTask {
-    fn new(task_name: &str) -> Self {
-        Self {
-            task_name: task_name.to_string(),
-        }
-    }
-}
-
-#[task(state = WorkflowAction)]
-impl ManualTask {
-    async fn run(&self, res: &Resources) -> Result<WorkflowAction, CanoError> {
-        let board = res.get::<Blackboard>()?;
-        println!("Starting manual task: {}", self.task_name);
-        board.put("manual_task_start", Utc::now().to_rfc3339());
-
-        let prep = format!("Manual task: {}", self.task_name);
-        println!("Executing: {}", prep);
-        // Simulate task execution
-        sleep(Duration::from_millis(200)).await;
-
-        let result = format!("{} completed", prep);
-        println!("Manual task finished: {}", result);
-        board.put("manual_task_result", result);
-        Ok(WorkflowAction::Complete)
-    }
-}
-
-/// Setup task
-#[derive(Clone)]
-struct SetupTask {
-    setup_type: String,
-}
-
-impl SetupTask {
-    fn new(setup_type: &str) -> Self {
-        Self {
-            setup_type: setup_type.to_string(),
-        }
-    }
-}
-
-#[task(state = WorkflowAction)]
-impl SetupTask {
-    async fn run(&self, res: &Resources) -> Result<WorkflowAction, CanoError> {
-        let board = res.get::<Blackboard>()?;
-        println!("Preparing {} setup...", self.setup_type);
-        board.put("setup_start", Utc::now().to_rfc3339());
-
-        let steps = vec![
-            "configure_database".to_string(),
-            "setup_cache".to_string(),
-            "initialize_logging".to_string(),
-        ];
-        println!("Running setup tasks: {:?}", steps);
-        // Simulate setup work
-        sleep(Duration::from_millis(300)).await;
-
-        println!("Setup completed successfully");
-        board.put("setup_complete", "true".to_string());
-        Ok(WorkflowAction::Complete)
-    }
+fn make_flow(label: &'static str, counter: RunCounter) -> Workflow<Step> {
+    Workflow::bare()
+        .register(Step::Run, LabelledTask { label, counter })
+        .add_exit_state(Step::Done)
 }
 
 #[tokio::main]
 async fn main() -> CanoResult<()> {
-    println!("Starting Scheduler Scheduling Example");
-    println!("=====================================");
+    println!("=== Scheduler Scheduling Modes ===\n");
 
-    let board = Blackboard::new();
+    let heartbeat = RunCounter::default();
+    let bootstrap = RunCounter::default();
+    let manual = RunCounter::default();
+    let utc_cron = RunCounter::default();
+    let ny_cron = RunCounter::default();
 
-    // Create flows
-    let hourly_report_flow = Workflow::new(Resources::new().insert(board.clone()))
-        .register(WorkflowAction::Start, ReportTask::new("Hourly"))
-        .add_exit_states(vec![WorkflowAction::Complete, WorkflowAction::Error]);
+    let run_at = Utc::now() + ChronoDuration::milliseconds(250);
 
-    let cleanup_flow = Workflow::new(Resources::new().insert(board.clone()))
-        .register(WorkflowAction::Start, CleanupTask::new("Temporary"))
-        .add_exit_states(vec![WorkflowAction::Complete, WorkflowAction::Error]);
+    let est = FixedOffset::west_opt(5 * 3600).expect("valid UTC-5 offset");
+    let running = Scheduler::new()
+        .every(
+            "heartbeat",
+            make_flow("every 300ms", heartbeat.clone()),
+            Step::Run,
+            Duration::from_millis(300),
+        )
+        .cron(
+            "utc_sweep",
+            make_flow("cron UTC", utc_cron),
+            Step::Run,
+            "0 * * * * *",
+        )
+        .cron_tz(
+            "ny_report",
+            make_flow("cron UTC-5", ny_cron),
+            Step::Run,
+            "0 0 9 * * *",
+            est,
+        )
+        .once_at(
+            "bootstrap",
+            make_flow("once_at +250ms", bootstrap.clone()),
+            Step::Run,
+            run_at,
+        )
+        .manual(
+            "manual_migration",
+            make_flow("manual", manual.clone()),
+            Step::Run,
+        )
+        .start()
+        .await?;
 
-    let manual_flow = Workflow::new(Resources::new().insert(board.clone()))
-        .register(WorkflowAction::Start, ManualTask::new("Data Migration"))
-        .add_exit_states(vec![WorkflowAction::Complete, WorkflowAction::Error]);
-
-    let setup_flow = Workflow::new(Resources::new().insert(board.clone()))
-        .register(WorkflowAction::Start, SetupTask::new("System"))
-        .add_exit_states(vec![WorkflowAction::Complete, WorkflowAction::Error]);
-
-    // Create scheduler with multiple flows
-    let scheduler = Scheduler::new();
-
-    // Run hourly report every 5 seconds for demo to see concurrent executions
-    let scheduler = scheduler.every(
-        "hourly_report",
-        hourly_report_flow,
-        WorkflowAction::Start,
-        Duration::from_secs(5),
-    );
-    // Run cleanup every 3 seconds for concurrent demo
-    let scheduler = scheduler.every(
-        "data_cleanup",
-        cleanup_flow,
-        WorkflowAction::Start,
-        Duration::from_secs(3),
-    );
-    // Manual trigger only
-    let scheduler = scheduler.manual("manual_migration", manual_flow, WorkflowAction::Start);
-    // System setup
-    let scheduler = scheduler.manual("system_setup", setup_flow, WorkflowAction::Start);
-
-    println!("Configured flows:");
-    println!("  Hourly Report: Every 5 seconds");
-    println!("  Data Cleanup: Every 3 seconds");
-    println!("  Manual Migration: Manual trigger only");
-    println!("  System Setup: Manual trigger only");
-    println!();
-
-    // Start the scheduler — consumes the builder and returns a live handle.
-    println!("Starting scheduler system...");
-    let running = scheduler.start().await?;
-
-    // Wait a bit and check workflow status
-    sleep(Duration::from_secs(2)).await;
-
-    println!("Current workflow status:");
-    let flows_info = running.list();
-    for info in &flows_info {
-        println!(
-            "  {}: {:?} (runs: {})",
-            info.id, info.status, info.run_count
-        );
-    }
-    println!();
-
-    // Wait for the system setup and then trigger it manually
-    println!("Waiting a bit then triggering system setup...");
-    sleep(Duration::from_secs(4)).await;
-
-    // Manually trigger the setup task
-    println!("Manually triggering system setup...");
-    running.trigger("system_setup").await?;
-
-    // Manually trigger the migration task
-    println!("Manually triggering data migration...");
+    println!("Configured 5 flows: every, cron, cron_tz, once_at, manual");
     running.trigger("manual_migration").await?;
+    sleep(Duration::from_millis(1200)).await;
 
-    // Let the scheduler run for a while to see scheduled executions
-    println!("Running scheduler for 20 seconds to see concurrent executions...");
-    sleep(Duration::from_secs(20)).await;
-
-    // Show final status
-    println!("\nFinal workflow status:");
-    let final_flows_info = running.list();
-    for info in &final_flows_info {
+    println!("\nFlow statuses:");
+    for info in running.list() {
         println!(
-            "  {}: {:?} (runs: {})",
+            "  {:<18} status={:?} runs={}",
             info.id, info.status, info.run_count
         );
     }
 
-    // Stop the scheduler — sends Stop and awaits graceful shutdown.
-    println!("\nStopping scheduler...");
     running.stop().await?;
 
-    println!("Scheduler scheduling example completed!");
+    assert!(heartbeat.0.load(Ordering::SeqCst) >= 2);
+    assert_eq!(bootstrap.0.load(Ordering::SeqCst), 1);
+    assert_eq!(manual.0.load(Ordering::SeqCst), 1);
+
+    println!("\n=== Done ===");
     Ok(())
 }

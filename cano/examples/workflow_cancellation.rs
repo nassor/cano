@@ -75,10 +75,21 @@ struct Ship {
 }
 #[task(state = Step)]
 impl Ship {
-    async fn run(&self) -> Result<Step, CanoError> {
+    async fn run(&self, res: &Resources) -> Result<Step, CanoError> {
         println!("ship     : dispatching shipment…  (a sibling task will cancel this)");
         self.started.store(true, Ordering::SeqCst);
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        let token = res.cancellation_token();
+        if let Some(tok) = token {
+            tokio::select! {
+                _ = tok.cancelled() => {
+                    println!("ship     : observed cooperative cancellation token");
+                    return Err(CanoError::cancelled());
+                }
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+            }
+        } else {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
         println!("ship     : this line should never print");
         Ok(Step::Done)
     }

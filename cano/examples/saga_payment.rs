@@ -64,9 +64,8 @@ impl ReserveInventory {
     }
 }
 
-// A plain task: registered with `register`, not `register`. It has no
-// side effect to undo, so it never gets a compensation-stack entry and is left alone if a
-// later step fails.
+// A plain task registered with `register`. It has no side effect to undo, so it never gets
+// a compensation-stack entry and is left alone if a later step fails.
 #[task(state = Step)]
 impl ValidateOrder {
     async fn run(&self) -> Result<Step, CanoError> {

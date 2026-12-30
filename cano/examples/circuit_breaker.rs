@@ -59,8 +59,8 @@ struct CallTask {
 #[task]
 impl Task<Step> for CallTask {
     fn config(&self) -> TaskConfig {
-        // Disable retries so each orchestrate() = exactly one call against the breaker.
-        // Real workloads usually keep a small retry budget here; we drop it for clarity.
+        // Attach the shared breaker; retries default to off so each orchestrate()
+        // makes a single call against the breaker.
         TaskConfig::new().with_circuit_breaker(self.breaker.clone())
     }
 
@@ -139,5 +139,26 @@ async fn main() -> Result<(), CanoError> {
         call_count.load(Ordering::SeqCst)
     );
     println!("Final breaker state: {:?}", breaker.state());
+
+    // Phase 4 — manual try_acquire / record_success / record_failure outside a workflow.
+    println!("\nPhase 4 — manual CircuitBreaker control.");
+    let manual = CircuitBreaker::new(CircuitPolicy {
+        failure_threshold: 2,
+        reset_timeout: Duration::from_millis(50),
+        half_open_max_calls: 1,
+    });
+    for i in 1..=2 {
+        let permit = manual.try_acquire().expect("breaker is closed");
+        manual.record_failure(permit);
+        println!("  manual failure {i}: state={:?}", manual.state());
+    }
+    assert!(
+        manual.try_acquire().is_err(),
+        "breaker must reject while open"
+    );
+    tokio::time::sleep(Duration::from_millis(70)).await;
+    let probe = manual.try_acquire().expect("half-open allows one probe");
+    manual.record_success(probe);
+    println!("  manual probe succeeded: state={:?}", manual.state());
     Ok(())
 }

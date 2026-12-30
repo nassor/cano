@@ -11,7 +11,7 @@
 //!
 //! Run with:
 //! ```bash
-//! cargo run --example scheduler_cluster --features scheduler
+//! cargo run --example scheduler_cluster --features scheduler,store-redb
 //! ```
 use cano::prelude::*;
 use std::sync::Arc;
@@ -81,12 +81,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Scheduler Cluster Example");
     println!("=========================");
 
-    // A unique path in the OS temp dir, so the example never touches a user state dir.
-    let db_path = std::env::temp_dir().join(format!(
-        "cano_scheduler_cluster_{}.redb",
-        std::process::id()
-    ));
-    let store = Arc::new(RedbStore::new(&db_path)?);
+    let dir = tempfile::tempdir()?;
+    let store = Arc::new(RedbStore::new(dir.path().join("scheduler_cluster.redb"))?);
 
     let runs_a = Arc::new(AtomicUsize::new(0));
     let runs_b = Arc::new(AtomicUsize::new(0));
@@ -131,7 +127,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     node_a.stop().await?;
     node_b.stop().await?;
     drop(store);
-    std::fs::remove_file(&db_path).ok();
 
     println!("\n=== Done ===");
     Ok(())

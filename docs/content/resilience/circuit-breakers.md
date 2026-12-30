@@ -230,8 +230,8 @@ stops a scheduled flow after a streak of failed runs. It is a separate mechanism
 </p>
 </div>
 
-<p>Runnable demos: <code>cargo run --example circuit_breaker</code> uses
-<code>TaskConfig::with_circuit_breaker</code>. <code>cargo run --example circuit_breaker_manual</code>
-uses the manual path: the breaker opens after a failure streak, rejects calls while open, then closes
-through <code>HalfOpen</code>.</p>
+<p>Runnable demo: <code>cargo run --example circuit_breaker</code> exercises both
+<code>TaskConfig::with_circuit_breaker</code> and manual <code>try_acquire</code> /
+<code>record_success</code> / <code>record_failure</code>: the breaker opens after a failure
+streak, rejects calls while open, then closes through <code>HalfOpen</code>.</p>
 </div>

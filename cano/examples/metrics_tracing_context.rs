@@ -91,17 +91,20 @@ fn install_metrics_with_tracing_context() -> Snapshotter {
 async fn main() {
     let snapshotter = install_metrics_with_tracing_context();
 
+    // Build one workflow and reuse it via orchestrate_with / RunOptions.
+    let wf = workflow();
+
     // Path 1: Cano's own `workflow_orchestrate` span carries `workflow_id`.
-    workflow()
-        .with_workflow_id("demo-run-1")
-        .orchestrate(Step::Fetch)
-        .await
-        .expect("workflow run");
+    wf.orchestrate_with(
+        Step::Fetch,
+        RunOptions::new().with_workflow_id("demo-run-1"),
+    )
+    .await
+    .expect("workflow run");
 
     // Path 2: a user span around orchestrate() — `request_id` flows onto the metrics too.
     // Attach it with `.instrument(..)`; holding `span.enter()` across `.await` would leak it.
-    workflow()
-        .orchestrate(Step::Fetch)
+    wf.orchestrate(Step::Fetch)
         .instrument(info_span!("api_request", request_id = "abc"))
         .await
         .expect("workflow run");

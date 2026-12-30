@@ -6,7 +6,7 @@
 //! a limited run of consecutive `Err` returns from [`PollTask::poll`] before failing the
 //! loop.
 //!
-//! Two scenarios side-by-side:
+//! Three scenarios side-by-side:
 //!
 //! **Scenario A — survives the streak:**
 //! The poller produces 3 consecutive errors (the cap), then succeeds. Because

@@ -58,6 +58,7 @@ futures-util = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+# dev-dependencies (native only)
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 axum = "0.8.9"
 redb = "5.0"
@@ -65,7 +66,6 @@ criterion = { version = "0.8", features = ["html_reports", "async_tokio"] }
 cuca = { version = "0.11", features = ["provider-lmstudio"] }
 parking_lot = "0.13"
 tempfile = "3"
-wide = "1.8"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 chrono = { version = "0.4", features = ["serde"] }
 tokio = { version = "1.55.0", features = ["macros", "sync", "time", "rt-multi-thread", "signal", "test-util"] }
@@ -114,13 +114,13 @@ path = "examples/suspend_task.rs"
 required-features = ["store-redb"]
 
 [[example]]
-name = "scheduler_scheduling"
-path = "examples/scheduler_scheduling.rs"
-required-features = ["scheduler"]
+name = "order_fulfillment_saga"
+path = "examples/order_fulfillment_saga.rs"
+required-features = ["store-redb"]
 
 [[example]]
-name = "scheduler_duration_scheduling"
-path = "examples/scheduler_duration_scheduling.rs"
+name = "scheduler_scheduling"
+path = "examples/scheduler_scheduling.rs"
 required-features = ["scheduler"]
 
 [[example]]
@@ -131,16 +131,6 @@ required-features = ["scheduler"]
 [[example]]
 name = "scheduler_cancellation"
 path = "examples/scheduler_cancellation.rs"
-required-features = ["scheduler"]
-
-[[example]]
-name = "scheduler_mixed_workflows"
-path = "examples/scheduler_mixed_workflows.rs"
-required-features = ["scheduler"]
-
-[[example]]
-name = "scheduler_book_prepositions"
-path = "examples/scheduler_book_prepositions.rs"
 required-features = ["scheduler"]
 
 [[example]]
@@ -159,9 +149,14 @@ path = "examples/scheduler_cluster.rs"
 required-features = ["scheduler", "store-redb"]
 
 [[example]]
+name = "scheduler_control_plane"
+path = "examples/scheduler_control_plane.rs"
+required-features = ["scheduler", "store-redb"]
+
+[[example]]
 name = "tracing_demo"
 path = "examples/tracing_demo.rs"
-required-features = ["tracing", "scheduler"]
+required-features = ["tracing"]
 
 [[example]]
 name = "metrics_demo"

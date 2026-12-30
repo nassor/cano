@@ -22,7 +22,7 @@
 //! Then in another terminal:
 //!
 //! ```bash
-//! curl -X POST http://localhost:3000/process \
+//! curl -X POST http://localhost:4001/process \
 //!   -H "Content-Type: application/json" \
 //!   -d '{"text": "Hello World From Cano"}'
 //! ```
@@ -73,11 +73,10 @@ struct ProcessResponse {
 }
 
 /// Carries the incoming request text as a typed resource.
+#[derive(Resource)]
 struct RequestParams {
     text: String,
 }
-
-impl Resource for RequestParams {}
 
 // ============================================================================
 // Tasks
@@ -95,7 +94,9 @@ impl ParseTask {
         let params = res.get::<RequestParams>()?;
 
         if params.text.trim().is_empty() {
-            return Err(CanoError::task_execution("input text is empty"));
+            return Err(CanoError::permanent(CanoError::task_execution(
+                "input text is empty",
+            )));
         }
 
         // Store the validated text for the next stage
@@ -159,14 +160,19 @@ async fn process_handler(
             text: payload.text.clone(),
         });
 
-    // Run the FSM to completion with per-request resources.
+    // Run the FSM to completion with per-request resources and metadata.
     workflow
         .orchestrate_with(
             TextPipelineState::Parse,
-            RunOptions::new().with_resources(resources),
+            RunOptions::new()
+                .with_resources(resources)
+                .with_metadata("route", "/process"),
         )
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|err| match err {
+            CanoError::Permanent(_) => StatusCode::BAD_REQUEST,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        })?;
 
     // Read the results that the tasks wrote to the blackboard.
     let word_count: usize = board

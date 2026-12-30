@@ -1,42 +1,28 @@
+//! # Real-Time Ad Exchange Workflow
+//!
+//! Run with: `cargo run --example workflow_ad_exchange`
+//!
+//! Demonstrates composing heterogeneous parallel fan-outs with [`SplitTasks`],
+//! multiple [`JoinStrategy`] modes (`All` and `PartialTimeout`), and atomic
+//! list collection via [`Blackboard::append`].
+
 use cano::prelude::*;
 use std::time::Duration;
 
-// ============================================================================
-// State Definitions
-// ============================================================================
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum AdExchangeState {
-    // Entry and validation
     Start,
-
-    // Context gathering (Split 1)
     GatherContext,
-
-    // Bid request phase (Split 2)
     RequestBids,
-
-    // Auction phase (Split 3)
     ScoreBids,
     RunAuction,
-
-    // Tracking phase (Split 4)
     TrackResults,
-
-    // Error tracking phase (Split 5)
     ErrorTracking,
-
-    // Terminal states
     BuildResponse,
     InvalidResponse,
     Complete,
-    Rejected,
     NoFill,
 }
-
-// ============================================================================
-// Data Models
-// ============================================================================
 
 #[derive(Debug, Clone)]
 struct AdRequest {
@@ -44,15 +30,6 @@ struct AdRequest {
     placement_id: String,
     floor_price: f64,
 }
-
-#[derive(Debug, Clone)]
-struct UserContext {}
-
-#[derive(Debug, Clone)]
-struct GeoContext {}
-
-#[derive(Debug, Clone)]
-struct DeviceContext {}
 
 #[derive(Debug, Clone)]
 struct BidResponse {
@@ -65,7 +42,7 @@ struct BidResponse {
 #[derive(Debug, Clone)]
 struct ScoredBid {
     bid: BidResponse,
-    score: f64, // Adjusted price after quality scoring
+    score: f64,
     rank: usize,
 }
 
@@ -76,134 +53,81 @@ struct AuctionResult {
     auction_time_ms: u64,
 }
 
-// ============================================================================
-// Phase 1: Request Validation
-// ============================================================================
-
-#[derive(Clone)]
 struct ValidateRequestTask;
 
 #[task(state = AdExchangeState)]
 impl ValidateRequestTask {
     async fn run(&self, res: &Resources) -> Result<AdExchangeState, CanoError> {
-        let board = res.get::<Blackboard>()?;
-        let request: AdRequest = board.get("ad_request")?;
-
-        println!("🔍 Validating request {}", request.request_id);
-
-        // Validation logic
-        if request.placement_id.is_empty() {
-            println!("❌ Invalid placement ID");
+        let request: AdRequest = res.get::<Blackboard>()?.get("ad_request")?;
+        println!("Validating request {}", request.request_id);
+        if request.placement_id.is_empty() || request.floor_price < 0.01 {
             return Ok(AdExchangeState::InvalidResponse);
         }
-
-        if request.floor_price < 0.01 {
-            println!("❌ Floor price too low");
-            return Ok(AdExchangeState::InvalidResponse);
-        }
-
-        println!("✅ Request validated");
         Ok(AdExchangeState::GatherContext)
     }
 }
 
-// ============================================================================
-// Phase 2: Context Gathering (Split 1 - All Strategy)
-// ============================================================================
-
-// Wrapper enum for heterogeneous context gathering tasks
-#[derive(Clone)]
-enum ContextTask {
-    FetchUser,
-    FetchGeo,
-    DetectDevice,
-}
-
+// Phase 2: heterogeneous context gathering tasks composed with `SplitTasks`.
+struct FetchUserTask;
 #[task(state = AdExchangeState)]
-impl ContextTask {
+impl FetchUserTask {
     async fn run(&self, res: &Resources) -> Result<AdExchangeState, CanoError> {
-        let board = res.get::<Blackboard>()?;
-        match self {
-            ContextTask::FetchUser => {
-                println!("  👤 Fetching user profile...");
-                tokio::time::sleep(Duration::from_millis(50)).await;
-
-                let user = UserContext {};
-
-                board.put("user_context", user);
-                println!("  ✅ User profile loaded");
-                Ok(AdExchangeState::RequestBids)
-            }
-            ContextTask::FetchGeo => {
-                println!("  🌍 Fetching geo data...");
-                tokio::time::sleep(Duration::from_millis(30)).await;
-
-                let geo = GeoContext {};
-
-                board.put("geo_context", geo);
-                println!("  ✅ Geo data loaded");
-                Ok(AdExchangeState::RequestBids)
-            }
-            ContextTask::DetectDevice => {
-                println!("  📱 Detecting device...");
-                tokio::time::sleep(Duration::from_millis(20)).await;
-
-                let device = DeviceContext {};
-
-                board.put("device_context", device);
-                println!("  ✅ Device detected");
-                Ok(AdExchangeState::RequestBids)
-            }
-        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        res.get::<Blackboard>()?.put("user_tier", "premium");
+        println!("  user profile loaded");
+        Ok(AdExchangeState::RequestBids)
     }
 }
 
-// ============================================================================
-// Phase 3: Bid Requests (Split 2 - PartialTimeout Strategy)
-// ============================================================================
+struct FetchGeoTask;
+#[task(state = AdExchangeState)]
+impl FetchGeoTask {
+    async fn run(&self, res: &Resources) -> Result<AdExchangeState, CanoError> {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        res.get::<Blackboard>()?.put("geo_region", "us-east");
+        println!("  geo data loaded");
+        Ok(AdExchangeState::RequestBids)
+    }
+}
 
+struct DetectDeviceTask;
+#[task(state = AdExchangeState)]
+impl DetectDeviceTask {
+    async fn run(&self, res: &Resources) -> Result<AdExchangeState, CanoError> {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        res.get::<Blackboard>()?.put("device_kind", "desktop");
+        println!("  device detected");
+        Ok(AdExchangeState::RequestBids)
+    }
+}
+
+// Phase 3: DSP bid requests using atomic `Blackboard::append` to avoid lost updates.
 #[derive(Clone)]
-struct ContactDSPTask {
+struct ContactDspTask {
     partner_id: String,
-    response_delay_ms: u64, // Simulated network latency
+    response_delay_ms: u64,
 }
 
 #[task(state = AdExchangeState)]
-impl ContactDSPTask {
+impl ContactDspTask {
     async fn run(&self, res: &Resources) -> Result<AdExchangeState, CanoError> {
         let board = res.get::<Blackboard>()?;
-        println!("  📡 Requesting bid from {}...", self.partner_id);
-
-        // Simulate DSP bid request with varying latency
         tokio::time::sleep(Duration::from_millis(self.response_delay_ms)).await;
-
-        // Some DSPs might not respond in time or may not bid
-        if self.response_delay_ms > 180 {
-            // Will timeout
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-
         let bid = BidResponse {
             partner_id: self.partner_id.clone(),
             price: 2.50 + (self.response_delay_ms as f64 / 100.0),
             creative_id: format!("creative_{}", self.partner_id),
             response_time_ms: self.response_delay_ms,
         };
-
-        // Store bid
-        let mut bids: Vec<BidResponse> = board.get("bids").unwrap_or_default();
-        bids.push(bid.clone());
-        board.put("bids", bids);
-
-        println!("  ✅ {} bid: ${:.2}", self.partner_id, bid.price);
+        println!("  {} bid: ${:.2}", self.partner_id, bid.price);
+        board
+            .append("bids", bid)
+            .map_err(|e| CanoError::blackboard(format!("append bid: {e}")))?;
         Ok(AdExchangeState::ScoreBids)
     }
 }
 
-// ============================================================================
-// Phase 4: Bid Scoring (Split 3 - Percentage Strategy)
-// ============================================================================
-
+// Phase 4: bid scoring using atomic `Blackboard::append`.
 #[derive(Clone)]
 struct ScoreBidTask {
     bid_index: usize,
@@ -214,316 +138,221 @@ impl ScoreBidTask {
     async fn run(&self, res: &Resources) -> Result<AdExchangeState, CanoError> {
         let board = res.get::<Blackboard>()?;
         let bids: Vec<BidResponse> = board.get("bids")?;
-
-        if self.bid_index >= bids.len() {
-            return Err(CanoError::task_execution("Bid index out of range"));
-        }
-
-        let bid = &bids[self.bid_index];
-
-        println!("  📊 Scoring bid from {}...", bid.partner_id);
-
-        // Simulate scoring computation
+        let bid = bids
+            .get(self.bid_index)
+            .ok_or_else(|| CanoError::task_execution("bid index out of range"))?;
         tokio::time::sleep(Duration::from_millis(10)).await;
-
-        // Quality score based on partner history and response time
         let quality_multiplier = match bid.response_time_ms {
-            0..=50 => 1.1,     // Fast response bonus
-            51..=100 => 1.0,   // Normal
-            101..=150 => 0.95, // Slight penalty
-            _ => 0.9,          // Slow response penalty
+            0..=50 => 1.1,
+            51..=100 => 1.0,
+            101..=150 => 0.95,
+            _ => 0.9,
         };
-
-        let scored_bid = ScoredBid {
+        let scored = ScoredBid {
             bid: bid.clone(),
             score: bid.price * quality_multiplier,
-            rank: 0, // Will be set during auction
+            rank: 0,
         };
-
-        let score_value = scored_bid.score;
-
-        // Store scored bid
-        let mut scored_bids: Vec<ScoredBid> = board.get("scored_bids").unwrap_or_default();
-        scored_bids.push(scored_bid);
-        board.put("scored_bids", scored_bids);
-
-        println!("  ✅ Bid scored: ${:.2}", score_value);
+        println!("  scored {} -> ${:.2}", bid.partner_id, scored.score);
+        board
+            .append("scored_bids", scored)
+            .map_err(|e| CanoError::blackboard(format!("append scored_bid: {e}")))?;
         Ok(AdExchangeState::RunAuction)
     }
 }
 
-// ============================================================================
-// Phase 5: Auction
-// ============================================================================
-
-#[derive(Clone)]
 struct RunAuctionTask;
 
 #[task(state = AdExchangeState)]
 impl RunAuctionTask {
     async fn run(&self, res: &Resources) -> Result<AdExchangeState, CanoError> {
         let board = res.get::<Blackboard>()?;
-        println!("\n  🎯 Running auction...");
-
         let start = tokio::time::Instant::now();
         let mut scored_bids: Vec<ScoredBid> = board.get("scored_bids")?;
         let request: AdRequest = board.get("ad_request")?;
-
-        // Filter bids above floor price
         scored_bids.retain(|b| b.score >= request.floor_price);
-
         if scored_bids.is_empty() {
-            println!("  ❌ No valid bids above floor price");
-            let result = AuctionResult {
-                winner: None,
-                total_bids: 0,
-                auction_time_ms: start.elapsed().as_millis() as u64,
-            };
-            board.put("auction_result", result);
+            board.put(
+                "auction_result",
+                AuctionResult {
+                    winner: None,
+                    total_bids: 0,
+                    auction_time_ms: start.elapsed().as_millis() as u64,
+                },
+            );
             return Ok(AdExchangeState::ErrorTracking);
         }
-
-        // Sort by score (descending)
-        scored_bids.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap());
-
-        // Set ranks
+        scored_bids.sort_by(|a, b| b.score.total_cmp(&a.score));
         for (i, bid) in scored_bids.iter_mut().enumerate() {
             bid.rank = i + 1;
         }
-
         let winner = scored_bids[0].clone();
         println!(
-            "  🏆 Winner: {} at ${:.2}",
+            "  winner: {} at ${:.2}",
             winner.bid.partner_id, winner.score
         );
-
-        let result = AuctionResult {
-            winner: Some(winner),
-            total_bids: scored_bids.len(),
-            auction_time_ms: start.elapsed().as_millis() as u64,
-        };
-
-        board.put("auction_result", result);
+        board.put(
+            "auction_result",
+            AuctionResult {
+                winner: Some(winner),
+                total_bids: scored_bids.len(),
+                auction_time_ms: start.elapsed().as_millis() as u64,
+            },
+        );
         Ok(AdExchangeState::TrackResults)
     }
 }
 
-// ============================================================================
-// Phase 6: Tracking (Split 4 - Quorum Strategy)
-// ============================================================================
-
-// Wrapper enum for heterogeneous tracking tasks
-#[derive(Clone)]
-enum TrackingTask {
-    LogAnalytics,
-    UpdateMetrics,
-    NotifyWinner,
-    StoreAuction,
-}
-
+// Phase 6: heterogeneous tracking tasks composed with `SplitTasks` (All strategy).
+struct LogAnalyticsTask;
 #[task(state = AdExchangeState)]
-impl TrackingTask {
+impl LogAnalyticsTask {
     async fn run(&self, res: &Resources) -> Result<AdExchangeState, CanoError> {
-        let board = res.get::<Blackboard>()?;
-        match self {
-            TrackingTask::LogAnalytics => {
-                println!("  📈 Logging to analytics...");
-                tokio::time::sleep(Duration::from_millis(30)).await;
-
-                let result: AuctionResult = board.get("auction_result")?;
-                println!("  ✅ Analytics logged: {} bids", result.total_bids);
-                Ok(AdExchangeState::BuildResponse)
-            }
-            TrackingTask::UpdateMetrics => {
-                println!("  📊 Updating metrics...");
-                tokio::time::sleep(Duration::from_millis(25)).await;
-
-                println!("  ✅ Metrics updated");
-                Ok(AdExchangeState::BuildResponse)
-            }
-            TrackingTask::NotifyWinner => {
-                println!("  📬 Notifying winner...");
-
-                let result: AuctionResult = board.get("auction_result")?;
-                if let Some(winner) = result.winner {
-                    tokio::time::sleep(Duration::from_millis(40)).await;
-                    println!("  ✅ Winner {} notified", winner.bid.partner_id);
-                }
-
-                Ok(AdExchangeState::BuildResponse)
-            }
-            TrackingTask::StoreAuction => {
-                println!("  💾 Storing auction data...");
-                tokio::time::sleep(Duration::from_millis(35)).await;
-
-                println!("  ✅ Auction data stored");
-                Ok(AdExchangeState::BuildResponse)
-            }
-        }
+        let result: AuctionResult = res.get::<Blackboard>()?.get("auction_result")?;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        println!("  analytics logged ({} bids)", result.total_bids);
+        Ok(AdExchangeState::BuildResponse)
     }
 }
 
-// ============================================================================
-// Phase 7: Response Building
-// ============================================================================
+struct UpdateMetricsTask;
+#[task(state = AdExchangeState)]
+impl UpdateMetricsTask {
+    async fn run(&self) -> Result<AdExchangeState, CanoError> {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        println!("  metrics updated");
+        Ok(AdExchangeState::BuildResponse)
+    }
+}
 
-#[derive(Clone)]
+struct NotifyWinnerTask;
+#[task(state = AdExchangeState)]
+impl NotifyWinnerTask {
+    async fn run(&self, res: &Resources) -> Result<AdExchangeState, CanoError> {
+        let result: AuctionResult = res.get::<Blackboard>()?.get("auction_result")?;
+        if let Some(winner) = result.winner {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            println!("  notified winner {}", winner.bid.partner_id);
+        }
+        Ok(AdExchangeState::BuildResponse)
+    }
+}
+
+struct StoreAuctionTask;
+#[task(state = AdExchangeState)]
+impl StoreAuctionTask {
+    async fn run(&self) -> Result<AdExchangeState, CanoError> {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        println!("  auction stored");
+        Ok(AdExchangeState::BuildResponse)
+    }
+}
+
 struct BuildResponseTask;
-
 #[task(state = AdExchangeState)]
 impl BuildResponseTask {
     async fn run(&self, res: &Resources) -> Result<AdExchangeState, CanoError> {
         let board = res.get::<Blackboard>()?;
-        println!("\n  📦 Building response...");
-
         let request: AdRequest = board.get("ad_request")?;
         let result: AuctionResult = board.get("auction_result")?;
-
-        println!("\n🎯 Ad Exchange Response Summary:");
-        println!("  Request ID: {}", request.request_id);
-        println!("  Total Bids: {}", result.total_bids);
-        println!("  Auction Time: {}ms", result.auction_time_ms);
-
+        println!(
+            "\nResponse for {}: {} bids, auction {}ms",
+            request.request_id, result.total_bids, result.auction_time_ms
+        );
         if let Some(winner) = result.winner {
-            println!("  Winner: {}", winner.bid.partner_id);
-            println!("  Winning Price: ${:.2}", winner.score);
-            println!("  Creative: {}", winner.bid.creative_id);
-        } else {
-            println!("  Result: No Fill");
+            println!(
+                "  Winner: {} (${:.2}, {})",
+                winner.bid.partner_id, winner.score, winner.bid.creative_id
+            );
         }
-
         Ok(AdExchangeState::Complete)
     }
 }
 
-// ============================================================================
-// NoFill Handler
-// ============================================================================
-
-#[derive(Clone)]
 struct NoFillTask;
-
 #[task(state = AdExchangeState)]
 impl NoFillTask {
-    async fn run(&self, _res: &Resources) -> Result<AdExchangeState, CanoError> {
-        println!("\n⚠️  No Fill Response");
-        println!("Unable to complete ad request due to timeout or insufficient data.\n");
+    async fn run(&self) -> Result<AdExchangeState, CanoError> {
+        println!("\nNo fill response");
         Ok(AdExchangeState::Complete)
     }
 }
 
-// ============================================================================
-// Invalid Response Handler
-// ============================================================================
-
-#[derive(Clone)]
 struct InvalidResponseTask;
-
 #[task(state = AdExchangeState)]
 impl InvalidResponseTask {
-    async fn run(&self, _res: &Resources) -> Result<AdExchangeState, CanoError> {
-        println!("\n⚠️  Invalid Request");
-        println!("Request validation failed.\n");
+    async fn run(&self) -> Result<AdExchangeState, CanoError> {
+        println!("\nInvalid request");
         Ok(AdExchangeState::Complete)
     }
 }
 
-// ============================================================================
-// Phase 8: Error Tracking (Split 5 - All Strategy)
-// ============================================================================
-
-// Wrapper enum for error tracking tasks
-#[derive(Clone)]
-enum ErrorTrackingTask {
-    LogError,
-    UpdateErrorMetrics,
-}
-
+struct LogErrorTask;
 #[task(state = AdExchangeState)]
-impl ErrorTrackingTask {
+impl LogErrorTask {
     async fn run(&self, res: &Resources) -> Result<AdExchangeState, CanoError> {
-        let board = res.get::<Blackboard>()?;
-        match self {
-            ErrorTrackingTask::LogError => {
-                println!("  📝 Logging error...");
-                tokio::time::sleep(Duration::from_millis(20)).await;
-
-                // Determine error type from blackboard or state
-                let error_type = if board.get::<AuctionResult>("auction_result").is_ok() {
-                    "NoFill"
-                } else {
-                    "Rejected"
-                };
-
-                println!("  ✅ Error logged: {}", error_type);
-                Ok(AdExchangeState::NoFill)
-            }
-            ErrorTrackingTask::UpdateErrorMetrics => {
-                println!("  📊 Updating error metrics...");
-                tokio::time::sleep(Duration::from_millis(25)).await;
-
-                println!("  ✅ Error metrics updated");
-                Ok(AdExchangeState::NoFill)
-            }
-        }
+        let kind = if res
+            .get::<Blackboard>()?
+            .get::<AuctionResult>("auction_result")
+            .is_ok()
+        {
+            "NoFill"
+        } else {
+            "Rejected"
+        };
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        println!("  error logged: {kind}");
+        Ok(AdExchangeState::NoFill)
     }
 }
 
-// ============================================================================
-// Main Workflow Construction
-// ============================================================================
+struct UpdateErrorMetricsTask;
+#[task(state = AdExchangeState)]
+impl UpdateErrorMetricsTask {
+    async fn run(&self) -> Result<AdExchangeState, CanoError> {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        println!("  error metrics updated");
+        Ok(AdExchangeState::NoFill)
+    }
+}
 
 fn create_ad_exchange_workflow(board: Blackboard) -> Workflow<AdExchangeState> {
-    Workflow::new(Resources::new().insert(board.clone()))
-        // Phase 1: Validation
+    Workflow::new(Resources::new().insert(board))
         .register(AdExchangeState::Start, ValidateRequestTask)
-        // Invalid Response Handler
         .register(AdExchangeState::InvalidResponse, InvalidResponseTask)
-        // Phase 2: Context Gathering - SPLIT 1 (All Strategy)
-        // All three must succeed to proceed within 100ms timeout
-        // If any task fails or timeout is exceeded, workflow will error and transition to NoFill
         .register_split(
             AdExchangeState::GatherContext,
-            vec![
-                ContextTask::FetchUser,
-                ContextTask::FetchGeo,
-                ContextTask::DetectDevice,
-            ],
+            SplitTasks::new()
+                .with(FetchUserTask)
+                .with(FetchGeoTask)
+                .with(DetectDeviceTask),
             JoinConfig::new(JoinStrategy::All, AdExchangeState::RequestBids)
-                .with_timeout(Duration::from_millis(100)),
+                .with_timeout(Duration::from_millis(150)),
         )
-        // Phase 3: Bid Requests - SPLIT 2 (PartialTimeout Strategy)
-        // Accept whatever bids come back within 200ms
         .register_split(
             AdExchangeState::RequestBids,
             vec![
-                ContactDSPTask {
-                    partner_id: "DSP-FastBidder".to_string(),
-                    response_delay_ms: 45,
+                ContactDspTask {
+                    partner_id: "DSP-Fast".into(),
+                    response_delay_ms: 40,
                 },
-                ContactDSPTask {
-                    partner_id: "DSP-Premium".to_string(),
-                    response_delay_ms: 80,
+                ContactDspTask {
+                    partner_id: "DSP-Premium".into(),
+                    response_delay_ms: 70,
                 },
-                ContactDSPTask {
-                    partner_id: "DSP-Global".to_string(),
-                    response_delay_ms: 120,
+                ContactDspTask {
+                    partner_id: "DSP-Global".into(),
+                    response_delay_ms: 100,
                 },
-                ContactDSPTask {
-                    partner_id: "DSP-Slow".to_string(),
-                    response_delay_ms: 190,
-                },
-                ContactDSPTask {
-                    partner_id: "DSP-TooSlow".to_string(),
+                ContactDspTask {
+                    partner_id: "DSP-Slow".into(),
                     response_delay_ms: 250,
                 },
             ],
+            // PartialTimeout returns all bids that arrived within 160ms.
             JoinConfig::new(JoinStrategy::PartialTimeout, AdExchangeState::ScoreBids)
-                .with_timeout(Duration::from_millis(200)),
+                .with_timeout(Duration::from_millis(160)),
         )
-        // Phase 4: Bid Scoring - SPLIT 3 (All Strategy)
-        // Score all received bids within 50ms timeout
-        // If timeout or any scoring fails, workflow will error and transition to NoFill
         .register_split(
             AdExchangeState::ScoreBids,
             vec![
@@ -532,89 +361,63 @@ fn create_ad_exchange_workflow(board: Blackboard) -> Workflow<AdExchangeState> {
                 ScoreBidTask { bid_index: 2 },
             ],
             JoinConfig::new(JoinStrategy::All, AdExchangeState::RunAuction)
-                .with_timeout(Duration::from_millis(50)),
-        )
-        // Phase 5: Auction
-        .register(AdExchangeState::RunAuction, RunAuctionTask)
-        // Phase 6: Tracking - SPLIT 4 (All Strategy)
-        // All tracking tasks must complete within 100ms timeout
-        // If timeout or any task fails, workflow will error and transition to NoFill
-        .register_split(
-            AdExchangeState::TrackResults,
-            vec![
-                TrackingTask::LogAnalytics,
-                TrackingTask::UpdateMetrics,
-                TrackingTask::NotifyWinner,
-                TrackingTask::StoreAuction,
-            ],
-            JoinConfig::new(JoinStrategy::All, AdExchangeState::BuildResponse)
                 .with_timeout(Duration::from_millis(100)),
         )
-        // Phase 7: Response
+        .register(AdExchangeState::RunAuction, RunAuctionTask)
+        .register_split(
+            AdExchangeState::TrackResults,
+            SplitTasks::new()
+                .with(LogAnalyticsTask)
+                .with(UpdateMetricsTask)
+                .with(NotifyWinnerTask)
+                .with(StoreAuctionTask),
+            JoinConfig::new(JoinStrategy::All, AdExchangeState::BuildResponse)
+                .with_timeout(Duration::from_millis(150)),
+        )
         .register(AdExchangeState::BuildResponse, BuildResponseTask)
-        // NoFill handler (used when splits timeout or fail)
         .register(AdExchangeState::NoFill, NoFillTask)
-        // Phase 8: Error Tracking - SPLIT 5 (All Strategy)
-        // Both error logging and metrics must complete within 50ms timeout
         .register_split(
             AdExchangeState::ErrorTracking,
-            vec![
-                ErrorTrackingTask::LogError,
-                ErrorTrackingTask::UpdateErrorMetrics,
-            ],
+            SplitTasks::new()
+                .with(LogErrorTask)
+                .with(UpdateErrorMetricsTask),
             JoinConfig::new(JoinStrategy::All, AdExchangeState::NoFill)
-                .with_timeout(Duration::from_millis(50)),
+                .with_timeout(Duration::from_millis(100)),
         )
-        // Terminal states
-        .add_exit_states(vec![AdExchangeState::Complete, AdExchangeState::Rejected])
+        .add_exit_state(AdExchangeState::Complete)
 }
-
-// ============================================================================
-// Example Usage
-// ============================================================================
 
 #[tokio::main]
 async fn main() -> Result<(), CanoError> {
-    println!("🚀 Real-Time Ad Exchange Workflow\n");
-    println!("{}", "=".repeat(60));
-
+    println!("=== Real-Time Ad Exchange Workflow ===\n");
     let board = Blackboard::new();
+    board.put(
+        "ad_request",
+        AdRequest {
+            request_id: "req_abc123".into(),
+            placement_id: "placement_728x90_top".into(),
+            floor_price: 1.50,
+        },
+    );
 
-    // Create ad request
-    let request = AdRequest {
-        request_id: "req_abc123".to_string(),
-        placement_id: "placement_728x90_top".to_string(),
-        floor_price: 1.50,
-    };
-
-    board.put("ad_request", request);
-
-    // Build and execute workflow
     let workflow = create_ad_exchange_workflow(board.clone());
-
-    println!("\n🎬 Starting ad exchange workflow...\n");
     let start = tokio::time::Instant::now();
-
-    // Execute workflow - if splits timeout or fail, transition to NoFill
     let result = match workflow.orchestrate(AdExchangeState::Start).await {
         Ok(state) => state,
         Err(e) => {
-            // If workflow fails due to split timeout/error, handle as NoFill.
-            // Reuse the original workflow/blackboard so error tracking sees the real
-            // request and any context produced before the failure.
-            eprintln!("❌ Workflow error: {}", e);
+            eprintln!("Workflow error: {e}");
             board.put("error_reason", e.to_string());
-            println!("\n⚠️  Handling as No Fill due to error\n");
-
             workflow.orchestrate(AdExchangeState::ErrorTracking).await?
         }
     };
 
-    let total_time = start.elapsed();
-
-    println!("\n{}", "=".repeat(60));
-    println!("✅ Workflow completed in {:?}", total_time);
-    println!("   Final State: {:?}", result);
-
+    assert_eq!(result, AdExchangeState::Complete);
+    let bids: Vec<BidResponse> = board.get("bids")?;
+    assert_eq!(
+        bids.len(),
+        3,
+        "atomic append must preserve all 3 timely bids"
+    );
+    println!("\nCompleted in {:?} at {result:?}", start.elapsed());
     Ok(())
 }
