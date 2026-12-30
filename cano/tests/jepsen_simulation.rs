@@ -1481,3 +1481,60 @@ async fn jepsen_scheduler_skewed_node_clock_renewal_mutual_exclusion() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// 8. Fast-clock node cannot steal future Cron ticks
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jepsen_cron_fast_clock_node_cannot_steal_future_ticks() {
+    let nemesis = NemesisState::new(0xC004_F00D);
+    {
+        let mut cfg = nemesis.cfg.lock();
+        cfg.provide_server_now = true;
+        // Server is 10 minutes behind local clock -> local node is 10 minutes fast.
+        cfg.server_offset_ms = -600_000;
+    }
+
+    let runs = Arc::new(AtomicUsize::new(0));
+    #[derive(Clone)]
+    struct CountRun(Arc<AtomicUsize>);
+    #[task(state = ClusterState)]
+    impl CountRun {
+        async fn run(&self, _res: &Resources) -> Result<ClusterState, CanoError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(ClusterState::Done)
+        }
+    }
+
+    let wf = Workflow::bare()
+        .register(ClusterState::Run, CountRun(Arc::clone(&runs)))
+        .add_exit_state(ClusterState::Done);
+
+    let sched = Scheduler::new()
+        .cron("fast-cron", wf, ClusterState::Run, "* * * * * *")
+        .with_store(Arc::new(nemesis.node("fast-node")))
+        .with_instance_id("fast-node")
+        .with_lease_ttl(Duration::from_secs(2))
+        .start()
+        .await
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    sched.stop().await.unwrap();
+
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        0,
+        "fast-clock node must not execute cron ticks ahead of authoritative server clock"
+    );
+    assert!(
+        nemesis
+            .inner_sched
+            .load("fast-cron")
+            .await
+            .unwrap()
+            .is_none(),
+        "fast-clock node must not stamp last_tick ahead of authoritative server clock"
+    );
+}

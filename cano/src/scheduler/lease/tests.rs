@@ -1003,6 +1003,10 @@ fn a_cron_firing_is_due_once_and_never_after_a_later_one() {
         "an instance with a lagging clock must not run an older firing"
     );
     assert!(Due::Cron(tick + second).is_due(&rec, tick + second));
+    assert!(
+        !Due::Cron(tick + second * 600).is_due(&rec, tick),
+        "a fast-clock node must not claim a future cron firing before server now"
+    );
 }
 
 #[test]

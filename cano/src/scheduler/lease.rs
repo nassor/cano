@@ -336,7 +336,9 @@ impl Due {
                         .is_none_or(|last| plus(last, interval) <= now)
             }
             Due::Cron(tick) => {
-                !record.in_backoff(now) && record.last_tick.is_none_or(|last| last < tick)
+                !record.in_backoff(now)
+                    && now >= tick
+                    && record.last_tick.is_none_or(|last| last < tick)
             }
             Due::OnceAt(run_at) => {
                 let already_done = match record.once_completed_for {
