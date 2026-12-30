@@ -1400,3 +1400,84 @@ async fn jepsen_redb_store_concurrent_chaos_and_reopen() {
     // Keep AtomicBool import exercised cleanly.
     let _ = AtomicBool::new(true);
 }
+
+// ---------------------------------------------------------------------------
+// 7. Skewed node clocks during multi-renewal leases maintain mutual exclusion
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jepsen_scheduler_skewed_node_clock_renewal_mutual_exclusion() {
+    #[derive(Clone)]
+    struct ExclusiveHoldTask {
+        active: Arc<AtomicUsize>,
+        max_active: Arc<AtomicUsize>,
+        runs: Arc<AtomicUsize>,
+        hold: Duration,
+    }
+
+    #[task(state = ClusterState)]
+    impl ExclusiveHoldTask {
+        async fn run(&self, _res: &Resources) -> Result<ClusterState, CanoError> {
+            let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_active.fetch_max(cur, Ordering::SeqCst);
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.hold).await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(ClusterState::Done)
+        }
+    }
+
+    for server_offset_ms in [60_000i64, -60_000i64] {
+        let nemesis = NemesisState::new(0x5CEB_0000);
+        {
+            let mut cfg = nemesis.cfg.lock();
+            cfg.provide_server_now = true;
+            cfg.server_offset_ms = server_offset_ms;
+        }
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let ttl = Duration::from_millis(300);
+
+        let mut nodes = Vec::new();
+        for id in ["n1", "n2", "n3"] {
+            let wf = Workflow::bare()
+                .register(
+                    ClusterState::Run,
+                    ExclusiveHoldTask {
+                        active: Arc::clone(&active),
+                        max_active: Arc::clone(&max_active),
+                        runs: Arc::clone(&runs),
+                        // Hold > 2 * ttl to force multiple lease renewal cycles.
+                        hold: Duration::from_millis(750),
+                    },
+                )
+                .add_exit_state(ClusterState::Done);
+            let sched = Scheduler::new()
+                .every(
+                    "skew-job",
+                    wf,
+                    ClusterState::Run,
+                    Duration::from_millis(100),
+                )
+                .with_store(Arc::new(nemesis.node(id)))
+                .with_instance_id(id)
+                .with_lease_ttl(ttl)
+                .start()
+                .await
+                .unwrap();
+            nodes.push(sched);
+        }
+
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        for n in nodes {
+            n.stop().await.unwrap();
+        }
+        assert!(runs.load(Ordering::SeqCst) >= 1);
+        assert_eq!(
+            max_active.load(Ordering::SeqCst),
+            1,
+            "server_offset_ms={server_offset_ms}: lease renewal under clock skew violated mutual exclusion"
+        );
+    }
+}
