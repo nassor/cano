@@ -658,8 +658,8 @@ async fn remove_lost_ack_retry_cannot_wipe_recreated_record() {
     let nats = NatsFixture::start().await;
     let store_a = Arc::new(
         proxied_store(&nats, |b| {
-            b.with_operation_timeout(Duration::from_millis(600))
-                .with_retry(RetryMode::fixed(20, Duration::from_millis(150)))
+            b.with_operation_timeout(Duration::from_secs(2))
+                .with_retry(RetryMode::fixed(40, Duration::from_millis(150)))
         })
         .await,
     );
@@ -675,8 +675,8 @@ async fn clear_lost_ack_retry_cannot_wipe_new_run() {
     let nats = NatsFixture::start().await;
     let store_a = Arc::new(
         proxied_store(&nats, |b| {
-            b.with_operation_timeout(Duration::from_millis(600))
-                .with_retry(RetryMode::fixed(20, Duration::from_millis(150)))
+            b.with_operation_timeout(Duration::from_secs(2))
+                .with_retry(RetryMode::fixed(40, Duration::from_millis(150)))
         })
         .await,
     );

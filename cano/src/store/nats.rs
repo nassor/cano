@@ -522,6 +522,13 @@ impl NatsStore {
                 by_seq.insert(sequence, row);
             }
             if msg_info.pending == 0 {
+                if delivered < initial_pending {
+                    // A concurrent `clear` purged rows mid-read; retry rather than
+                    // returning a fractured prefix.
+                    return Err(Failure::transient(CanoError::checkpoint_store(
+                        "nats load_run: concurrent purge during read",
+                    )));
+                }
                 break;
             }
         }
@@ -755,25 +762,36 @@ impl NatsStore {
                     Ok(ack) => return Ok(CasOutcome::Written(ack.sequence)),
                     Err(e) => {
                         use std::error::Error as _;
-                        let is_wrong_last = e.source().is_some_and(|s| {
-                            s.downcast_ref::<async_nats::jetstream::Error>()
-                                .is_some_and(|js| {
-                                    js.error_code()
+                        let is_wrong_last = e.kind() == JsPublishErrorKind::WrongLastSequence
+                            || e.source().is_some_and(|s| {
+                                s.downcast_ref::<async_nats::jetstream::Error>()
+                                    .is_some_and(|js| {
+                                        js.error_code()
                                     == async_nats::jetstream::ErrorCode::STREAM_WRONG_LAST_SEQUENCE
-                                })
-                        }) || e.to_string().contains("wrong last sequence");
+                                    })
+                            })
+                            || e.to_string().contains("wrong last sequence");
                         if !is_wrong_last {
+                            let fatal = matches!(
+                                e.kind(),
+                                JsPublishErrorKind::MaxPayloadExceeded
+                                    | JsPublishErrorKind::StreamNotFound
+                            ) || has_fatal_source(&e);
                             return Err(Failure {
                                 error: CanoError::scheduler_store(format!("nats swap: {e}")),
-                                transient: !has_fatal_source(&e),
+                                transient: !fatal,
                             });
                         }
                     }
                 },
                 Err(e) => {
+                    let fatal = matches!(
+                        e.kind(),
+                        JsPublishErrorKind::MaxPayloadExceeded | JsPublishErrorKind::StreamNotFound
+                    ) || has_fatal_source(&e);
                     return Err(Failure {
                         error: CanoError::scheduler_store(format!("nats swap: {e}")),
-                        transient: !has_fatal_source(&e),
+                        transient: !fatal,
                     });
                 }
             }
@@ -1411,6 +1429,28 @@ fn has_fatal_source(err: &(dyn std::error::Error + 'static)) -> bool {
                 _ => {}
             }
         }
+        if let Some(create_err) =
+            src.downcast_ref::<async_nats::jetstream::context::CreateStreamError>()
+        {
+            use async_nats::jetstream::context::CreateStreamErrorKind;
+            match create_err.kind() {
+                CreateStreamErrorKind::EmptyStreamName
+                | CreateStreamErrorKind::InvalidStreamName
+                | CreateStreamErrorKind::DomainAndExternalSet => return true,
+                CreateStreamErrorKind::JetStream(js) if is_fatal_jetstream_error(&js) => {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if let Some(account_err) =
+            src.downcast_ref::<async_nats::jetstream::context::AccountError>()
+            && let async_nats::jetstream::context::AccountErrorKind::JetStream(js) =
+                account_err.kind()
+            && is_fatal_jetstream_error(&js)
+        {
+            return true;
+        }
         current = src.source();
     }
     false
@@ -1428,13 +1468,32 @@ struct LeaderEntry {
 }
 
 fn is_stream_not_found(err: &async_nats::jetstream::context::KeyValueError) -> bool {
+    use async_nats::jetstream::ErrorCode;
+    use async_nats::jetstream::context::{
+        GetStreamByNameError, GetStreamByNameErrorKind, GetStreamError, GetStreamErrorKind,
+    };
+    let is_not_found_js = |js: &async_nats::jetstream::Error| {
+        js.error_code() == ErrorCode::STREAM_NOT_FOUND || js.code() == 404
+    };
     let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
     while let Some(src) = cur {
         if let Some(js) = src.downcast_ref::<async_nats::jetstream::Error>()
-            && (js.error_code() == async_nats::jetstream::ErrorCode::STREAM_NOT_FOUND
-                || js.code() == 404)
+            && is_not_found_js(js)
         {
             return true;
+        }
+        if let Some(get_err) = src.downcast_ref::<GetStreamError>()
+            && let GetStreamErrorKind::JetStream(js) = get_err.kind()
+            && is_not_found_js(&js)
+        {
+            return true;
+        }
+        if let Some(get_err) = src.downcast_ref::<GetStreamByNameError>() {
+            match get_err.kind() {
+                GetStreamByNameErrorKind::NotFound => return true,
+                GetStreamByNameErrorKind::JetStream(js) if is_not_found_js(&js) => return true,
+                _ => {}
+            }
         }
         cur = src.source();
     }
@@ -1442,10 +1501,18 @@ fn is_stream_not_found(err: &async_nats::jetstream::context::KeyValueError) -> b
 }
 
 fn is_stream_name_exist(err: &async_nats::jetstream::context::CreateKeyValueError) -> bool {
+    use async_nats::jetstream::ErrorCode;
+    use async_nats::jetstream::context::{CreateStreamError, CreateStreamErrorKind};
     let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
     while let Some(src) = cur {
         if let Some(js) = src.downcast_ref::<async_nats::jetstream::Error>()
-            && js.error_code() == async_nats::jetstream::ErrorCode::STREAM_NAME_EXIST
+            && js.error_code() == ErrorCode::STREAM_NAME_EXIST
+        {
+            return true;
+        }
+        if let Some(create_err) = src.downcast_ref::<CreateStreamError>()
+            && let CreateStreamErrorKind::JetStream(js) = create_err.kind()
+            && js.error_code() == ErrorCode::STREAM_NAME_EXIST
         {
             return true;
         }
@@ -1853,5 +1920,55 @@ mod tests {
         }))
         .unwrap();
         assert!(!is_fatal_jetstream_error(&transient_js));
+    }
+
+    #[test]
+    fn stream_not_found_and_stream_name_exist_detect_wrapped_errors() {
+        use async_nats::jetstream::context::{
+            CreateKeyValueError, CreateStreamError, CreateStreamErrorKind, GetStreamError,
+            GetStreamErrorKind, KeyValueError,
+        };
+        use async_nats::jetstream::{Error as JsError, ErrorCode};
+
+        let js_404: JsError = serde_json::from_value(serde_json::json!({
+            "code": 404,
+            "err_code": ErrorCode::STREAM_NOT_FOUND.0,
+            "description": "stream not found"
+        }))
+        .unwrap();
+        let get_err = KeyValueError::with_source(
+            KeyValueErrorKind::GetBucket,
+            GetStreamError::new(GetStreamErrorKind::JetStream(js_404)),
+        );
+        assert!(is_stream_not_found(&get_err));
+
+        let js_exist: JsError = serde_json::from_value(serde_json::json!({
+            "code": 400,
+            "err_code": ErrorCode::STREAM_NAME_EXIST.0,
+            "description": "stream name already in use"
+        }))
+        .unwrap();
+        let create_err = CreateKeyValueError::with_source(
+            CreateKeyValueErrorKind::BucketCreate,
+            CreateStreamError::new(CreateStreamErrorKind::JetStream(js_exist)),
+        );
+        assert!(is_stream_name_exist(&create_err));
+
+        let js_503: JsError = serde_json::from_value(serde_json::json!({
+            "code": 503,
+            "err_code": ErrorCode::CLUSTER_NOT_AVAILABLE.0,
+            "description": "cluster unavailable"
+        }))
+        .unwrap();
+        let get_503 = KeyValueError::with_source(
+            KeyValueErrorKind::GetBucket,
+            GetStreamError::new(GetStreamErrorKind::JetStream(js_503.clone())),
+        );
+        assert!(!is_stream_not_found(&get_503));
+        let create_503 = CreateKeyValueError::with_source(
+            CreateKeyValueErrorKind::BucketCreate,
+            CreateStreamError::new(CreateStreamErrorKind::JetStream(js_503)),
+        );
+        assert!(!is_stream_name_exist(&create_503));
     }
 }

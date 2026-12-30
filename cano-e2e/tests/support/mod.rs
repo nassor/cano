@@ -899,10 +899,12 @@ pub async fn scenario_remove_lost_ack_retry_cannot_wipe_recreated_record(
     store_b: Arc<dyn SchedulerStore>,
     toxi: &Toxiproxy,
 ) {
+    // Warm both insert and remove so prepared statements are cached before injecting faults.
     store_a
         .compare_and_swap("warm-rm", None, b"w".to_vec())
         .await
         .unwrap();
+    store_a.remove("warm-rm").await.unwrap();
     let CasOutcome::Written(_) = store_b
         .compare_and_swap("rm-race", None, b"v1".to_vec())
         .await
@@ -911,12 +913,26 @@ pub async fn scenario_remove_lost_ack_retry_cannot_wipe_recreated_record(
         panic!("seed must write");
     };
 
-    toxi.blackhole_responses().await;
+    // Delay downstream ACKs so RTT 1 pins v1 and RTT 2 deletes it on the server while
+    // the reply is still in flight in Toxiproxy.
+    toxi.latency(400).await;
     let a = Arc::clone(&store_a);
     let task_a = tokio::spawn(async move { a.remove("rm-race").await });
 
-    // Let A's delete commit (pinned to v1) while its reply is dropped.
-    tokio::time::sleep(Duration::from_millis(900)).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if store_b.load("rm-race").await.unwrap().is_none() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "store_a remove did not commit v1 deletion within 5s"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Cut the proxy immediately to drop the delayed DELETE ACK and force a retry.
+    toxi.cut().await;
     let CasOutcome::Written(new_ver) = store_b
         .compare_and_swap("rm-race", None, b"v2-recreated".to_vec())
         .await
@@ -943,15 +959,32 @@ pub async fn scenario_clear_lost_ack_retry_cannot_wipe_new_run(
     store_b: Arc<dyn CheckpointStore>,
     toxi: &Toxiproxy,
 ) {
+    // Warm both append and clear so prepared statements are cached before injecting faults.
     store_a.append("warm-clr", row(0)).await.unwrap();
+    store_a.clear("warm-clr").await.unwrap();
     store_b.append("clr-race", row(0)).await.unwrap();
     store_b.append("clr-race", row(1)).await.unwrap();
 
-    toxi.blackhole_responses().await;
+    // Delay downstream ACKs so RTT 1 pins the old run and RTT 2 deletes it on the server
+    // while the reply is still in flight in Toxiproxy.
+    toxi.latency(400).await;
     let a = Arc::clone(&store_a);
     let task_a = tokio::spawn(async move { a.clear("clr-race").await });
 
-    tokio::time::sleep(Duration::from_millis(900)).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if store_b.load_run("clr-race").await.unwrap().is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "store_a clear did not commit within 5s"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Cut the proxy immediately to drop the delayed clear ACK and force a retry.
+    toxi.cut().await;
     let fresh = CheckpointRow::new(0, "NewRun", "fresh").with_created_at_ms(1_800_000_000_000);
     store_b
         .append("clr-race", fresh.clone())
@@ -1054,11 +1087,23 @@ pub async fn scenario_compare_and_swap_create_lost_ack_plus_remove_never_resurre
     let task_a =
         tokio::spawn(async move { a.compare_and_swap("resurrect", None, b"v1".to_vec()).await });
 
-    tokio::time::sleep(Duration::from_millis(900)).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if store_b.load("resurrect").await.unwrap().is_some() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "store_a create did not commit within 5s"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     store_b
         .remove("resurrect")
         .await
         .expect("B removes the created record");
+    // Wait past A's 600 ms operation timeout so Attempt 1 times out before healing.
+    tokio::time::sleep(Duration::from_millis(750)).await;
     toxi.heal().await;
 
     let _ = task_a.await.unwrap();

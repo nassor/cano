@@ -371,22 +371,51 @@ impl PostgresStore {
     async fn clear_once(
         &self,
         workflow_id: &str,
-        pinned_max_seq: &std::sync::atomic::AtomicI64,
+        pinned: Option<&std::sync::Mutex<Option<PinnedClear>>>,
     ) -> Result<(), Failure> {
         let client = Checkout::get(&self.pool, "clear").await?;
         let result = async {
-            let mut max_seq = pinned_max_seq.load(std::sync::atomic::Ordering::Relaxed);
-            if max_seq < 0 {
-                let select_max = client.prepare_cached(&self.sql.select_max_seq).await?;
-                let row = client.query_one(&select_max, &[&workflow_id]).await?;
-                let Some(found) = row.try_get::<_, Option<i64>>(0).ok().flatten() else {
-                    return Ok(());
-                };
-                max_seq = found;
-                pinned_max_seq.store(max_seq, std::sync::atomic::Ordering::Relaxed);
-            }
-            let delete = client.prepare_cached(&self.sql.delete_up_to_seq).await?;
-            client.execute(&delete, &[&workflow_id, &max_seq]).await?;
+            let Some(pinned) = pinned else {
+                let delete = client.prepare_cached(&self.sql.delete).await?;
+                client.execute(&delete, &[&workflow_id]).await?;
+                return Ok(());
+            };
+            let existing = pinned.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let targets = match existing {
+                Some(targets) => targets,
+                None => {
+                    let select = client
+                        .prepare_cached(&self.sql.select_clear_targets)
+                        .await?;
+                    let rows = client.query(&select, &[&workflow_id]).await?;
+                    if rows.is_empty() {
+                        return Ok(());
+                    }
+                    let mut write_ids = Vec::new();
+                    let mut null_seqs = Vec::new();
+                    for row in rows {
+                        let seq: i64 = row.try_get(0)?;
+                        let write_id: Option<Vec<u8>> = row.try_get(1)?;
+                        match write_id {
+                            Some(id) => write_ids.push(id),
+                            None => null_seqs.push(seq),
+                        }
+                    }
+                    let targets = PinnedClear {
+                        write_ids,
+                        null_seqs,
+                    };
+                    *pinned.lock().unwrap_or_else(|e| e.into_inner()) = Some(targets.clone());
+                    targets
+                }
+            };
+            let delete = client.prepare_cached(&self.sql.delete_pinned).await?;
+            client
+                .execute(
+                    &delete,
+                    &[&workflow_id, &targets.write_ids, &targets.null_seqs],
+                )
+                .await?;
             Ok(())
         }
         .await
@@ -606,15 +635,25 @@ impl CheckpointStore for PostgresStore {
     }
 
     async fn clear(&self, workflow_id: &str) -> Result<(), CanoError> {
-        // Pin the highest sequence seen on the first attempt so a lost-ACK retry
-        // cannot delete a newly started run at the same workflow_id.
-        let pinned_max_seq = std::sync::atomic::AtomicI64::new(-1);
-        let pinned_max_seq = &pinned_max_seq;
+        if matches!(self.retry, RetryMode::None) {
+            return retry::bounded(
+                "postgres clear",
+                self.operation_timeout,
+                self.clear_once(workflow_id, None),
+            )
+            .await
+            .map_err(|f| f.error);
+        }
+        // Pin the exact rows present on the first attempt (by `write_id`, or `sequence`
+        // for legacy rows without `write_id`) so a lost-ACK retry cannot delete a brand-new
+        // run started at the same workflow_id.
+        let pinned = std::sync::Mutex::new(None);
+        let pinned = &pinned;
         retry::run(&self.retry, |_| {
             retry::bounded(
                 "postgres clear",
                 self.operation_timeout,
-                self.clear_once(workflow_id, pinned_max_seq),
+                self.clear_once(workflow_id, Some(pinned)),
             )
         })
         .await
@@ -815,7 +854,13 @@ impl PostgresStore {
     ) -> Result<(CasOutcome, Option<chrono::DateTime<chrono::Utc>>), Failure> {
         let fail = |e: tokio_postgres::Error| statement_failure("scheduler swap", &e);
         let write_id_slice: &[u8] = write_id;
-        let swapped = match expected {
+        let (swapped, prior_sent) = match expected {
+            None if sent.load(std::sync::atomic::Ordering::Relaxed) => {
+                // Never re-execute INSERT on retry after Attempt 1 was sent: if another
+                // client removed the committed row in the meantime, re-inserting would
+                // resurrect it. Go straight to SELECT verification below.
+                (None, true)
+            }
             None => {
                 let insert = client
                     .prepare_cached(&self.scheduler.insert)
@@ -841,7 +886,6 @@ impl PostgresStore {
                 (row, prior_sent)
             }
         };
-        let (swapped, prior_sent) = swapped;
         if let Some(written) = swapped {
             let server_now = timestamp_from_ms_col(&written, 1);
             return Ok((
@@ -1288,7 +1332,6 @@ fn quote_identifier(name: &str) -> Result<String, CanoError> {
 }
 
 fn create_table_sql(table: &str) -> String {
-    let bare = table.rsplit('.').next().unwrap_or(table).trim_matches('"');
     format!(
         "CREATE TABLE IF NOT EXISTS {table} (
     sequence         bigint      NOT NULL,
@@ -1304,23 +1347,14 @@ fn create_table_sql(table: &str) -> String {
     state_snapshot   bytea,
     PRIMARY KEY (workflow_id, sequence)
 );
-DO $$ BEGIN
-    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = '{bare}' AND column_name = 'write_id') THEN
-        ALTER TABLE {table} ADD COLUMN write_id bytea;
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = '{bare}' AND column_name = 'metadata') THEN
-        ALTER TABLE {table} ADD COLUMN metadata bytea;
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = '{bare}' AND column_name = 'state_snapshot') THEN
-        ALTER TABLE {table} ADD COLUMN state_snapshot bytea;
-    END IF;
-END $$;"
+ALTER TABLE {table} ADD COLUMN IF NOT EXISTS write_id bytea;
+ALTER TABLE {table} ADD COLUMN IF NOT EXISTS metadata bytea;
+ALTER TABLE {table} ADD COLUMN IF NOT EXISTS state_snapshot bytea;"
     )
 }
 
 #[cfg(feature = "scheduler")]
 fn create_scheduler_sql(table: &str, sequence: &str) -> String {
-    let bare = table.rsplit('.').next().unwrap_or(table).trim_matches('"');
     format!(
         "CREATE TABLE IF NOT EXISTS {table} (
     flow_id    text        PRIMARY KEY,
@@ -1329,13 +1363,15 @@ fn create_scheduler_sql(table: &str, sequence: &str) -> String {
     write_id   bytea,
     updated_at timestamptz NOT NULL DEFAULT now()
 );
-DO $$ BEGIN
-    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = '{bare}' AND column_name = 'write_id') THEN
-        ALTER TABLE {table} ADD COLUMN write_id bytea;
-    END IF;
-END $$;
+ALTER TABLE {table} ADD COLUMN IF NOT EXISTS write_id bytea;
 CREATE SEQUENCE IF NOT EXISTS {sequence};"
     )
+}
+
+#[derive(Clone)]
+struct PinnedClear {
+    write_ids: Vec<Vec<u8>>,
+    null_seqs: Vec<i64>,
 }
 
 /// The SQL statements, rendered once for the configured table.
@@ -1345,10 +1381,11 @@ struct Statements {
     select_run: String,
     select_row: String,
     select_max_seq: String,
+    select_clear_targets: String,
     advisory_lock: String,
     try_advisory_lock: String,
     delete: String,
-    delete_up_to_seq: String,
+    delete_pinned: String,
     list_runs_all: String,
     list_runs_prefix: String,
     prune_candidates: String,
@@ -1376,12 +1413,15 @@ impl Statements {
                  WHERE workflow_id = $1 AND sequence = $2"
             ),
             select_max_seq: format!("SELECT MAX(sequence) FROM {table} WHERE workflow_id = $1"),
+            select_clear_targets: format!(
+                "SELECT sequence, write_id FROM {table} WHERE workflow_id = $1"
+            ),
             advisory_lock: "SELECT pg_advisory_xact_lock(hashtextextended($1, 1667329647))".into(),
             try_advisory_lock: "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 1667329647))"
                 .into(),
             delete: format!("DELETE FROM {table} WHERE workflow_id = $1"),
-            delete_up_to_seq: format!(
-                "DELETE FROM {table} WHERE workflow_id = $1 AND sequence <= $2"
+            delete_pinned: format!(
+                "DELETE FROM {table} WHERE workflow_id = $1 AND ((write_id IS NOT NULL AND write_id = ANY($2::bytea[])) OR (write_id IS NULL AND sequence = ANY($3::bigint[])))"
             ),
             list_runs_all: format!(
                 "WITH agg AS ( \
@@ -1780,7 +1820,9 @@ mod tests {
         assert!(default.contains("\"cano_checkpoints\""), "{default}");
         assert!(default.contains("write_id         bytea"), "{default}");
         assert!(
-            default.contains("ALTER TABLE \"cano_checkpoints\" ADD COLUMN write_id bytea;"),
+            default.contains(
+                "ALTER TABLE \"cano_checkpoints\" ADD COLUMN IF NOT EXISTS write_id bytea;"
+            ),
             "{default}"
         );
         assert!(
@@ -1796,8 +1838,9 @@ mod tests {
             "{qualified}"
         );
         assert!(
-            qualified
-                .contains("ALTER TABLE \"wf\".\"cano_checkpoints\" ADD COLUMN write_id bytea;"),
+            qualified.contains(
+                "ALTER TABLE \"wf\".\"cano_checkpoints\" ADD COLUMN IF NOT EXISTS write_id bytea;"
+            ),
             "{qualified}"
         );
     }

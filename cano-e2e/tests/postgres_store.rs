@@ -628,8 +628,8 @@ async fn remove_lost_ack_retry_cannot_wipe_recreated_record() {
     let pg = PgFixture::start().await;
     let store_a = Arc::new(
         PostgresStore::builder()
-            .with_operation_timeout(Duration::from_millis(600))
-            .with_retry(RetryMode::fixed(20, Duration::from_millis(150)))
+            .with_operation_timeout(Duration::from_secs(2))
+            .with_retry(RetryMode::fixed(40, Duration::from_millis(150)))
             .connect(&pg.proxied_dsn())
             .await
             .unwrap(),
@@ -646,8 +646,8 @@ async fn clear_lost_ack_retry_cannot_wipe_new_run() {
     let pg = PgFixture::start().await;
     let store_a = Arc::new(
         PostgresStore::builder()
-            .with_operation_timeout(Duration::from_millis(600))
-            .with_retry(RetryMode::fixed(20, Duration::from_millis(150)))
+            .with_operation_timeout(Duration::from_secs(2))
+            .with_retry(RetryMode::fixed(40, Duration::from_millis(150)))
             .connect(&pg.proxied_dsn())
             .await
             .unwrap(),
