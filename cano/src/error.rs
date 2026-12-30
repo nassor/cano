@@ -350,6 +350,15 @@ pub enum CanoError {
         limit: usize,
     },
 
+    /// A checkpoint write failed because `(workflow_id, sequence)` already exists
+    /// (fenced loss against a concurrent writer or duplicate append).
+    CheckpointConflict {
+        /// The workflow run whose sequence frontier conflicted.
+        workflow_id: String,
+        /// The conflicting sequence number.
+        sequence: u64,
+    },
+
     /// A non-retryable failure wrapped to short-circuit task and batch retry loops.
     ///
     /// Constructed via [`CanoError::permanent`], which avoids double-wrapping an
@@ -537,6 +546,34 @@ impl CanoError {
         CanoError::MaxTransitionsExceeded { count, limit }
     }
 
+    /// Create a structured checkpoint conflict error for duplicate `(workflow_id, sequence)`.
+    pub fn checkpoint_conflict(workflow_id: impl Into<String>, sequence: u64) -> Self {
+        CanoError::CheckpointConflict {
+            workflow_id: workflow_id.into(),
+            sequence,
+        }
+    }
+
+    /// Whether this error indicates a duplicate `(workflow_id, sequence)` conflict
+    /// (fenced loss against another writer). Peels `WithStateContext` / `Permanent`
+    /// and includes a string fallback for custom third-party `CheckpointStore` impls.
+    pub fn is_checkpoint_conflict(&self) -> bool {
+        let mut cur = self;
+        loop {
+            match cur {
+                CanoError::WithStateContext { source, .. } | CanoError::Permanent(source) => {
+                    cur = source.as_ref();
+                }
+                CanoError::CheckpointConflict { .. } => return true,
+                CanoError::CheckpointStore(msg) => {
+                    let lower = msg.to_ascii_lowercase();
+                    return lower.contains("checkpoint conflict") || lower.contains("duplicate");
+                }
+                _ => return false,
+            }
+        }
+    }
+
     /// Wrap `source` as a permanent, non-retryable error.
     ///
     /// If `source` is already [`CanoError::Permanent`], it is returned unchanged
@@ -621,6 +658,7 @@ impl CanoError {
             CanoError::CircuitHalfOpenBusy(msg) => msg,
             CanoError::RateLimited { .. } => "rate limited",
             CanoError::CheckpointStore(msg) => msg,
+            CanoError::CheckpointConflict { .. } => "checkpoint sequence conflict",
             CanoError::SchedulerStore(msg) => msg,
             CanoError::CompensationFailed { errors } => errors
                 .first()
@@ -713,7 +751,9 @@ impl CanoError {
             CanoError::CircuitOpen(_) => "circuit_open",
             CanoError::CircuitHalfOpenBusy(_) => "circuit_half_open_busy",
             CanoError::RateLimited { .. } => "rate_limited",
-            CanoError::CheckpointStore(_) => "checkpoint_store",
+            CanoError::CheckpointStore(_) | CanoError::CheckpointConflict { .. } => {
+                "checkpoint_store"
+            }
             CanoError::SchedulerStore(_) => "scheduler_store",
             CanoError::CompensationFailed { .. } => "compensation_failed",
             CanoError::Generic(_) => "generic",
@@ -754,6 +794,13 @@ impl std::fmt::Display for CanoError {
                 )
             }
             CanoError::CheckpointStore(msg) => write!(f, "Checkpoint store error: {msg}"),
+            CanoError::CheckpointConflict {
+                workflow_id,
+                sequence,
+            } => write!(
+                f,
+                "Checkpoint conflict: workflow_id={workflow_id:?} already has sequence {sequence}"
+            ),
             CanoError::SchedulerStore(msg) => write!(f, "Scheduler store error: {msg}"),
             CanoError::CompensationFailed { errors } => {
                 write!(f, "Compensation failed ({} error(s))", errors.len())?;

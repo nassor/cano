@@ -385,6 +385,7 @@ async fn a_lost_lease_cancels_the_run_and_keeps_the_new_owners_record() {
             prev_run_count: None,
             prev_last_run: None,
             prev_last_tick: None,
+            claimed_once_at: None,
         });
         rec.written_by = "thief".into();
         let bytes = serde_json::to_vec(&rec).unwrap();
@@ -436,6 +437,7 @@ async fn an_expired_foreign_lease_counts_as_a_failure() {
                 prev_run_count: None,
                 prev_last_run: None,
                 prev_last_tick: None,
+                claimed_once_at: None,
             }),
             written_by: "ghost".into(),
             written_at: now - chrono::Duration::seconds(60),
@@ -793,8 +795,8 @@ async fn a_release_that_gives_up_keeps_others_out_until_its_owner_claims_again()
     let rec = record(&store.inner, "f");
     assert_eq!(rec.run_count, 2);
     assert_eq!(
-        rec.failure_streak, 0,
-        "a takeover by the owner is not a failure"
+        rec.failure_streak, 1,
+        "an unreleased abandoned lease counts as a failure when re-claimed"
     );
     assert_eq!(a.wait_idle("f").await.unwrap().status, Status::Completed);
     assert_eq!(probe.runs(), 2);
@@ -1074,6 +1076,7 @@ async fn a_store_outage_after_an_expired_foreign_lease_does_not_busy_poll() {
             prev_run_count: None,
             prev_last_run: None,
             prev_last_tick: None,
+            claimed_once_at: None,
         }),
         written_by: "other".into(),
         written_at: now,
@@ -1764,6 +1767,7 @@ fn store_backed_failures_and_expired_leases_emit_scheduler_metrics() {
                     prev_run_count: None,
                     prev_last_run: None,
                     prev_last_tick: None,
+                    claimed_once_at: None,
                 }),
                 written_by: "dead".into(),
                 written_at: now - chrono::Duration::seconds(60),
@@ -2049,7 +2053,7 @@ async fn claim_lost_ack_with_concurrent_reset_flow_wins_without_not_due() {
         };
         assert_eq!(held.id(), id);
         assert_eq!(held.record().run_count, 1);
-        assert!(held.remaining(Utc::now()) > Duration::ZERO);
+        assert!(held.remaining() > Duration::ZERO);
     }
 }
 
@@ -2310,7 +2314,7 @@ async fn held_lease_remaining_is_monotonic_and_slow_swap_bounded() {
     else {
         panic!("claim must win");
     };
-    let rem = held.remaining(Utc::now());
+    let rem = held.remaining();
     assert!(
         rem < Duration::from_millis(120),
         "slow swap must eat into monotonic remaining time, got {rem:?}"
@@ -2321,7 +2325,7 @@ async fn held_lease_remaining_is_monotonic_and_slow_swap_bounded() {
     if let Some(lease) = held.record.lease.as_mut() {
         lease.expires_at = Utc::now() + chrono::Duration::hours(10);
     }
-    assert!(held.remaining(Utc::now()) < Duration::from_millis(120));
+    assert!(held.remaining() < Duration::from_millis(120));
 
     // 3. Slow swap in renew: expires_mono is also anchored BEFORE self.swap.
     let fresh_store = HookedStore::new();
@@ -2347,9 +2351,9 @@ async fn held_lease_remaining_is_monotonic_and_slow_swap_bounded() {
     fresh_store.delay_swap_ms.store(120, Ordering::SeqCst);
     assert!(matches!(
         fresh_coord.renew("g", &mut held2).await,
-        super::Renew::Held
+        super::Renew::Renewed
     ));
-    let rem_after_renew = held2.remaining(Utc::now());
+    let rem_after_renew = held2.remaining();
     assert!(
         rem_after_renew < Duration::from_millis(120),
         "slow renew swap must bound expires_mono from before swap, got {rem_after_renew:?}"
@@ -2437,13 +2441,13 @@ async fn renew_returns_lost_when_timeout_at_elapses_or_remaining_hits_zero() {
     sleep(Duration::from_millis(20)).await;
     // Iter 1 hits reset conflict and reloads (updating version without extending
     // expires_mono), then fail_swap_after_next_load triggers a transient error on iter 2
-    // so renew exits Renew::Held and we directly observe expires_mono stayed orig_mono.
+    // so renew exits Renew::Retry and we directly observe expires_mono stayed orig_mono.
     store
         .fail_swap_after_next_load
         .store(true, Ordering::SeqCst);
     assert!(matches!(
         coord.renew("h", &mut held3).await,
-        super::Renew::Held
+        super::Renew::Retry
     ));
     assert_ne!(held3.version, orig_version);
     assert_eq!(held3.expires_mono, orig_mono);
@@ -2550,6 +2554,7 @@ async fn cron_reaping_expired_lease_anchors_backoff_at_expiry_and_does_not_skip_
                 prev_run_count: None,
                 prev_last_run: None,
                 prev_last_tick: None,
+                claimed_once_at: None,
             }),
             written_by: "crashed-day1".into(),
             written_at: day_ago,
@@ -2611,6 +2616,7 @@ async fn reset_clears_expired_lease_while_preserving_live_lease() {
                 prev_run_count: None,
                 prev_last_run: None,
                 prev_last_tick: None,
+                claimed_once_at: None,
             }),
             ..FlowRecord::default()
         },
@@ -2630,6 +2636,7 @@ async fn reset_clears_expired_lease_while_preserving_live_lease() {
                 prev_run_count: None,
                 prev_last_run: None,
                 prev_last_tick: None,
+                claimed_once_at: None,
             }),
             ..FlowRecord::default()
         },
@@ -2846,7 +2853,7 @@ async fn cancel_request_matches_session_and_clears_on_reset() {
     // Lease renewal after cancel request ignores cancel and keeps lease held.
     assert!(matches!(
         c1.renew_inner("cf", &mut held, true).await,
-        super::Renew::Held
+        super::Renew::Renewed
     ));
     // Releasing the lease clears the cancel request too.
     let _ = c1

@@ -891,3 +891,179 @@ pub async fn scenario_scheduler_lost_ack_preserves_ticks(
 
     sched2.stop().await.unwrap();
 }
+
+/// Lost-ACK retry of `remove` must not wipe a record deleted and recreated by another
+/// client while the first client's response was blackholed.
+pub async fn scenario_remove_lost_ack_retry_cannot_wipe_recreated_record(
+    store_a: Arc<dyn SchedulerStore>,
+    store_b: Arc<dyn SchedulerStore>,
+    toxi: &Toxiproxy,
+) {
+    store_a
+        .compare_and_swap("warm-rm", None, b"w".to_vec())
+        .await
+        .unwrap();
+    let CasOutcome::Written(_) = store_b
+        .compare_and_swap("rm-race", None, b"v1".to_vec())
+        .await
+        .unwrap()
+    else {
+        panic!("seed must write");
+    };
+
+    toxi.blackhole_responses().await;
+    let a = Arc::clone(&store_a);
+    let task_a = tokio::spawn(async move { a.remove("rm-race").await });
+
+    // Let A's delete commit (pinned to v1) while its reply is dropped.
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let CasOutcome::Written(new_ver) = store_b
+        .compare_and_swap("rm-race", None, b"v2-recreated".to_vec())
+        .await
+        .expect("recreate after A's delete committed must succeed")
+    else {
+        panic!("recreate must write");
+    };
+    toxi.heal().await;
+    task_a.await.unwrap().expect("A's retried remove completes");
+
+    let rec = store_b
+        .load("rm-race")
+        .await
+        .unwrap()
+        .expect("recreated record must survive A's retried remove");
+    assert_eq!(rec.version, new_ver);
+    assert_eq!(rec.value, b"v2-recreated");
+}
+
+/// Lost-ACK retry of `clear` must not wipe rows appended by a brand-new run started
+/// after the first run's clear committed.
+pub async fn scenario_clear_lost_ack_retry_cannot_wipe_new_run(
+    store_a: Arc<dyn CheckpointStore>,
+    store_b: Arc<dyn CheckpointStore>,
+    toxi: &Toxiproxy,
+) {
+    store_a.append("warm-clr", row(0)).await.unwrap();
+    store_b.append("clr-race", row(0)).await.unwrap();
+    store_b.append("clr-race", row(1)).await.unwrap();
+
+    toxi.blackhole_responses().await;
+    let a = Arc::clone(&store_a);
+    let task_a = tokio::spawn(async move { a.clear("clr-race").await });
+
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let fresh = CheckpointRow::new(0, "NewRun", "fresh").with_created_at_ms(1_800_000_000_000);
+    store_b
+        .append("clr-race", fresh.clone())
+        .await
+        .expect("new run seq 0 must commit after A's clear");
+    toxi.heal().await;
+    task_a.await.unwrap().expect("A's retried clear completes");
+
+    let rows = store_b.load_run("clr-race").await.unwrap();
+    assert_eq!(rows, vec![fresh], "A's retried clear must not wipe new run");
+}
+
+/// Concurrent `prune_older_than` racing with an append on a resumed run must never tear
+/// the log or delete the newly appended rows.
+pub async fn scenario_prune_older_than_racing_append_never_tears_or_wipes_resumed_run(
+    store_a: Arc<dyn CheckpointStore>,
+    store_b: Arc<dyn CheckpointStore>,
+) {
+    let old_ms = 1_600_000_000_000u64;
+    let new_ms = 1_800_000_000_000u64;
+    for round in 0..8 {
+        let id = format!("prune-race-{round}");
+        store_a
+            .append(
+                &id,
+                CheckpointRow::new(0, "Old", "t").with_created_at_ms(old_ms),
+            )
+            .await
+            .unwrap();
+        let fresh = CheckpointRow::new(1, "Resumed", "t").with_created_at_ms(new_ms);
+        let a = Arc::clone(&store_a);
+        let b = Arc::clone(&store_b);
+        let id_a = id.clone();
+        let id_b = id.clone();
+        let fresh_clone = fresh.clone();
+        let (pruned, appended) = tokio::join!(
+            a.prune_older_than(1_700_000_000_000),
+            b.append(&id_b, fresh_clone)
+        );
+        pruned.expect("prune succeeds");
+        appended.expect("concurrent append succeeds");
+        let rows = store_a.load_run(&id_a).await.unwrap();
+        assert!(
+            rows.iter().any(|r| r.sequence == 1 && r.state == "Resumed"),
+            "round {round}: resumed row was torn or wiped by prune: {rows:?}"
+        );
+    }
+}
+
+/// Concurrent identical-payload CAS race with lost ACK: a writer whose request timed out
+/// before commit must NOT mistake a rival's identical bytes for its own commit.
+pub async fn scenario_compare_and_swap_identical_payload_race_with_lost_ack(
+    store_a: Arc<dyn SchedulerStore>,
+    store_b: Arc<dyn SchedulerStore>,
+    toxi: &Toxiproxy,
+) {
+    store_a
+        .compare_and_swap("warm-idcas", None, b"w".to_vec())
+        .await
+        .unwrap();
+    let payload = b"identical-bytes".to_vec();
+
+    toxi.blackhole().await;
+    let a = Arc::clone(&store_a);
+    let p_a = payload.clone();
+    let task_a = tokio::spawn(async move { a.compare_and_swap("idcas", None, p_a).await });
+
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let CasOutcome::Written(_) = store_b
+        .compare_and_swap("idcas", None, payload)
+        .await
+        .unwrap()
+    else {
+        panic!("B must win initial create");
+    };
+    toxi.heal().await;
+
+    let outcome_a = task_a.await.unwrap().expect("A's retry returns Conflict");
+    assert_eq!(
+        outcome_a,
+        CasOutcome::Conflict,
+        "A must not absorb B's identical-payload CAS"
+    );
+}
+
+/// Lost-ACK on `compare_and_swap(id, None, v1)` followed by `remove` must not resurrect
+/// the deleted record when the first client retries.
+pub async fn scenario_compare_and_swap_create_lost_ack_plus_remove_never_resurrects(
+    store_a: Arc<dyn SchedulerStore>,
+    store_b: Arc<dyn SchedulerStore>,
+    toxi: &Toxiproxy,
+) {
+    store_a
+        .compare_and_swap("warm-res", None, b"w".to_vec())
+        .await
+        .unwrap();
+
+    toxi.blackhole_responses().await;
+    let a = Arc::clone(&store_a);
+    let task_a =
+        tokio::spawn(async move { a.compare_and_swap("resurrect", None, b"v1".to_vec()).await });
+
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    store_b
+        .remove("resurrect")
+        .await
+        .expect("B removes the created record");
+    toxi.heal().await;
+
+    let _ = task_a.await.unwrap();
+    assert!(
+        store_b.load("resurrect").await.unwrap().is_none(),
+        "retried create must not resurrect a removed record"
+    );
+}

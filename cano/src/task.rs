@@ -197,6 +197,19 @@ where
     ///
     /// Returns a [`CanoError`] propagated from the task logic.
     async fn run(&self, res: &Resources) -> Result<TState, CanoError>;
+
+    /// Internal validation hook: `true` when this task is a checkpointed `SubWorkflow`.
+    #[doc(hidden)]
+    fn __cano_checkpointed_subworkflow(&self) -> bool {
+        false
+    }
+
+    /// Internal validation hook: `true` when this task is a `SubWorkflow` whose child
+    /// contains any `SuspendTask` state.
+    #[doc(hidden)]
+    fn __cano_subworkflow_has_suspend(&self) -> bool {
+        false
+    }
 }
 
 impl<TState> Task<TState> for Box<dyn Task<TState>>
@@ -209,6 +222,14 @@ where
 
     fn name(&self) -> Cow<'static, str> {
         (**self).name()
+    }
+
+    fn __cano_checkpointed_subworkflow(&self) -> bool {
+        (**self).__cano_checkpointed_subworkflow()
+    }
+
+    fn __cano_subworkflow_has_suspend(&self) -> bool {
+        (**self).__cano_subworkflow_has_suspend()
     }
 
     fn run<'life0: 'async_trait, 'life1: 'async_trait, 'async_trait>(
@@ -238,6 +259,14 @@ where
 
     fn name(&self) -> Cow<'static, str> {
         (**self).name()
+    }
+
+    fn __cano_checkpointed_subworkflow(&self) -> bool {
+        (**self).__cano_checkpointed_subworkflow()
+    }
+
+    fn __cano_subworkflow_has_suspend(&self) -> bool {
+        (**self).__cano_subworkflow_has_suspend()
     }
 
     fn run<'life0: 'async_trait, 'life1: 'async_trait, 'async_trait>(

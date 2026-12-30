@@ -46,6 +46,11 @@ pub(crate) const CHECKPOINT_STORE: StoreTraitSpec = StoreTraitSpec {
     ],
     optional: &[
         (
+            "clear_if_max_sequence",
+            "clear_if_max_sequence(&self, workflow_id: &str, expected_max_sequence: u64) -> Result<bool, CanoError>",
+        ),
+        ("now_ms", "now_ms(&self) -> Result<u64, CanoError>"),
+        (
             "list_runs",
             "list_runs(&self, filter: &RunFilter) -> Result<Vec<RunSummary>, CanoError>",
         ),
@@ -73,7 +78,16 @@ pub(crate) const SCHEDULER_STORE: StoreTraitSpec = StoreTraitSpec {
             "remove(&self, flow_id: &str) -> Result<(), CanoError>",
         ),
     ],
-    optional: &[],
+    optional: &[
+        (
+            "load_stamped",
+            "load_stamped(&self, flow_id: &str) -> Result<(Option<VersionedRecord>, Option<chrono::DateTime<chrono::Utc>>), CanoError>",
+        ),
+        (
+            "compare_and_swap_stamped",
+            "compare_and_swap_stamped(&self, flow_id: &str, expected: Option<u64>, value: Vec<u8>) -> Result<(CasOutcome, Option<chrono::DateTime<chrono::Utc>>), CanoError>",
+        ),
+    ],
 };
 
 pub(crate) fn expand(

@@ -125,6 +125,10 @@ pub(super) struct Lease {
         deserialize_with = "deserialize_double_option"
     )]
     pub(super) prev_last_tick: Option<Option<DateTime<Utc>>>,
+    /// If this lease was claimed for a `Due::OnceAt(run_at)` tick, records that
+    /// instant so conflict-reloaded releases still stamp `once_completed_for`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) claimed_once_at: Option<DateTime<Utc>>,
 }
 
 impl Lease {
@@ -150,10 +154,16 @@ pub(super) struct FlowRecord {
     pub(super) last_run: Option<DateTime<Utc>>,
     /// The cron firing the last claimed run belongs to.
     pub(super) last_tick: Option<DateTime<Utc>>,
-    /// Timestamp of the last completed/finished `once_at` run (so crashed one-shot
-    /// leases still fail over to another instance instead of looking already done).
+    /// Timestamp of the last completed `once_at` run (legacy fallback for older records
+    /// lacking `once_completed_for`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) once_ran_at: Option<DateTime<Utc>>,
+    /// The exact `OnceAt(run_at)` instant that finished with `Ok(())`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) once_completed_for: Option<DateTime<Utc>>,
+    /// Strictly increasing fencing token bumped on every successful lease claim.
+    #[serde(default)]
+    pub(super) fencing_token: u64,
     pub(super) failure_streak: u32,
     pub(super) next_eligible: Option<DateTime<Utc>>,
     pub(super) last_error: Option<String>,
@@ -265,10 +275,14 @@ impl FlowRecord {
         policy: &BackoffPolicy,
         result: &CanoResult<()>,
         now: DateTime<Utc>,
+        claimed_once_at: Option<DateTime<Utc>>,
     ) {
-        self.once_ran_at = Some(now);
         match result {
             Ok(()) => {
+                if let Some(run_at) = claimed_once_at {
+                    self.once_completed_for = Some(run_at);
+                    self.once_ran_at = Some(now.max(run_at));
+                }
                 self.succeed();
                 if self.paused {
                     self.state = FlowState::Paused;
@@ -325,9 +339,11 @@ impl Due {
                 !record.in_backoff(now) && record.last_tick.is_none_or(|last| last < tick)
             }
             Due::OnceAt(run_at) => {
-                !record.in_backoff(now)
-                    && now >= run_at
-                    && record.once_ran_at.is_none_or(|ran| ran < run_at)
+                let already_done = match record.once_completed_for {
+                    Some(completed) => completed == run_at,
+                    None => record.once_ran_at.is_some_and(|ran| ran >= run_at),
+                };
+                !record.in_backoff(now) && now >= run_at && !already_done
             }
         }
     }
@@ -358,6 +374,8 @@ pub(super) enum Claim {
 pub(super) struct HeldLease {
     version: u64,
     id: u64,
+    fencing_token: u64,
+    claimed_once_at: Option<DateTime<Utc>>,
     record: FlowRecord,
     expires_mono: tokio::time::Instant,
 }
@@ -367,19 +385,23 @@ impl HeldLease {
         self.id
     }
 
+    pub(super) fn fencing_token(&self) -> u64 {
+        self.fencing_token
+    }
+
+    pub(super) fn is_cancel_requested(&self, coord: &Coordinator) -> bool {
+        self.record.cancel_matches(coord.session, self.id)
+    }
+
     pub(super) fn record(&self) -> &FlowRecord {
         &self.record
     }
 
-    /// Time left on the lease as last written, bounded by both wall clock and
-    /// monotonic elapsed time; zero once it ran out.
-    fn remaining(&self, now: DateTime<Utc>) -> Duration {
-        let wall_remaining = self.record.lease.as_ref().map_or(Duration::ZERO, |lease| {
-            (lease.expires_at - now).to_std().unwrap_or(Duration::ZERO)
-        });
+    /// Time left on the lease as measured strictly by monotonic time so local
+    /// wall-clock skew or backward jumps cannot falsely expire or extend it.
+    fn remaining(&self) -> Duration {
         self.expires_mono
             .saturating_duration_since(tokio::time::Instant::now())
-            .min(wall_remaining)
     }
 }
 
@@ -401,12 +423,17 @@ enum ReleaseAttempt {
 }
 
 enum AbortAttempt {
-    Resolved(Box<FlowRecord>),
+    Resolved {
+        record: Box<FlowRecord>,
+        /// `false` when the record currently had no lease (a delayed commit might still land).
+        confirmed_cleared: bool,
+    },
     Conflict,
 }
 
 enum Renew {
-    Held,
+    Renewed,
+    Retry,
     CancelRequested,
     Lost(Option<Box<FlowRecord>>),
 }
@@ -424,10 +451,10 @@ pub(super) struct Coordinator {
     ttl: Duration,
     writes: AtomicU64,
     leases: AtomicU64,
-    /// Bounded record of `(flow_id, lease_id)` pairs from unstarted claims whose
-    /// `abort_claim` gave up during a store outage, so a later `claim` on this same
-    /// session can restore pre-claim counters before checking `due.is_due`.
-    unstarted_leases: parking_lot::Mutex<VecDeque<(Arc<str>, u64)>>,
+    /// Bounded record of `(flow_id, lease_id, sent_at)` triples from unstarted claims
+    /// whose `abort_claim` gave up (or saw `lease == None` while a delayed commit could
+    /// still land), retained for `2 * ttl`.
+    unstarted_leases: parking_lot::Mutex<VecDeque<(Arc<str>, u64, tokio::time::Instant)>>,
 }
 
 /// Run a store call so that a panic inside a custom store becomes an error instead of
@@ -497,31 +524,39 @@ impl Coordinator {
         self.is_same_session(lease) && lease.id == lease_id
     }
 
+    fn prune_unstarted(guard: &mut VecDeque<(Arc<str>, u64, tokio::time::Instant)>, ttl: Duration) {
+        let max_age = ttl.saturating_mul(2);
+        let now = tokio::time::Instant::now();
+        guard.retain(|(_, _, sent_at)| now.saturating_duration_since(*sent_at) < max_age);
+    }
+
     pub(super) fn record_unstarted(&self, flow_id: &str, lease_id: u64) {
         let mut guard = self.unstarted_leases.lock();
+        Self::prune_unstarted(&mut guard, self.ttl);
         if guard
             .iter()
-            .any(|(f, id)| &**f == flow_id && *id == lease_id)
+            .any(|(f, id, _)| &**f == flow_id && *id == lease_id)
         {
             return;
         }
         if guard.len() >= MAX_UNSTARTED_LEASES {
             guard.pop_front();
         }
-        guard.push_back((Arc::from(flow_id), lease_id));
+        guard.push_back((Arc::from(flow_id), lease_id, tokio::time::Instant::now()));
     }
 
     fn is_unstarted(&self, flow_id: &str, lease_id: u64) -> bool {
-        self.unstarted_leases
-            .lock()
+        let mut guard = self.unstarted_leases.lock();
+        Self::prune_unstarted(&mut guard, self.ttl);
+        guard
             .iter()
-            .any(|(f, id)| &**f == flow_id && *id == lease_id)
+            .any(|(f, id, _)| &**f == flow_id && *id == lease_id)
     }
 
     fn remove_unstarted(&self, flow_id: &str, lease_id: u64) {
-        self.unstarted_leases
-            .lock()
-            .retain(|(f, id)| !(&**f == flow_id && *id == lease_id));
+        let mut guard = self.unstarted_leases.lock();
+        Self::prune_unstarted(&mut guard, self.ttl);
+        guard.retain(|(f, id, _)| !(&**f == flow_id && *id == lease_id));
     }
 
     #[cfg(feature = "tracing")]
@@ -529,20 +564,26 @@ impl Coordinator {
         &self.instance_id
     }
 
-    /// The record and its version; `None` when the flow was never written.
-    async fn load(&self, flow_id: &str) -> Result<Option<(u64, FlowRecord)>, CanoError> {
-        guarded(self.ttl, self.store.load(flow_id))
-            .await?
+    /// The record, its version, and the authoritative clock (`server_now` when supported,
+    /// else local `Utc::now()`).
+    async fn load_stamped(
+        &self,
+        flow_id: &str,
+    ) -> Result<(Option<(u64, FlowRecord)>, DateTime<Utc>), CanoError> {
+        let (stored, server_now) = guarded(self.ttl, self.store.load_stamped(flow_id)).await?;
+        let now = server_now.unwrap_or_else(Utc::now);
+        let decoded = stored
             .map(|stored| {
                 FlowRecord::decode(flow_id, &stored.value).map(|record| (stored.version, record))
             })
-            .transpose()
+            .transpose()?;
+        Ok((decoded, now))
     }
 
     /// Best-effort read for mirroring; a failure reads as "unknown".
     pub(super) async fn snapshot(&self, flow_id: &str) -> Option<FlowRecord> {
-        match self.load(flow_id).await {
-            Ok(loaded) => Some(loaded.map_or_else(FlowRecord::default, |(_, record)| record)),
+        match self.load_stamped(flow_id).await {
+            Ok((loaded, _)) => Some(loaded.map_or_else(FlowRecord::default, |(_, record)| record)),
             Err(error) => {
                 log_store_failure(flow_id, "reading the record failed", &error);
                 None
@@ -564,13 +605,13 @@ impl Coordinator {
     }
 
     /// Stamp and write `record` if the stored version is still `expected`.
-    /// `Some(version)` when written, `None` on a conflict.
-    async fn swap(
+    /// Returns `(Some(version), now)` when written, `(None, now)` on a conflict.
+    async fn swap_stamped(
         &self,
         flow_id: &str,
         expected: Option<u64>,
         record: &mut FlowRecord,
-    ) -> Result<Option<u64>, CanoError> {
+    ) -> Result<(Option<u64>, DateTime<Utc>), CanoError> {
         record.written_by = self.instance_id.to_string();
         record.written_session = self.session;
         record.written_at = Utc::now();
@@ -578,17 +619,18 @@ impl Coordinator {
         let bytes = serde_json::to_vec(record).map_err(|e| {
             CanoError::scheduler_store(format!("flow '{flow_id}': record encoding failed: {e}"))
         })?;
-        Ok(
-            match guarded(
-                self.ttl,
-                self.store.compare_and_swap(flow_id, expected, bytes),
-            )
-            .await?
-            {
-                CasOutcome::Written(version) => Some(version),
-                CasOutcome::Conflict => None,
-            },
+        let (outcome, server_now) = guarded(
+            self.ttl,
+            self.store
+                .compare_and_swap_stamped(flow_id, expected, bytes),
         )
+        .await?;
+        let now = server_now.unwrap_or_else(Utc::now);
+        let ver = match outcome {
+            CasOutcome::Written(version) => Some(version),
+            CasOutcome::Conflict => None,
+        };
+        Ok((ver, now))
     }
 
     fn expires_mono_from(&self, swap_started: tokio::time::Instant) -> tokio::time::Instant {
@@ -640,13 +682,13 @@ impl Coordinator {
         let mut last_swap_started: Option<tokio::time::Instant> = None;
         let mut pending_unstarted_cleanup: Option<u64> = None;
         for _ in 0..CAS_ATTEMPTS {
-            let loaded = match shutdown {
+            let (loaded, now) = match shutdown {
                 Some(stop) => tokio::select! {
                     biased;
                     _ = stop.cancelled() => return Ok(None),
-                    res = self.load(flow_id) => res?,
+                    res = self.load_stamped(flow_id) => res?,
                 },
-                None => self.load(flow_id).await?,
+                None => self.load_stamped(flow_id).await?,
             };
             if shutdown.is_some_and(CancellationToken::is_cancelled) {
                 return Ok(None);
@@ -655,7 +697,6 @@ impl Coordinator {
                 Some((version, record)) => (Some(version), record),
                 None => (None, FlowRecord::default()),
             };
-            let now = Utc::now();
 
             if let Some(old_id) = pending_unstarted_cleanup
                 && !record
@@ -676,9 +717,13 @@ impl Coordinator {
                         // committed (e.g. lost ACK + concurrent reset_flow).
                         let swap_started =
                             last_swap_started.unwrap_or_else(tokio::time::Instant::now);
+                        let fencing_token = record.fencing_token;
+                        let claimed_once_at = lease.claimed_once_at;
                         return Ok(Some(Claim::Won(HeldLease {
                             version: version.expect("loaded record with lease must have a version"),
                             id: lease_id,
+                            fencing_token,
+                            claimed_once_at,
                             record,
                             expires_mono: self.expires_mono_from(swap_started),
                         })));
@@ -701,10 +746,25 @@ impl Coordinator {
                         record.clear_cancel_request();
                         resolved_unstarted = Some(lease.id);
                         pending_unstarted_cleanup = Some(lease.id);
+                    } else {
+                        // Same-session live lease not in `unstarted_leases` (e.g. a prior
+                        // run whose release gave up): count it as an abandoned failure and
+                        // clear it even if the flow is not currently due.
+                        record.fail(
+                            policy,
+                            format!(
+                                "lease abandoned: instance '{}' failed to release",
+                                lease.owner
+                            ),
+                            now,
+                        );
+                        if record.paused && record.state != FlowState::Tripped {
+                            record.state = FlowState::Paused;
+                        }
+                        record.lease = None;
+                        record.clear_cancel_request();
+                        abandoned = true;
                     }
-                    // Otherwise: our own live lease from this same Coordinator session with
-                    // no run in flight (a release that gave up). Take it over without
-                    // counting a failure.
                 } else if self.is_same_session(&lease) && self.is_unstarted(flow_id, lease.id) {
                     lease.restore_into(&mut record);
                     record.cancelled(now);
@@ -744,7 +804,12 @@ impl Coordinator {
                 if !abandoned && resolved_unstarted.is_none() {
                     return Ok(Some(Claim::Refused { reason, record }));
                 }
-                if self.swap(flow_id, version, &mut record).await?.is_some() {
+                if self
+                    .swap_stamped(flow_id, version, &mut record)
+                    .await?
+                    .0
+                    .is_some()
+                {
                     if let Some(old_id) = resolved_unstarted {
                         self.remove_unstarted(flow_id, old_id);
                     }
@@ -760,7 +825,13 @@ impl Coordinator {
             let prev_run_count = Some(record.run_count);
             let prev_last_run = Some(record.last_run);
             let prev_last_tick = Some(record.last_tick);
+            let claimed_once_at = match due {
+                Due::OnceAt(run_at) => Some(run_at),
+                _ => None,
+            };
 
+            record.fencing_token = record.fencing_token.saturating_add(1);
+            let fencing_token = record.fencing_token;
             record.lease = Some(Lease {
                 owner: self.instance_id.to_string(),
                 session: self.session,
@@ -769,6 +840,7 @@ impl Coordinator {
                 prev_run_count,
                 prev_last_run,
                 prev_last_tick,
+                claimed_once_at,
             });
             record.run_count = record.run_count.saturating_add(1);
             record.last_run = Some(now);
@@ -779,7 +851,7 @@ impl Coordinator {
             sent_lease.store(true, Ordering::Release);
             let swap_started = tokio::time::Instant::now();
             last_swap_started = Some(swap_started);
-            if let Some(version) = self.swap(flow_id, version, &mut record).await? {
+            if let Some(version) = self.swap_stamped(flow_id, version, &mut record).await?.0 {
                 if let Some(old_id) = resolved_unstarted {
                     self.remove_unstarted(flow_id, old_id);
                 }
@@ -790,6 +862,8 @@ impl Coordinator {
                 return Ok(Some(Claim::Won(HeldLease {
                     version,
                     id: lease_id,
+                    fencing_token,
+                    claimed_once_at,
                     record,
                     expires_mono: self.expires_mono_from(swap_started),
                 })));
@@ -810,7 +884,10 @@ impl Coordinator {
             let mut errors = 0u32;
             loop {
                 match self.try_abort_claim(flow_id, lease_id).await {
-                    Ok(AbortAttempt::Resolved(record)) => return Some(*record),
+                    Ok(AbortAttempt::Resolved {
+                        record,
+                        confirmed_cleared,
+                    }) => return Some((*record, confirmed_cleared)),
                     Ok(AbortAttempt::Conflict) => {
                         conflicts += 1;
                         if conflicts >= CAS_ATTEMPTS {
@@ -843,12 +920,21 @@ impl Coordinator {
         .await
         .unwrap_or(None);
 
-        if result.is_none() {
-            self.record_unstarted(flow_id, lease_id);
-        } else {
-            self.remove_unstarted(flow_id, lease_id);
+        match result {
+            Some((record, confirmed_cleared)) => {
+                if confirmed_cleared {
+                    self.remove_unstarted(flow_id, lease_id);
+                } else {
+                    // Retain for `2 * ttl` in case a timed-out claim swap commits late.
+                    self.record_unstarted(flow_id, lease_id);
+                }
+                Some(record)
+            }
+            None => {
+                self.record_unstarted(flow_id, lease_id);
+                None
+            }
         }
-        result
     }
 
     async fn try_abort_claim(
@@ -856,23 +942,39 @@ impl Coordinator {
         flow_id: &str,
         lease_id: u64,
     ) -> Result<AbortAttempt, CanoError> {
-        let Some((version, mut record)) = self.load(flow_id).await? else {
-            return Ok(AbortAttempt::Resolved(Box::default()));
+        let (loaded, now) = self.load_stamped(flow_id).await?;
+        let Some((version, mut record)) = loaded else {
+            return Ok(AbortAttempt::Resolved {
+                record: Box::default(),
+                confirmed_cleared: false,
+            });
         };
         let Some(lease) = record.lease.take() else {
-            return Ok(AbortAttempt::Resolved(Box::new(record)));
+            return Ok(AbortAttempt::Resolved {
+                record: Box::new(record),
+                confirmed_cleared: false,
+            });
         };
         if !self.matches_lease(&lease, lease_id) {
             record.lease = Some(lease);
-            return Ok(AbortAttempt::Resolved(Box::new(record)));
+            return Ok(AbortAttempt::Resolved {
+                record: Box::new(record),
+                confirmed_cleared: true,
+            });
         }
-        let now = Utc::now();
         lease.restore_into(&mut record);
         record.cancelled(now);
         record.clear_cancel_request();
         Ok(
-            match self.swap(flow_id, Some(version), &mut record).await? {
-                Some(_) => AbortAttempt::Resolved(Box::new(record)),
+            match self
+                .swap_stamped(flow_id, Some(version), &mut record)
+                .await?
+                .0
+            {
+                Some(_) => AbortAttempt::Resolved {
+                    record: Box::new(record),
+                    confirmed_cleared: true,
+                },
                 None => AbortAttempt::Conflict,
             },
         )
@@ -887,10 +989,24 @@ impl Coordinator {
     pub(super) async fn keep_alive(&self, flow_id: &str, held: &mut HeldLease) -> KeepAliveEnd {
         let period = (self.ttl / 3).max(Duration::from_millis(1));
         loop {
+            let remaining = held.remaining();
+            if remaining.is_zero() {
+                return KeepAliveEnd::Lost(None);
+            }
             // Never sleep past the expiry: a lease that ran out is reported at once.
-            tokio::time::sleep(period.min(held.remaining(Utc::now()))).await;
+            tokio::time::sleep(period.min(remaining)).await;
             match self.renew_inner(flow_id, held, false).await {
-                Renew::Held => {}
+                Renew::Renewed => {}
+                Renew::Retry => {
+                    let rem = held.remaining();
+                    if rem.is_zero() {
+                        return KeepAliveEnd::Lost(None);
+                    }
+                    let retry_wait = (rem / 2)
+                        .clamp(Duration::from_millis(5), Duration::from_millis(200))
+                        .min(rem);
+                    tokio::time::sleep(retry_wait).await;
+                }
                 Renew::CancelRequested => return KeepAliveEnd::CancelRequested,
                 Renew::Lost(record) => return KeepAliveEnd::Lost(record),
             }
@@ -898,17 +1014,36 @@ impl Coordinator {
     }
 
     /// Continue renewing `held` after a cluster cancel was observed, so the run keeps
-    /// ownership of its lease while draining saga compensations.
+    /// ownership of its lease while draining saga compensations. Attempts an immediate
+    /// renewal on entry before sleeping.
     pub(super) async fn keep_alive_after_cancel(
         &self,
         flow_id: &str,
         held: &mut HeldLease,
     ) -> Option<Box<FlowRecord>> {
         let period = (self.ttl / 3).max(Duration::from_millis(1));
+        let mut first = true;
         loop {
-            tokio::time::sleep(period.min(held.remaining(Utc::now()))).await;
+            if !first {
+                let remaining = held.remaining();
+                if remaining.is_zero() {
+                    return None;
+                }
+                tokio::time::sleep(period.min(remaining)).await;
+            }
+            first = false;
             match self.renew_inner(flow_id, held, true).await {
-                Renew::Held | Renew::CancelRequested => {}
+                Renew::Renewed | Renew::CancelRequested => {}
+                Renew::Retry => {
+                    let rem = held.remaining();
+                    if rem.is_zero() {
+                        return None;
+                    }
+                    let retry_wait = (rem / 2)
+                        .clamp(Duration::from_millis(5), Duration::from_millis(200))
+                        .min(rem);
+                    tokio::time::sleep(retry_wait).await;
+                }
                 Renew::Lost(record) => return record,
             }
         }
@@ -920,12 +1055,11 @@ impl Coordinator {
     }
 
     /// One renewal round: `Lost` when the lease ran out or belongs to another owner (or
-    /// no record is stored); `Held` when renewed, or on a transient store problem while
-    /// lease budget remains.
+    /// no record is stored); `Renewed` when extended; `Retry` on a transient store
+    /// problem while monotonic lease budget remains.
     async fn renew_inner(&self, flow_id: &str, held: &mut HeldLease, ignore_cancel: bool) -> Renew {
         for _ in 0..CAS_ATTEMPTS {
-            let now = Utc::now();
-            let remaining = held.remaining(now);
+            let remaining = held.remaining();
             if remaining.is_zero() {
                 return Renew::Lost(None);
             }
@@ -936,35 +1070,46 @@ impl Coordinator {
             if !ignore_cancel && next.cancel_matches(self.session, held.id) {
                 return Renew::CancelRequested;
             }
+            let prev_expires_at = held
+                .record
+                .lease
+                .as_ref()
+                .map_or_else(Utc::now, |l| l.expires_at);
+            let now = Utc::now();
             next.lease = Some(Lease {
                 owner: self.instance_id.to_string(),
                 session: self.session,
                 id: held.id,
-                expires_at: plus(now, self.ttl),
+                expires_at: plus(now, self.ttl).max(prev_expires_at),
                 prev_run_count: None,
                 prev_last_run: None,
                 prev_last_tick: None,
+                claimed_once_at: held.claimed_once_at,
             });
             let swap_started = tokio::time::Instant::now();
             match tokio::time::timeout_at(
                 deadline,
-                self.swap(flow_id, Some(held.version), &mut next),
+                self.swap_stamped(flow_id, Some(held.version), &mut next),
             )
             .await
             {
-                Ok(Ok(Some(version))) => {
+                Ok(Ok((Some(version), server_now))) => {
+                    let desired_expiry = plus(server_now, self.ttl).max(prev_expires_at);
+                    if let Some(l) = next.lease.as_mut() {
+                        l.expires_at = l.expires_at.max(desired_expiry);
+                    }
                     held.version = version;
                     held.record = next;
                     held.expires_mono = self.expires_mono_from(swap_started);
-                    return Renew::Held;
+                    return Renew::Renewed;
                 }
-                Ok(Ok(None)) => {}
+                Ok(Ok((None, _))) => {}
                 Ok(Err(error)) => {
                     log_store_failure(flow_id, "lease renewal failed", &error);
-                    return if held.remaining(Utc::now()).is_zero() {
+                    return if held.remaining().is_zero() {
                         Renew::Lost(None)
                     } else {
-                        Renew::Held
+                        Renew::Retry
                     };
                 }
                 Err(_) => return Renew::Lost(None),
@@ -973,8 +1118,8 @@ impl Coordinator {
             // Someone changed the record (`reset_flow` / `cancel_flow_cluster` on another
             // instance): follow it while this exact lease (`held.id`) is still ours,
             // keeping existing `held.expires_mono` since the lease was not extended here.
-            match tokio::time::timeout_at(deadline, self.load(flow_id)).await {
-                Ok(Ok(Some((version, record))))
+            match tokio::time::timeout_at(deadline, self.load_stamped(flow_id)).await {
+                Ok(Ok((Some((version, record)), _)))
                     if record
                         .lease
                         .as_ref()
@@ -987,22 +1132,24 @@ impl Coordinator {
                         return Renew::CancelRequested;
                     }
                 }
-                Ok(Ok(other)) => return Renew::Lost(other.map(|(_, record)| Box::new(record))),
+                Ok(Ok((other, _))) => {
+                    return Renew::Lost(other.map(|(_, record)| Box::new(record)));
+                }
                 Ok(Err(error)) => {
                     log_store_failure(flow_id, "lease renewal failed", &error);
-                    return if held.remaining(Utc::now()).is_zero() {
+                    return if held.remaining().is_zero() {
                         Renew::Lost(None)
                     } else {
-                        Renew::Held
+                        Renew::Retry
                     };
                 }
                 Err(_) => return Renew::Lost(None),
             }
         }
-        if held.remaining(Utc::now()).is_zero() {
+        if held.remaining().is_zero() {
             Renew::Lost(None)
         } else {
-            Renew::Held
+            Renew::Retry
         }
     }
 
@@ -1021,15 +1168,22 @@ impl Coordinator {
         let mut conflicts = 0;
         let mut errors = 0;
         let mut try_optimistic = true;
-        let mut optimistic_seq: Option<u64> = None;
+        let mut last_write_seq: Option<u64> = None;
         loop {
             let fut = async {
                 if try_optimistic {
-                    self.try_release_optimistic(flow_id, held, policy, result, &mut optimistic_seq)
+                    self.try_release_optimistic(flow_id, held, policy, result, &mut last_write_seq)
                         .await
                 } else {
-                    self.try_release(flow_id, held.id, policy, result, optimistic_seq)
-                        .await
+                    self.try_release(
+                        flow_id,
+                        held.id,
+                        held.claimed_once_at,
+                        policy,
+                        result,
+                        &mut last_write_seq,
+                    )
+                    .await
                 }
             };
             let attempt = match tokio::time::timeout_at(deadline, fut).await {
@@ -1104,13 +1258,15 @@ impl Coordinator {
         held: &HeldLease,
         policy: &BackoffPolicy,
         result: &CanoResult<()>,
-        optimistic_seq: &mut Option<u64>,
+        last_write_seq: &mut Option<u64>,
     ) -> Result<ReleaseAttempt, CanoError> {
         let mut record = held.record.clone();
-        record.apply_result(policy, result, Utc::now());
-        let swapped = self.swap(flow_id, Some(held.version), &mut record).await;
-        *optimistic_seq = Some(record.write_seq);
-        Ok(match swapped? {
+        record.apply_result(policy, result, Utc::now(), held.claimed_once_at);
+        let swapped = self
+            .swap_stamped(flow_id, Some(held.version), &mut record)
+            .await;
+        *last_write_seq = Some(record.write_seq);
+        Ok(match swapped?.0 {
             Some(_) => ReleaseAttempt::Written(record),
             None => ReleaseAttempt::Conflict,
         })
@@ -1120,11 +1276,13 @@ impl Coordinator {
         &self,
         flow_id: &str,
         lease_id: u64,
+        claimed_once_at: Option<DateTime<Utc>>,
         policy: &BackoffPolicy,
         result: &CanoResult<()>,
-        optimistic_seq: Option<u64>,
+        last_write_seq: &mut Option<u64>,
     ) -> Result<ReleaseAttempt, CanoError> {
-        let Some((version, mut record)) = self.load(flow_id).await? else {
+        let (loaded, now) = self.load_stamped(flow_id).await?;
+        let Some((version, mut record)) = loaded else {
             return Ok(ReleaseAttempt::NotHeld(None));
         };
         if !record
@@ -1133,7 +1291,7 @@ impl Coordinator {
             .is_some_and(|lease| self.matches_lease(lease, lease_id))
         {
             if record.lease.is_none()
-                && let Some(seq) = optimistic_seq
+                && let Some(seq) = *last_write_seq
                 && record.written_by == *self.instance_id
                 && record.written_session == self.session
                 && record.write_seq == seq
@@ -1142,13 +1300,15 @@ impl Coordinator {
             }
             return Ok(ReleaseAttempt::NotHeld(Some(record)));
         }
-        record.apply_result(policy, result, Utc::now());
-        Ok(
-            match self.swap(flow_id, Some(version), &mut record).await? {
-                Some(_) => ReleaseAttempt::Written(record),
-                None => ReleaseAttempt::Conflict,
-            },
-        )
+        let once_at =
+            claimed_once_at.or_else(|| record.lease.as_ref().and_then(|l| l.claimed_once_at));
+        record.apply_result(policy, result, now, once_at);
+        let swapped = self.swap_stamped(flow_id, Some(version), &mut record).await;
+        *last_write_seq = Some(record.write_seq);
+        Ok(match swapped?.0 {
+            Some(_) => ReleaseAttempt::Written(record),
+            None => ReleaseAttempt::Conflict,
+        })
     }
 
     /// Clear the failure streak and backoff window in the shared record, and clear any
@@ -1158,15 +1318,18 @@ impl Coordinator {
         let deadline = crate::workflow::deadline_after(self.ttl);
         tokio::time::timeout_at(deadline, async {
             for _ in 0..CAS_ATTEMPTS {
-                let Some((version, mut record)) = self.load(flow_id).await? else {
+                let (loaded, now) = self.load_stamped(flow_id).await?;
+                let Some((version, mut record)) = loaded else {
                     return Ok(FlowRecord::default());
                 };
-                let now = Utc::now();
                 let mut cleared_same_session = None;
-                if let Some(lease) = &record.lease
+                if let Some(lease) = record.lease.clone()
                     && lease.expires_at <= now
                 {
-                    if self.is_same_session(lease) {
+                    if self.is_same_session(&lease) {
+                        if self.is_unstarted(flow_id, lease.id) {
+                            lease.restore_into(&mut record);
+                        }
                         cleared_same_session = Some(lease.id);
                     }
                     record.lease = None;
@@ -1181,8 +1344,9 @@ impl Coordinator {
                     FlowState::Idle
                 };
                 if self
-                    .swap(flow_id, Some(version), &mut record)
+                    .swap_stamped(flow_id, Some(version), &mut record)
                     .await?
+                    .0
                     .is_some()
                 {
                     if let Some(lease_id) = cleared_same_session {
@@ -1208,18 +1372,19 @@ impl Coordinator {
         let deadline = crate::workflow::deadline_after(self.ttl);
         tokio::time::timeout_at(deadline, async {
             for _ in 0..CAS_ATTEMPTS {
-                let Some((version, mut record)) = self.load(flow_id).await? else {
+                let (loaded, now) = self.load_stamped(flow_id).await?;
+                let Some((version, mut record)) = loaded else {
                     return Ok(false);
                 };
-                let now = Utc::now();
                 let Some(lease) = record.lease.as_ref().filter(|l| l.expires_at > now) else {
                     return Ok(false);
                 };
                 record.cancel_requested_lease_id = Some(lease.id);
                 record.cancel_requested_session = Some(lease.session);
                 if self
-                    .swap(flow_id, Some(version), &mut record)
+                    .swap_stamped(flow_id, Some(version), &mut record)
                     .await?
+                    .0
                     .is_some()
                 {
                     return Ok(true);
@@ -1245,7 +1410,8 @@ impl Coordinator {
         let deadline = crate::workflow::deadline_after(self.ttl);
         tokio::time::timeout_at(deadline, async {
             for _ in 0..CAS_ATTEMPTS {
-                let (version, mut record) = match self.load(flow_id).await? {
+                let (loaded, now) = self.load_stamped(flow_id).await?;
+                let (version, mut record) = match loaded {
                     Some((v, r)) => (Some(v), r),
                     None => (None, FlowRecord::default()),
                 };
@@ -1255,13 +1421,18 @@ impl Coordinator {
                         record.state = FlowState::Paused;
                     }
                 } else if record.state == FlowState::Paused {
-                    if record.failure_streak > 0 && record.in_backoff(Utc::now()) {
+                    if record.failure_streak > 0 && record.in_backoff(now) {
                         record.state = FlowState::Backoff;
                     } else {
                         record.state = FlowState::Idle;
                     }
                 }
-                if self.swap(flow_id, version, &mut record).await?.is_some() {
+                if self
+                    .swap_stamped(flow_id, version, &mut record)
+                    .await?
+                    .0
+                    .is_some()
+                {
                     return Ok(record);
                 }
             }

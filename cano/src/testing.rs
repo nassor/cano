@@ -494,10 +494,7 @@ impl CheckpointStore for InMemoryCheckpointStore {
         let mut runs = self.inner.lock();
         let rows = runs.entry(workflow_id.to_string()).or_default();
         if rows.iter().any(|r| r.sequence == row.sequence) {
-            return Err(CanoError::checkpoint_store(format!(
-                "checkpoint conflict: {workflow_id:?} already has sequence {}",
-                row.sequence
-            )));
+            return Err(CanoError::checkpoint_conflict(workflow_id, row.sequence));
         }
         self.history
             .lock()
@@ -513,6 +510,24 @@ impl CheckpointStore for InMemoryCheckpointStore {
     async fn clear(&self, workflow_id: &str) -> Result<(), CanoError> {
         self.inner.lock().remove(workflow_id);
         Ok(())
+    }
+
+    async fn clear_if_max_sequence(
+        &self,
+        workflow_id: &str,
+        expected_max_sequence: u64,
+    ) -> Result<bool, CanoError> {
+        let mut runs = self.inner.lock();
+        let matches = runs
+            .get(workflow_id)
+            .and_then(|rows| rows.iter().map(|r| r.sequence).max())
+            == Some(expected_max_sequence);
+        if matches {
+            runs.remove(workflow_id);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     async fn list_runs(&self, filter: &RunFilter) -> Result<Vec<RunSummary>, CanoError> {
@@ -655,6 +670,19 @@ impl<S: CheckpointStore> CheckpointStore for FailingCheckpointStore<S> {
             return Err(CanoError::checkpoint_store(msg));
         }
         self.inner.clear(workflow_id).await
+    }
+
+    async fn clear_if_max_sequence(
+        &self,
+        workflow_id: &str,
+        expected_max_sequence: u64,
+    ) -> Result<bool, CanoError> {
+        if let Some(msg) = self.next_clear_err.lock().take() {
+            return Err(CanoError::checkpoint_store(msg));
+        }
+        self.inner
+            .clear_if_max_sequence(workflow_id, expected_max_sequence)
+            .await
     }
 
     async fn list_runs(&self, filter: &RunFilter) -> Result<Vec<RunSummary>, CanoError> {
@@ -1065,8 +1093,12 @@ pub async fn assert_checkpoint_store_contract(store: &dyn CheckpointStore, names
         CheckpointRow::new(7, "Pay", "charge").compensation_started("boom"),
         CheckpointRow::new(8, "Pay", "charge").compensated(Some(1)),
         CheckpointRow::new(9, "Wait", "approval").suspend_expired(),
-        CheckpointRow::new(10, "ZeroTs", "t10").with_created_at_ms(0),
-        CheckpointRow::new(11, "Ünïcode ✓ state", "task 'quoted' \"x\"")
+        CheckpointRow::new(10, "Reenter", "stepper")
+            .resume_entry()
+            .with_attached_snapshot(br#"{"v":2}"#.to_vec()),
+        CheckpointRow::new(11, "Pay", "charge").compensation_claim(),
+        CheckpointRow::new(12, "ZeroTs", "t12").with_created_at_ms(0),
+        CheckpointRow::new(13, "Ünïcode ✓ state", "task 'quoted' \"x\"")
             .with_workflow_version(u32::MAX),
     ];
     for row in &expected {
@@ -1507,16 +1539,60 @@ pub async fn assert_checkpoint_store_contract(store: &dyn CheckpointStore, names
                     .len(),
                 1
             );
-            assert_eq!(
-                must("prune", "load legacy", store.load_run(&legacy_id))
+            assert!(
+                !must("prune", "load legacy", store.load_run(&legacy_id))
                     .await
-                    .len(),
-                1,
+                    .is_empty(),
                 "legacy created_at_ms == 0 row must not be pruned"
             );
         }
     }
-    for wf in [&meta_id, &old_id, &new_id, &legacy_id] {
+
+    // 14. Conditional clear_if_max_sequence clears only when the highest sequence matches.
+    let cond_id = id("cond-clear");
+    must("cond-clear", "clear", store.clear(&cond_id)).await;
+    must(
+        "cond-clear",
+        "append 0",
+        store.append(&cond_id, CheckpointRow::new(0, "A", "t")),
+    )
+    .await;
+    must(
+        "cond-clear",
+        "append 1",
+        store.append(&cond_id, CheckpointRow::new(1, "B", "t")),
+    )
+    .await;
+    assert!(
+        !must(
+            "cond-clear",
+            "clear_if_max_sequence wrong",
+            store.clear_if_max_sequence(&cond_id, 0)
+        )
+        .await,
+        "mismatched expected_max_sequence must return false"
+    );
+    assert_eq!(
+        must("cond-clear", "load intact", store.load_run(&cond_id))
+            .await
+            .len(),
+        2
+    );
+    assert!(
+        must(
+            "cond-clear",
+            "clear_if_max_sequence match",
+            store.clear_if_max_sequence(&cond_id, 1)
+        )
+        .await,
+        "matching expected_max_sequence must return true"
+    );
+    assert!(
+        must("cond-clear", "load cleared", store.load_run(&cond_id))
+            .await
+            .is_empty()
+    );
+    for wf in [&meta_id, &old_id, &new_id, &legacy_id, &cond_id] {
         must("metadata/prune cleanup", "clear", store.clear(wf)).await;
     }
 

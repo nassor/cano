@@ -743,7 +743,13 @@ where
                     }
                     Err(e) => {
                         if e.is_permanent()
-                            || matches!(e.inner(), CanoError::CompensationFailed { .. })
+                            || e.is_cancelled()
+                            || e.is_checkpoint_conflict()
+                            || matches!(
+                                e.inner(),
+                                CanoError::CompensationFailed { .. }
+                                    | CanoError::WorkflowTimeout { .. }
+                            )
                             || config.retry_if.as_ref().is_some_and(|pred| !pred(&e))
                         {
                             #[cfg(feature = "tracing")]

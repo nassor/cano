@@ -127,6 +127,11 @@ pub enum RowKind {
     /// concurrent sweepers from double-firing `on_timeout` and lets `resume_from` re-run
     /// `on_timeout` after a crash.
     SuspendExpired,
+    /// Fencing row written by `resume_from` before re-entering an already-entered state.
+    /// Preserves step cursors / timer deadlines and does not count against `max_transitions`.
+    ResumeEntry,
+    /// Fencing row written by `resume_from` before draining a `Compensating` rollback.
+    CompensationClaim,
 }
 
 /// One recorded FSM transition.
@@ -159,6 +164,11 @@ pub struct CheckpointRow {
     /// (for example trace IDs, tenant IDs, or correlation tags).
     #[serde(default)]
     pub metadata: BTreeMap<String, String>,
+    /// Optional [`DurableBlackboard`](crate::DurableBlackboard) JSON snapshot committed
+    /// atomically alongside this row so cursor/deadline/suspend/completion state and
+    /// blackboard mutations never tear on crash.
+    #[serde(default)]
+    pub state_snapshot: Option<Vec<u8>>,
 }
 
 impl CheckpointRow {
@@ -173,6 +183,7 @@ impl CheckpointRow {
             workflow_version: 0,
             created_at_ms: crate::rt::unix_millis_now(),
             metadata: BTreeMap::new(),
+            state_snapshot: None,
         }
     }
 
@@ -243,6 +254,29 @@ impl CheckpointRow {
     pub fn suspend_expired(mut self) -> Self {
         self.kind = RowKind::SuspendExpired;
         self.output_blob = None;
+        self
+    }
+
+    /// Mark this row as [`RowKind::ResumeEntry`]: a fencing row written when
+    /// `resume_from` re-enters an already-entered state.
+    pub fn resume_entry(mut self) -> Self {
+        self.kind = RowKind::ResumeEntry;
+        self.output_blob = None;
+        self
+    }
+
+    /// Mark this row as [`RowKind::CompensationClaim`]: a fencing row written when
+    /// `resume_from` claims an interrupted saga rollback.
+    pub fn compensation_claim(mut self) -> Self {
+        self.kind = RowKind::CompensationClaim;
+        self.output_blob = None;
+        self
+    }
+
+    /// Attach a [`DurableBlackboard`](crate::DurableBlackboard) JSON snapshot to be
+    /// persisted atomically with this row without changing [`kind`](Self::kind).
+    pub fn with_attached_snapshot(mut self, snapshot_blob: Vec<u8>) -> Self {
+        self.state_snapshot = Some(snapshot_blob);
         self
     }
 
@@ -394,7 +428,9 @@ impl RunSummaryBuilder {
         let status = match self.last_kind {
             RowKind::Suspended => RunStatus::Suspended,
             RowKind::ResumeInput | RowKind::SuspendExpired => RunStatus::ResumePending,
-            RowKind::CompensationStarted | RowKind::Compensated => RunStatus::Compensating,
+            RowKind::CompensationStarted | RowKind::Compensated | RowKind::CompensationClaim => {
+                RunStatus::Compensating
+            }
             _ => RunStatus::InProgress,
         };
         Some(RunSummary {
@@ -533,6 +569,33 @@ pub trait CheckpointStore: Send + Sync + 'static {
 
     /// Remove all rows for `workflow_id`. No-op if the id is unknown.
     async fn clear(&self, workflow_id: &str) -> Result<(), CanoError>;
+
+    /// Conditionally clear all rows for `workflow_id` only if its highest stored
+    /// `sequence` equals `expected_max_sequence`. Returns `Ok(true)` if cleared,
+    /// `Ok(false)` if absent or superseded by a newer row.
+    ///
+    /// Built-in stores execute this atomically. Custom stores inherit a default
+    /// `load_run` + `clear` fallback.
+    async fn clear_if_max_sequence(
+        &self,
+        workflow_id: &str,
+        expected_max_sequence: u64,
+    ) -> Result<bool, CanoError> {
+        let rows = self.load_run(workflow_id).await?;
+        let max_seq = rows.iter().map(|r| r.sequence).max();
+        if max_seq == Some(expected_max_sequence) {
+            self.clear(workflow_id).await?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Return an authoritative Unix epoch timestamp in milliseconds for deadline
+    /// computation and expiration sweeps. Defaults to the local system clock.
+    async fn now_ms(&self) -> Result<u64, CanoError> {
+        Ok(crate::rt::unix_millis_now())
+    }
 
     /// List summaries of stored runs matching `filter`, ordered by `workflow_id`.
     ///

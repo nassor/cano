@@ -14,7 +14,7 @@ use std::sync::{Arc, OnceLock};
 use futures_util::FutureExt;
 use smallvec::SmallVec;
 
-use crate::checkpoint::CheckpointRow;
+use crate::checkpoint::{CheckpointRow, RowKind};
 use crate::error::CanoError;
 use crate::resource::{Resources, RunContext};
 use crate::saga::{
@@ -315,25 +315,46 @@ where
     metadata: Option<&'a std::collections::BTreeMap<String, String>>,
 }
 
+/// Metadata for a checkpoint append that failed ambiguously (e.g. lost ACK / timeout),
+/// used by `wrap_and_drain` to reconcile the write frontier via `load_run`.
+struct FailedAppend {
+    kind: RowKind,
+    state: String,
+    task_id: String,
+    is_exit_entry: bool,
+    is_comp_completion: bool,
+}
+
+/// Returns `(board_version, json_bytes)` when a [`DurableBlackboard`] is registered
+/// **locally** on `resources` (not inherited from a parent `SubWorkflow`) and has been
+/// mutated since `last_version`.
+pub(super) fn take_dirty_snapshot(
+    resources: &Resources,
+    last_version: u64,
+) -> Result<Option<(u64, Vec<u8>)>, CanoError> {
+    if !resources.has_local::<crate::blackboard::DurableBlackboard>() {
+        return Ok(None);
+    }
+    let Ok(board) = resources.get::<crate::blackboard::DurableBlackboard>() else {
+        return Ok(None);
+    };
+    board.snapshot_if_changed(last_version)
+}
+
 impl<TState> CursorSink for CheckpointSink<'_, TState>
 where
     TState: Clone + std::fmt::Debug + std::hash::Hash + Eq + Send + Sync + 'static,
 {
     fn save<'a>(&'a mut self, cursor_json: Vec<u8>) -> BoxFuture<'a, Result<(), CanoError>> {
         Box::pin(async move {
-            self.workflow
-                .checkpoint_durable_blackboard(
-                    self.resources,
-                    self.workflow_id,
-                    self.sequence,
-                    self.board_version,
-                    self.state_label,
-                    self.task_name,
-                )
-                .await?;
-            let row = CheckpointRow::new(*self.sequence, self.state_label, self.task_name)
+            let pending = take_dirty_snapshot(self.resources, *self.board_version)?;
+            let new_ver = pending.as_ref().map(|(v, _)| *v);
+            let mut row = CheckpointRow::new(*self.sequence, self.state_label, self.task_name)
                 .with_cursor(cursor_json)
                 .with_workflow_version(self.workflow.workflow_version);
+            if let Some((_, bytes)) = pending {
+                row = row.with_attached_snapshot(bytes);
+            }
             self.workflow
                 .append_row(
                     self.workflow_id,
@@ -342,7 +363,11 @@ where
                     "step cursor checkpoint",
                     self.metadata,
                 )
-                .await
+                .await?;
+            if let Some(v) = new_ver {
+                *self.board_version = v;
+            }
+            Ok(())
         })
     }
 }
@@ -422,6 +447,12 @@ where
         mut resume_input: Option<Vec<u8>>,
         // When `true`, re-entering a `Suspend` state runs `on_timeout` instead of `suspend`.
         mut resume_expired: bool,
+        // When `true`, skip writing the entry row on the first iteration (caller just
+        // committed `ResumeInput` or `SuspendExpired`).
+        mut skip_entry_row: bool,
+        // When `true`, emit a fencing `RowKind::ResumeEntry` instead of `StateEntry` on
+        // the first checkpointed iteration.
+        mut is_resume_reentry: bool,
         // States visited *before* this call entered the FSM. Empty on a fresh
         // `orchestrate`; on `resume_from` it carries the pre-crash path (every
         // `RowKind::StateEntry` recorded for this run, ascending by sequence) so
@@ -444,6 +475,8 @@ where
         // Cooperative-cancellation signal. `None` (plain `orchestrate`/`resume_from`)
         // skips the cancellation `select!` entirely — the zero-cost path.
         token: Option<&CancellationToken>,
+        // Optional monotonic lease fencing token exposed via `RunContext::fencing_token`.
+        fencing_token: Option<u64>,
     ) -> Result<TState, CanoError> {
         let mut current_state = initial_state;
         let mut sequence = start_sequence;
@@ -457,12 +490,15 @@ where
                 Arc::new(merged)
             }
         };
-        let run_ctx = Arc::new(RunContext::with_metadata(
-            workflow_id.clone(),
-            token.cloned(),
-            total_budget,
-            effective_metadata,
-        ));
+        let run_ctx = Arc::new(
+            RunContext::with_metadata(
+                workflow_id.clone(),
+                token.cloned(),
+                total_budget,
+                effective_metadata,
+            )
+            .with_fencing_token(fencing_token),
+        );
         let run_resources = resources.with_run_context(Arc::clone(&run_ctx));
         // Path of states entered so far (one push per loop iteration, including
         // router states and the terminal exit state). Kept inline on the stack
@@ -477,7 +513,6 @@ where
         let step_budget: Option<(std::time::Instant, std::time::Duration, crate::rt::Instant)> =
             total_budget.map(|(start, limit)| (start, limit, super::deadline_after(limit)));
 
-        let mut skip_entry_row = resume_input.is_some() || resume_expired;
         loop {
             // Cooperative cancellation observed at a state boundary: stop before
             // entering this state, fire `on_cancelled` once, and drain whatever
@@ -498,6 +533,7 @@ where
                         CanoError::cancelled(),
                         total_budget,
                         Some(sequence),
+                        None,
                     )
                     .await;
             }
@@ -521,6 +557,7 @@ where
                         CanoError::workflow_timeout(elapsed, limit),
                         total_budget,
                         Some(sequence),
+                        None,
                     )
                     .await;
             }
@@ -589,6 +626,8 @@ where
             // (`skip_entry_row`, first iteration only).
             // `on_state_enter` already fired above — the FSM did enter the state.
             let skip = std::mem::take(&mut skip_entry_row);
+            let is_exit_now = has_checkpoint_store && self.exit_states.contains(&current_state);
+            let mut last_exit_seq: Option<u64> = None;
             if has_checkpoint_store
                 && !skip
                 && !matches!(
@@ -613,13 +652,47 @@ where
                             err,
                             total_budget,
                             Some(sequence),
+                            None,
                         )
                         .await;
                 };
                 // `state_label` is always `Some` here (checkpoint_store ⇒ label computed).
                 let label = state_label.as_deref().unwrap_or_default();
-                let row = CheckpointRow::new(sequence, label, entry.map_or("", Entry::task_id))
+                let task_id = entry.map_or("", Entry::task_id);
+                let use_resume_entry = std::mem::take(&mut is_resume_reentry) && !is_exit_now;
+                let pending_snap = if !is_exit_now || self.retain_completed_checkpoints {
+                    match take_dirty_snapshot(&run_resources, board_version) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            return self
+                                .wrap_and_drain(
+                                    &run_resources,
+                                    workflow_id.as_deref(),
+                                    compensation_stack,
+                                    &current_state,
+                                    transitions_so_far.as_slice(),
+                                    err,
+                                    total_budget,
+                                    Some(sequence),
+                                    None,
+                                )
+                                .await;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let new_board_ver = pending_snap.as_ref().map(|(v, _)| *v);
+                let mut row = CheckpointRow::new(sequence, label, task_id)
                     .with_workflow_version(self.workflow_version);
+                if use_resume_entry {
+                    row = row.resume_entry();
+                }
+                if let Some((_, bytes)) = pending_snap {
+                    row = row.with_attached_snapshot(bytes);
+                }
+                let attempt_seq = sequence;
+                let row_kind = row.kind;
                 if let Err(err) = self
                     .append_row(
                         wf_id,
@@ -630,6 +703,13 @@ where
                     )
                     .await
                 {
+                    let failed = FailedAppend {
+                        kind: row_kind,
+                        state: label.to_string(),
+                        task_id: task_id.to_string(),
+                        is_exit_entry: is_exit_now && !use_resume_entry,
+                        is_comp_completion: false,
+                    };
                     return self
                         .wrap_and_drain(
                             &run_resources,
@@ -640,17 +720,25 @@ where
                             err,
                             total_budget,
                             Some(sequence),
+                            Some(failed),
                         )
                         .await;
+                }
+                if let Some(v) = new_board_ver {
+                    board_version = v;
+                }
+                if is_exit_now {
+                    last_exit_seq = Some(attempt_seq);
                 }
             }
 
             // Reached an exit state — the run succeeded. Clear the log unless retained.
-            if has_checkpoint_store && self.exit_states.contains(&current_state) {
+            if is_exit_now {
                 #[cfg(feature = "tracing")]
                 info!(final_state = ?current_state, "Workflow completed successfully");
                 if !self.retain_completed_checkpoints {
-                    self.clear_checkpoint_log(workflow_id.as_deref()).await;
+                    self.clear_checkpoint_log_if_max(workflow_id.as_deref(), last_exit_seq)
+                        .await;
                 }
                 return Ok(current_state);
             }
@@ -670,6 +758,7 @@ where
                         err,
                         total_budget,
                         Some(sequence),
+                        None,
                     )
                     .await;
             };
@@ -688,6 +777,7 @@ where
                         err,
                         total_budget,
                         Some(sequence),
+                        None,
                     )
                     .await;
             }
@@ -798,17 +888,47 @@ where
                     }
                     match comp_result {
                         Ok((next_state, output_blob)) => {
-                            // Persist a completion row carrying the output so a resumed
-                            // run rehydrates this compensation entry.
+                            // Persist a completion row stamped with `next_state` (plus any
+                            // dirty DurableBlackboard snapshot atomically) so a resumed run
+                            // continues forward without re-running this compensatable state
+                            // and can still compensate it on a later failure.
                             let mut completion_sequence = None;
                             if self.checkpoint_store.is_some()
                                 && let Some(wf_id) = workflow_id.as_deref()
                             {
                                 let comp_seq = sequence;
-                                let label = state_label.as_deref().unwrap_or_default();
-                                let row = CheckpointRow::new(sequence, label, &**name)
+                                let next_label = format!("{next_state:?}");
+                                let pending_snap =
+                                    match take_dirty_snapshot(&run_resources, board_version) {
+                                        Ok(s) => s,
+                                        Err(err) => {
+                                            compensation_stack.push(CompensationEntry {
+                                                task_id: Arc::clone(name),
+                                                output_blob,
+                                                completion_sequence: None,
+                                            });
+                                            return self
+                                                .wrap_and_drain(
+                                                    &run_resources,
+                                                    workflow_id.as_deref(),
+                                                    compensation_stack,
+                                                    &current_state,
+                                                    transitions_so_far.as_slice(),
+                                                    err,
+                                                    total_budget,
+                                                    Some(sequence),
+                                                    None,
+                                                )
+                                                .await;
+                                        }
+                                    };
+                                let new_board_ver = pending_snap.as_ref().map(|(v, _)| *v);
+                                let mut row = CheckpointRow::new(sequence, &next_label, &**name)
                                     .with_output(output_blob.clone())
                                     .with_workflow_version(self.workflow_version);
+                                if let Some((_, bytes)) = pending_snap {
+                                    row = row.with_attached_snapshot(bytes);
+                                }
                                 if let Err(err) = self
                                     .append_row(
                                         wf_id,
@@ -824,6 +944,13 @@ where
                                         output_blob,
                                         completion_sequence: None,
                                     });
+                                    let failed = FailedAppend {
+                                        kind: RowKind::CompensationCompletion,
+                                        state: next_label,
+                                        task_id: name.to_string(),
+                                        is_exit_entry: false,
+                                        is_comp_completion: true,
+                                    };
                                     return self
                                         .wrap_and_drain(
                                             &run_resources,
@@ -834,8 +961,12 @@ where
                                             err,
                                             total_budget,
                                             Some(sequence),
+                                            Some(failed),
                                         )
                                         .await;
+                                }
+                                if let Some(v) = new_board_ver {
+                                    board_version = v;
                                 }
                                 completion_sequence = Some(comp_seq);
                             }
@@ -1014,64 +1145,97 @@ where
                         {
                             Err(e) => Err(e),
                             Ok(()) => {
-                                // Park: snapshot dirty DurableBlackboard BEFORE
-                                // writing `Suspended` so the last row stays `Suspended`.
+                                // Park: attach dirty DurableBlackboard snapshot atomically
+                                // onto the `Suspended` row and stamp the deadline using the
+                                // checkpoint store's authoritative clock when available.
                                 let appended = match workflow_id.as_deref() {
                                     Some(wf_id) => {
-                                        if let Err(e) = self
-                                            .checkpoint_durable_blackboard(
-                                                &run_resources,
-                                                wf_id,
-                                                &mut sequence,
-                                                &mut board_version,
-                                                state_label.as_deref().unwrap_or_default(),
-                                                name,
-                                            )
-                                            .await
-                                        {
-                                            Err(e)
-                                        } else {
-                                            let deadline_res =
-                                                std::panic::catch_unwind(AssertUnwindSafe(|| {
-                                                    task.deadline(&run_resources)
-                                                }))
-                                                .map_err(|payload| {
-                                                    CanoError::task_execution(format!(
-                                                        "panic: {}",
-                                                        panic_payload_message(&*payload)
+                                        let pending_snap =
+                                            take_dirty_snapshot(&run_resources, board_version);
+                                        match pending_snap {
+                                            Err(e) => Err(e),
+                                            Ok(pending_snap) => {
+                                                let new_board_ver =
+                                                    pending_snap.as_ref().map(|(v, _)| *v);
+                                                let deadline_res =
+                                                    std::panic::catch_unwind(AssertUnwindSafe(
+                                                        || task.deadline(&run_resources),
                                                     ))
-                                                });
-                                            match deadline_res {
-                                                Err(e) => Err(e),
-                                                Ok(maybe_d) => {
-                                                    let base = CheckpointRow::new(
-                                                        sequence,
-                                                        state_label.as_deref().unwrap_or_default(),
-                                                        &**name,
-                                                    )
-                                                    .with_workflow_version(self.workflow_version);
-                                                    let row = match maybe_d {
-                                                        Some(d) => {
-                                                            let deadline_ms =
-                                                                crate::rt::unix_millis_now()
-                                                                    .saturating_add(
-                                                                        u64::try_from(
-                                                                            d.as_millis(),
-                                                                        )
-                                                                        .unwrap_or(u64::MAX),
-                                                                    );
-                                                            base.suspended_until(deadline_ms)
+                                                    .map_err(|payload| {
+                                                        CanoError::task_execution(format!(
+                                                            "panic: {}",
+                                                            panic_payload_message(&*payload)
+                                                        ))
+                                                    });
+                                                match deadline_res {
+                                                    Err(e) => Err(e),
+                                                    Ok(maybe_d) => {
+                                                        let base = CheckpointRow::new(
+                                                            sequence,
+                                                            state_label
+                                                                .as_deref()
+                                                                .unwrap_or_default(),
+                                                            &**name,
+                                                        )
+                                                        .with_workflow_version(
+                                                            self.workflow_version,
+                                                        );
+                                                        let row_res = match maybe_d {
+                                                            Some(d) => {
+                                                                let now_ms_res = match self
+                                                                    .checkpoint_store
+                                                                    .as_ref()
+                                                                {
+                                                                    Some(s) => s.now_ms().await,
+                                                                    None => Ok(
+                                                                        crate::rt::unix_millis_now(
+                                                                        ),
+                                                                    ),
+                                                                };
+                                                                now_ms_res.map(|now_ms| {
+                                                                    let deadline_ms = now_ms
+                                                                        .saturating_add(
+                                                                            u64::try_from(
+                                                                                d.as_millis(),
+                                                                            )
+                                                                            .unwrap_or(u64::MAX),
+                                                                        );
+                                                                    base.suspended_until(
+                                                                        deadline_ms,
+                                                                    )
+                                                                })
+                                                            }
+                                                            None => Ok(base.suspended()),
+                                                        };
+                                                        match row_res {
+                                                            Err(e) => Err(e),
+                                                            Ok(mut row) => {
+                                                                if let Some((_, bytes)) =
+                                                                    pending_snap
+                                                                {
+                                                                    row = row
+                                                                        .with_attached_snapshot(
+                                                                            bytes,
+                                                                        );
+                                                                }
+                                                                let res = self
+                                                                    .append_row(
+                                                                        wf_id,
+                                                                        &mut sequence,
+                                                                        row,
+                                                                        "suspend checkpoint",
+                                                                        run_resources.metadata(),
+                                                                    )
+                                                                    .await;
+                                                                if res.is_ok()
+                                                                    && let Some(v) = new_board_ver
+                                                                {
+                                                                    board_version = v;
+                                                                }
+                                                                res
+                                                            }
                                                         }
-                                                        None => base.suspended(),
-                                                    };
-                                                    self.append_row(
-                                                        wf_id,
-                                                        &mut sequence,
-                                                        row,
-                                                        "suspend checkpoint",
-                                                        run_resources.metadata(),
-                                                    )
-                                                    .await
+                                                    }
                                                 }
                                             }
                                         }
@@ -1126,41 +1290,7 @@ where
             }
 
             current_state = match step {
-                Ok(s) => {
-                    if self.checkpoint_store.is_some()
-                        && let Some(wf_id) = workflow_id.as_deref()
-                    {
-                        // Stamp the snapshot with `next_state` so a crash before the
-                        // next `StateEntry` row resumes forward at `s` (never re-runs
-                        // a completed `CompensatableTask` or drops `ResumeInput`).
-                        let next_label = format!("{s:?}");
-                        if let Err(err) = self
-                            .checkpoint_durable_blackboard(
-                                &run_resources,
-                                wf_id,
-                                &mut sequence,
-                                &mut board_version,
-                                &next_label,
-                                entry.task_id(),
-                            )
-                            .await
-                        {
-                            return self
-                                .wrap_and_drain(
-                                    &run_resources,
-                                    workflow_id.as_deref(),
-                                    compensation_stack,
-                                    &current_state,
-                                    transitions_so_far.as_slice(),
-                                    err,
-                                    total_budget,
-                                    Some(sequence),
-                                )
-                                .await;
-                        }
-                    }
-                    s
-                }
+                Ok(s) => s,
                 Err(e) => {
                     // `on_cancelled` for a mid-task cancel already fired inside
                     // `dispatch_with_budget` (the between-state case fires in the
@@ -1183,6 +1313,7 @@ where
                             e,
                             total_budget,
                             Some(sequence),
+                            None,
                         )
                         .await;
                 }
@@ -1307,12 +1438,13 @@ where
         &self,
         resources: &Resources,
         workflow_id: Option<&str>,
-        compensation_stack: Vec<CompensationEntry>,
+        mut compensation_stack: Vec<CompensationEntry>,
         current_state: &TState,
         transitions_so_far: &[TState],
         err: CanoError,
         total_budget: Option<(std::time::Instant, std::time::Duration)>,
-        rollback_seq: Option<u64>,
+        mut rollback_seq: Option<u64>,
+        failed_append: Option<FailedAppend>,
     ) -> Result<TState, CanoError> {
         // Format the transition path into `Vec<String>` here so the FSM loop
         // can keep its tracker as `Vec<TState>` and skip per-iteration String
@@ -1337,7 +1469,80 @@ where
             1 => resources.attempt().max(1),
             other => other,
         };
-        let wrapped = CanoError::with_state_context(state_label.clone(), attempt, path, err);
+        let wrapped =
+            CanoError::with_state_context(state_label.clone(), attempt, path.clone(), err);
+
+        // Split-brain guard: never compensate or clear the checkpoint log on a
+        // conflicting sequence write — another worker owns this run.
+        if wrapped.is_checkpoint_conflict() {
+            return Err(wrapped);
+        }
+
+        // Reconcile ambiguous checkpoint-store errors (e.g. timeout-after-commit)
+        // against the durable log before deciding whether to return `Ok`, abort as a
+        // conflict, or advance the rollback sequence past an already-committed row.
+        if wrapped.category() == "checkpoint_store"
+            && let (Some(store), Some(wf_id), Some(expected_seq)) =
+                (self.checkpoint_store.as_ref(), workflow_id, rollback_seq)
+            && let Ok(mut rows) = store.load_run(wf_id).await
+        {
+            rows.sort_by_key(|r| r.sequence);
+            if let Some(max_row) = rows.last() {
+                let max_seq = max_row.sequence;
+                let at_expected = rows.iter().find(|r| r.sequence == expected_seq);
+                if let Some(fa) = failed_append.as_ref() {
+                    if fa.is_exit_entry
+                        && let Some(r) = at_expected
+                        && r.kind == RowKind::StateEntry
+                        && r.state == fa.state
+                    {
+                        if !self.retain_completed_checkpoints {
+                            self.clear_checkpoint_log_if_max(Some(wf_id), Some(expected_seq))
+                                .await;
+                        }
+                        return Ok(current_state.clone());
+                    }
+                    if let Some(r) = at_expected {
+                        let matches_ours =
+                            r.kind == fa.kind && r.state == fa.state && r.task_id == fa.task_id;
+                        if !matches_ours {
+                            let conflict = CanoError::checkpoint_conflict(wf_id, expected_seq);
+                            return Err(CanoError::with_state_context(
+                                state_label,
+                                attempt,
+                                path,
+                                conflict,
+                            ));
+                        }
+                        if fa.is_comp_completion
+                            && let Some(top) = compensation_stack.last_mut()
+                        {
+                            top.completion_sequence = Some(expected_seq);
+                        }
+                    } else if max_seq > expected_seq {
+                        let conflict = CanoError::checkpoint_conflict(wf_id, expected_seq);
+                        return Err(CanoError::with_state_context(
+                            state_label,
+                            attempt,
+                            path,
+                            conflict,
+                        ));
+                    }
+                } else if max_seq >= expected_seq {
+                    let conflict = CanoError::checkpoint_conflict(wf_id, expected_seq);
+                    return Err(CanoError::with_state_context(
+                        state_label,
+                        attempt,
+                        path,
+                        conflict,
+                    ));
+                }
+                if max_seq >= expected_seq {
+                    rollback_seq = max_seq.checked_add(1);
+                }
+            }
+        }
+
         let rollback_log = rollback_seq.map(|seq| (seq, state_label.as_str(), false));
         match total_budget {
             Some((_, limit)) => {
@@ -1431,42 +1636,10 @@ where
         outcome
     }
 
-    /// Append a [`RowKind::StateSnapshot`] row when a [`DurableBlackboard`] is
-    /// registered in `resources` and was mutated since `last_version`. Advances
-    /// `*last_version` only after `append_row` succeeds.
-    pub(super) async fn checkpoint_durable_blackboard(
-        &self,
-        resources: &Resources,
-        workflow_id: &str,
-        sequence: &mut u64,
-        last_version: &mut u64,
-        state_label: &str,
-        task_name: &str,
-    ) -> Result<(), CanoError> {
-        let Ok(board) = resources.get::<crate::blackboard::DurableBlackboard>() else {
-            return Ok(());
-        };
-        let Some((new_version, bytes)) = board.snapshot_if_changed(*last_version)? else {
-            return Ok(());
-        };
-        let row = CheckpointRow::new(*sequence, state_label, task_name)
-            .with_state_snapshot(bytes)
-            .with_workflow_version(self.workflow_version);
-        self.append_row(
-            workflow_id,
-            sequence,
-            row,
-            "state snapshot",
-            resources.metadata(),
-        )
-        .await?;
-        *last_version = new_version;
-        Ok(())
-    }
-
     /// Append `row` to the checkpoint log, then fire `on_checkpoint` and advance
     /// `sequence`. `what` names the row in the error (`"append {what}: {e}"`).
-    /// A no-op without a checkpoint store.
+    /// Preserves [`CanoError::CheckpointConflict`] verbatim so callers never confuse
+    /// ownership loss with a transient store failure. A no-op without a checkpoint store.
     pub(super) async fn append_row(
         &self,
         workflow_id: &str,
@@ -1492,6 +1665,9 @@ where
         #[cfg(feature = "metrics")]
         crate::metrics::checkpoint_append(result.is_ok());
         if let Err(e) = result {
+            if e.is_checkpoint_conflict() {
+                return Err(e);
+            }
             return Err(CanoError::checkpoint_store(format!("append {what}: {e}")));
         }
         notify_observers(&self.observers, |o| o.on_checkpoint(workflow_id, *sequence));
@@ -1605,55 +1781,73 @@ where
             tracing::Span::none()
         };
 
-        let seq_lock = tokio::sync::Mutex::new((sequence, board_version));
-        let cached_deadline = crate::sync::Mutex::new(resume_deadline);
-
-        let run_future = run_with_retries_observed(config, obs.as_ref(), || async {
-            let existing = *cached_deadline.lock();
-            if let Some(deadline_ms) = existing {
-                let rem = deadline_ms.saturating_sub(crate::rt::unix_millis_now());
-                if rem > 0 {
-                    crate::rt::sleep(std::time::Duration::from_millis(rem)).await;
-                }
-            } else {
-                let outcome = task.wait(resources).await?;
-                let deadline_ms = outcome.to_unix_millis();
-                if self.checkpoint_store.is_some()
-                    && let Some(wf_id) = workflow_id
-                {
-                    let mut guard = seq_lock.lock().await;
-                    let (ref mut seq_ref, ref mut bv_ref) = *guard;
-                    self.checkpoint_durable_blackboard(
-                        resources,
-                        wf_id,
-                        seq_ref,
-                        bv_ref,
-                        state_label,
-                        task_name,
-                    )
-                    .await?;
-                    let row = CheckpointRow::new(**seq_ref, state_label, task_name)
-                        .with_timer_deadline(deadline_ms)
-                        .with_workflow_version(self.workflow_version);
-                    self.append_row(wf_id, seq_ref, row, "timer deadline", resources.metadata())
-                        .await?;
-                }
-                *cached_deadline.lock() = Some(deadline_ms);
-                match outcome {
-                    TimerOutcome::Duration(d) => crate::rt::sleep(d).await,
-                    TimerOutcome::Until(i) => {
-                        crate::rt::sleep_until(crate::rt::instant_from_std(i)).await
+        let wait_and_sleep = async {
+            let sleep_fut = async {
+                if let Some(deadline_ms) = resume_deadline {
+                    let rem = deadline_ms.saturating_sub(crate::rt::unix_millis_now());
+                    if rem > 0 {
+                        crate::rt::sleep(std::time::Duration::from_millis(rem)).await;
                     }
-                    TimerOutcome::UntilUnixMillis(ms) => {
-                        let rem = ms.saturating_sub(crate::rt::unix_millis_now());
-                        if rem > 0 {
-                            crate::rt::sleep(std::time::Duration::from_millis(rem)).await;
+                } else {
+                    // Persist `TimerDeadline` (with any dirty DurableBlackboard snapshot
+                    // attached) OUTSIDE `run_with_retries_observed` so retries or
+                    // attempt_timeouts on `after_wait()` never re-append the deadline row.
+                    let outcome = task.wait(resources).await?;
+                    let deadline_ms = outcome.to_unix_millis();
+                    if self.checkpoint_store.is_some()
+                        && let Some(wf_id) = workflow_id
+                    {
+                        let pending_snap = take_dirty_snapshot(resources, *board_version)?;
+                        let new_ver = pending_snap.as_ref().map(|(v, _)| *v);
+                        let mut row = CheckpointRow::new(*sequence, state_label, task_name)
+                            .with_timer_deadline(deadline_ms)
+                            .with_workflow_version(self.workflow_version);
+                        if let Some((_, bytes)) = pending_snap {
+                            row = row.with_attached_snapshot(bytes);
+                        }
+                        self.append_row(
+                            wf_id,
+                            sequence,
+                            row,
+                            "timer deadline",
+                            resources.metadata(),
+                        )
+                        .await?;
+                        if let Some(v) = new_ver {
+                            *board_version = v;
+                        }
+                    }
+                    match outcome {
+                        TimerOutcome::Duration(d) => crate::rt::sleep(d).await,
+                        TimerOutcome::Until(i) => {
+                            crate::rt::sleep_until(crate::rt::instant_from_std(i)).await
+                        }
+                        TimerOutcome::UntilUnixMillis(ms) => {
+                            let rem = ms.saturating_sub(crate::rt::unix_millis_now());
+                            if rem > 0 {
+                                crate::rt::sleep(std::time::Duration::from_millis(rem)).await;
+                            }
                         }
                     }
                 }
+                Ok::<(), CanoError>(())
+            };
+            match config.attempt_timeout {
+                Some(limit) => crate::rt::timeout(limit, sleep_fut)
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(CanoError::timeout(format!(
+                            "timer {task_name:?} exceeded attempt_timeout {limit:?}"
+                        )))
+                    }),
+                None => sleep_fut.await,
             }
-            task.after_wait(resources).await
-        });
+        };
+
+        let run_future = async {
+            wait_and_sleep.await?;
+            run_with_retries_observed(config, obs.as_ref(), || task.after_wait(resources)).await
+        };
 
         let run = super::catch_panic_to_error(run_future, "Timer task");
         #[cfg(feature = "tracing")]
@@ -1812,38 +2006,33 @@ where
                 )
                 .await?;
 
-                // `terminal == Some(_)` ends the loop with that result after the cursor is
-                // persisted. A cancelled stream commits its final cursor, then surfaces
-                // `Cancelled` (so the log is NOT cleared and `resume_from` continues).
+                // `terminal == Some(_)` ends the loop with that result. On `Done`, skip
+                // writing a `StepCursor(current_state)` row so the FSM advances directly to
+                // `StateEntry(result)` (with any dirty DurableBlackboard snapshot attached).
+                // A cancelled stream commits its final cursor, then surfaces `Cancelled`
+                // (so the log is NOT cleared and `resume_from` continues).
                 let (cursor_to_commit, terminal) = match step {
                     ErasedWindowStep::Window { cursor } => (cursor, None),
-                    ErasedWindowStep::Done {
-                        final_cursor,
-                        result,
-                    } => (final_cursor, Some(Ok(result))),
+                    ErasedWindowStep::Done { result, .. } => (None, Some(Ok(result))),
                     ErasedWindowStep::Cancelled { final_cursor } => {
                         was_cancelled.store(true, Ordering::Relaxed);
                         (final_cursor, Some(Err(CanoError::cancelled())))
                     }
                 };
 
-                // Persist the window cursor (plus any dirty DurableBlackboard snapshot)
-                // before advancing so a crash/cancel resumes from this exact position.
+                // Persist the window cursor (plus any dirty DurableBlackboard snapshot
+                // attached atomically) before advancing so a crash/cancel resumes cleanly.
                 if let Some(bytes) = cursor_to_commit
                     && let Some(wf_id) = workflow_id
                 {
-                    self.checkpoint_durable_blackboard(
-                        resources,
-                        wf_id,
-                        sequence,
-                        board_version,
-                        state_label,
-                        task_name,
-                    )
-                    .await?;
-                    let row = CheckpointRow::new(*sequence, state_label, task_name)
+                    let pending_snap = take_dirty_snapshot(resources, *board_version)?;
+                    let new_ver = pending_snap.as_ref().map(|(v, _)| *v);
+                    let mut row = CheckpointRow::new(*sequence, state_label, task_name)
                         .with_cursor(bytes)
                         .with_workflow_version(self.workflow_version);
+                    if let Some((_, snap_bytes)) = pending_snap {
+                        row = row.with_attached_snapshot(snap_bytes);
+                    }
                     self.append_row(
                         wf_id,
                         sequence,
@@ -1852,6 +2041,9 @@ where
                         resources.metadata(),
                     )
                     .await?;
+                    if let Some(v) = new_ver {
+                        *board_version = v;
+                    }
                 }
 
                 if let Some(result) = terminal {
@@ -3607,6 +3799,7 @@ mod wrap_and_drain_tests {
                 CanoError::task_execution("boom"),
                 None,
                 None,
+                None,
             )
             .await
             .expect_err("empty stack with err returns err");
@@ -3646,6 +3839,7 @@ mod wrap_and_drain_tests {
                 CanoError::task_execution("boom-bounded"),
                 total_budget,
                 None,
+                None,
             )
             .await
             .expect_err("empty stack returns the wrapped err");
@@ -3673,6 +3867,7 @@ mod wrap_and_drain_tests {
                 &TestState::Start,
                 &[TestState::Start],
                 already,
+                None,
                 None,
                 None,
             )
@@ -3707,6 +3902,7 @@ mod wrap_and_drain_tests {
                 &TestState::Start,
                 &[TestState::Start],
                 envelope,
+                None,
                 None,
                 None,
             )
@@ -3754,6 +3950,7 @@ mod wrap_and_drain_tests {
                 &TestState::Start,
                 &[TestState::Start],
                 CanoError::task_execution("trigger"),
+                None,
                 None,
                 None,
             )
@@ -5263,7 +5460,7 @@ mod durable_blackboard_tests {
                 .await
                 .unwrap()
                 .iter()
-                .any(|r| r.kind == RowKind::StateSnapshot)
+                .any(|r| r.state_snapshot.is_some() || r.kind == RowKind::StateSnapshot)
         );
 
         // Resume with a brand-new empty DurableBlackboard.
@@ -5746,7 +5943,10 @@ mod durable_timer_and_suspend_deadline_tests {
             rows.iter()
                 .any(|r| r.kind == RowKind::CompensationCompletion)
         );
-        assert!(rows.iter().any(|r| r.kind == RowKind::StateSnapshot));
+        assert!(
+            rows.iter()
+                .any(|r| r.state_snapshot.is_some() || r.kind == RowKind::StateSnapshot)
+        );
         for row in &rows {
             assert_eq!(
                 row.metadata.get("req_id").map(String::as_str),
@@ -5889,8 +6089,8 @@ mod durable_timer_and_suspend_deadline_tests {
         );
         let rows = fail_store.load_run("db-dirty").await.unwrap();
         assert!(
-            rows.iter()
-                .any(|r| r.kind == crate::checkpoint::RowKind::StateSnapshot),
+            rows.iter().any(|r| r.state_snapshot.is_some()
+                || r.kind == crate::checkpoint::RowKind::StateSnapshot),
             "retry run must snapshot dirty DurableBlackboard: {rows:?}"
         );
     }

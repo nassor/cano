@@ -14,7 +14,7 @@ use crate::error::{CanoError, CanoResult};
 use super::lease::{Coordinator, Due};
 use super::loops::{
     abandon, acquire, activate, cron_loop, cron_tz_loop, every_loop, once_at_loop, reserve_local,
-    run_reserved_with,
+    reserved_is_cancelled, run_reserved_with,
 };
 use super::{FlowInfo, FlowRuntime, ParsedSchedule, Status};
 
@@ -219,8 +219,14 @@ impl RunningScheduler {
             .ok_or_else(|| CanoError::workflow(format!("No workflow registered with id '{id}'")))?;
         let late = {
             let mut tasks = self.inner.tasks.lock();
-            if self.inner.shutdown.is_cancelled() || rt.stop.is_cancelled() {
-                Some(reserved)
+            let cancel_requested = reserved_is_cancelled(&rt, &reserved);
+            if self.inner.shutdown.is_cancelled() || rt.stop.is_cancelled() || cancel_requested {
+                Some((
+                    reserved,
+                    cancel_requested
+                        && !self.inner.shutdown.is_cancelled()
+                        && !rt.stop.is_cancelled(),
+                ))
             } else {
                 while tasks.try_join_next().is_some() {}
                 activate(&rt, &reserved);
@@ -228,10 +234,13 @@ impl RunningScheduler {
                 None
             }
         };
-        if let Some(reserved) = late {
-            // `stop` or `remove_flow` began while the claim was in flight: hand the lease back.
+        if let Some((reserved, was_cancelled)) = late {
+            // `stop`, `remove_flow`, or `cancel_flow_cluster` fired while the claim was
+            // in flight: hand the lease back without starting the run.
             abandon(&rt, reserved).await;
-            return Err(if self.inner.shutdown.is_cancelled() {
+            return Err(if was_cancelled {
+                CanoError::cancelled()
+            } else if self.inner.shutdown.is_cancelled() {
                 Self::stopped()
             } else {
                 CanoError::workflow(format!("No workflow registered with id '{id}'"))
@@ -273,7 +282,7 @@ impl RunningScheduler {
         let rt = self.runtime(id)?;
         let local_token = {
             let cell = rt.cell.borrow();
-            if !cell.claiming && cell.info.status == Status::Running {
+            if cell.claiming || cell.info.status == Status::Running {
                 cell.run_token.clone()
             } else {
                 None
