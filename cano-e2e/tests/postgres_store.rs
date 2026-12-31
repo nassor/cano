@@ -708,6 +708,7 @@ async fn compare_and_swap_create_precommit_timeout_is_indeterminate_not_conflict
     let pg = PgFixture::start().await;
     let store = PostgresStore::builder()
         .with_operation_timeout(Duration::from_millis(500))
+        .with_max_pool_size(1)
         .with_retry(RetryMode::fixed(10, Duration::from_millis(100)))
         .connect(&pg.proxied_dsn())
         .await
@@ -761,7 +762,7 @@ async fn prepared_statement_survives_schema_migration_alter_table() {
 
 #[tokio::test]
 async fn list_runs_classifies_compensation_claim_as_compensating() {
-    use cano::checkpoint::{RunFilter, RunStatus};
+    use cano::checkpoint::{CheckpointRow, RunFilter, RunStatus};
     let pg = PgFixture::start().await;
     let store = PostgresStore::connect(&pg.direct_dsn()).await.unwrap();
     store.append("claim-run", row(0)).await.unwrap();
