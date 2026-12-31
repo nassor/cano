@@ -1513,7 +1513,7 @@ impl Statements {
                  WHERE pg_advisory_xact_lock(hashtextextended($1, 1667329647)) IS NOT NULL \
                    AND ($12::bigint IS NULL OR ( \
                        NOT EXISTS (SELECT 1 FROM {table} WHERE workflow_id = $1 AND fencing_token > $12::bigint) \
-                       AND ($2 = 0 OR EXISTS (SELECT 1 FROM {table} WHERE workflow_id = $1)) \
+                       AND ($2::bigint = 0 OR EXISTS (SELECT 1 FROM {table} WHERE workflow_id = $1)) \
                    )) \
                  ON CONFLICT (workflow_id, sequence) DO NOTHING"
             ),

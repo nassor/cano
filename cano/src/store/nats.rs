@@ -336,6 +336,8 @@ impl NatsStore {
         op: &str,
         make_error: fn(String) -> CanoError,
     ) -> Result<u64, Failure> {
+        #[derive(serde::Serialize)]
+        struct Empty {}
         #[derive(serde::Deserialize)]
         struct StreamInfoTime {
             #[serde(default)]
@@ -347,7 +349,7 @@ impl NatsStore {
         let subject = format!("STREAM.INFO.{stream_name}");
         let resp: StreamInfoTime =
             self.jetstream
-                .request(subject, &())
+                .request(subject, &Empty {})
                 .await
                 .map_err(|e| Failure {
                     error: make_error(format!("nats {op}: {e}")),
@@ -703,7 +705,11 @@ impl NatsStore {
             .payload(Bytes::new())
             .headers(headers)
             .expected_last_subject_sequence(0);
-        let fence_seq = match self.jetstream.send_publish(next_subject, publish).await {
+        let fence_seq = match self
+            .jetstream
+            .send_publish(next_subject.clone(), publish)
+            .await
+        {
             Ok(ack_fut) => match ack_fut.await {
                 Ok(ack) => ack.sequence,
                 Err(e) if is_wrong_last_sequence(&e) => return Ok(false),
@@ -749,7 +755,10 @@ impl NatsStore {
         if !head_ok {
             let _ = self
                 .kv
-                .purge_expect_revision(&next_key, Some(fence_seq))
+                .stream
+                .purge()
+                .filter(next_subject)
+                .sequence(fence_seq.saturating_add(1))
                 .await;
             return Ok(false);
         }
@@ -1257,13 +1266,33 @@ impl SchedulerStore for NatsStore {
         let target_rev = AtomicU64::new(expected.unwrap_or(0));
         let sent_target = AtomicBool::new(false);
         let (target_rev, sent_target) = (&target_rev, &sent_target);
+        let committed_outcome = std::sync::Mutex::new(None::<CasOutcome>);
+        let committed_outcome = &committed_outcome;
         let stream_name = self.scheduler_kv.stream.cached_info().config.name.clone();
         let stream_name = stream_name.as_str();
         retry::run(&self.retry, move |_| {
             scheduler_bounded("nats scheduler swap", self.operation_timeout, async move {
-                let outcome = self
-                    .swap_once(key, expected, value, write_id_hex, target_rev, sent_target)
-                    .await?;
+                let outcome = {
+                    let cached = *committed_outcome.lock().unwrap_or_else(|e| e.into_inner());
+                    match cached {
+                        Some(outcome) => outcome,
+                        None => {
+                            let outcome = self
+                                .swap_once(
+                                    key,
+                                    expected,
+                                    value,
+                                    write_id_hex,
+                                    target_rev,
+                                    sent_target,
+                                )
+                                .await?;
+                            *committed_outcome.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(outcome);
+                            outcome
+                        }
+                    }
+                };
                 let ms = self
                     .server_now_ms_once(stream_name, "scheduler swap", CanoError::scheduler_store)
                     .await?;
