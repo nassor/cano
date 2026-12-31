@@ -308,6 +308,37 @@ impl CheckpointStore for NemesisStore {
         }
     }
 
+    async fn clear_if_head(
+        &self,
+        workflow_id: &str,
+        expected_head: &CheckpointRow,
+    ) -> Result<bool, CanoError> {
+        match self.decide(true) {
+            FaultDecision::BeforeCommitErr => Err(CanoError::checkpoint_store(
+                "nemesis clear_if_head timeout before",
+            )),
+            FaultDecision::Proceed {
+                after_commit_err,
+                delay_ms,
+            } => {
+                if delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+                let res = self
+                    .state
+                    .inner_ckpt
+                    .clear_if_head(workflow_id, expected_head)
+                    .await;
+                if res.is_ok() && after_commit_err {
+                    return Err(CanoError::checkpoint_store(
+                        "nemesis clear_if_head timeout after",
+                    ));
+                }
+                res
+            }
+        }
+    }
+
     async fn now_ms(&self) -> Result<u64, CanoError> {
         let now = self.state.server_now().timestamp_millis().max(0) as u64;
         Ok(now)
@@ -1117,7 +1148,18 @@ async fn jepsen_workflow_exhaustive_crash_at_every_append_boundary() {
             }
             let id = format!("crash-{crash_after}-{k}");
             let (wf1, _) = build_full_workflow(Arc::new(nem.node("n1")), &id, true);
-            let _ = wf1.orchestrate(FullState::Comp).await;
+            let wf1_res = wf1.orchestrate(FullState::Comp).await;
+            if crash_after
+                && baseline_rows
+                    .get(k)
+                    .is_some_and(|r| r.kind == RowKind::Suspended)
+            {
+                assert_eq!(
+                    wf1_res.unwrap(),
+                    FullState::Park,
+                    "Suspended timeout-after-commit at k={k} must reconcile to Ok(Park)"
+                );
+            }
 
             // Heal faults and resume (or restart fresh if a clean rollback cleared the log).
             nem.heal_all();
@@ -1227,6 +1269,13 @@ async fn jepsen_workflow_concurrent_resume_and_timeout_after_commit_safety() {
             self.inner
                 .clear_if_max_sequence(workflow_id, expected_max_sequence)
                 .await
+        }
+        async fn clear_if_head(
+            &self,
+            workflow_id: &str,
+            expected_head: &CheckpointRow,
+        ) -> Result<bool, CanoError> {
+            self.inner.clear_if_head(workflow_id, expected_head).await
         }
     }
 
@@ -1399,4 +1448,534 @@ async fn jepsen_redb_store_concurrent_chaos_and_reopen() {
     }
     // Keep AtomicBool import exercised cleanly.
     let _ = AtomicBool::new(true);
+}
+
+// ---------------------------------------------------------------------------
+// 7. Skewed node clocks during multi-renewal leases maintain mutual exclusion
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jepsen_scheduler_skewed_node_clock_renewal_mutual_exclusion() {
+    #[derive(Clone)]
+    struct ExclusiveHoldTask {
+        active: Arc<AtomicUsize>,
+        max_active: Arc<AtomicUsize>,
+        runs: Arc<AtomicUsize>,
+        hold: Duration,
+    }
+
+    #[task(state = ClusterState)]
+    impl ExclusiveHoldTask {
+        async fn run(&self, _res: &Resources) -> Result<ClusterState, CanoError> {
+            let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_active.fetch_max(cur, Ordering::SeqCst);
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.hold).await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(ClusterState::Done)
+        }
+    }
+
+    for server_offset_ms in [60_000i64, -60_000i64] {
+        let nemesis = NemesisState::new(0x5CEB_0000);
+        {
+            let mut cfg = nemesis.cfg.lock();
+            cfg.provide_server_now = true;
+            cfg.server_offset_ms = server_offset_ms;
+        }
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let ttl = Duration::from_millis(300);
+
+        let mut nodes = Vec::new();
+        for id in ["n1", "n2", "n3"] {
+            let wf = Workflow::bare()
+                .register(
+                    ClusterState::Run,
+                    ExclusiveHoldTask {
+                        active: Arc::clone(&active),
+                        max_active: Arc::clone(&max_active),
+                        runs: Arc::clone(&runs),
+                        // Hold > 2 * ttl to force multiple lease renewal cycles.
+                        hold: Duration::from_millis(750),
+                    },
+                )
+                .add_exit_state(ClusterState::Done);
+            let sched = Scheduler::new()
+                .every(
+                    "skew-job",
+                    wf,
+                    ClusterState::Run,
+                    Duration::from_millis(100),
+                )
+                .with_store(Arc::new(nemesis.node(id)))
+                .with_instance_id(id)
+                .with_lease_ttl(ttl)
+                .start()
+                .await
+                .unwrap();
+            nodes.push(sched);
+        }
+
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        for n in nodes {
+            n.stop().await.unwrap();
+        }
+        assert!(runs.load(Ordering::SeqCst) >= 1);
+        assert_eq!(
+            max_active.load(Ordering::SeqCst),
+            1,
+            "server_offset_ms={server_offset_ms}: lease renewal under clock skew violated mutual exclusion"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Fast-clock node cannot steal future Cron ticks
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jepsen_cron_fast_clock_node_cannot_steal_future_ticks() {
+    let nemesis = NemesisState::new(0xC004_F00D);
+    {
+        let mut cfg = nemesis.cfg.lock();
+        cfg.provide_server_now = true;
+        // Server is 10 minutes behind local clock -> local node is 10 minutes fast.
+        cfg.server_offset_ms = -600_000;
+    }
+
+    let runs = Arc::new(AtomicUsize::new(0));
+    #[derive(Clone)]
+    struct CountRun(Arc<AtomicUsize>);
+    #[task(state = ClusterState)]
+    impl CountRun {
+        async fn run(&self, _res: &Resources) -> Result<ClusterState, CanoError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(ClusterState::Done)
+        }
+    }
+
+    let wf = Workflow::bare()
+        .register(ClusterState::Run, CountRun(Arc::clone(&runs)))
+        .add_exit_state(ClusterState::Done);
+
+    let sched = Scheduler::new()
+        .cron("fast-cron", wf, ClusterState::Run, "* * * * * *")
+        .with_store(Arc::new(nemesis.node("fast-node")))
+        .with_instance_id("fast-node")
+        .with_lease_ttl(Duration::from_secs(2))
+        .start()
+        .await
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    sched.stop().await.unwrap();
+
+    let server_now = nemesis.server_now();
+    let local_now = Utc::now();
+    let stored = nemesis
+        .inner_sched
+        .load("fast-cron")
+        .await
+        .unwrap()
+        .expect("fast-clock node aligned to server clock must execute");
+    let json: serde_json::Value = serde_json::from_slice(&stored.value).unwrap();
+    let last_tick: DateTime<Utc> = serde_json::from_value(json["last_tick"].clone()).unwrap();
+    assert!(
+        runs.load(Ordering::SeqCst) >= 1,
+        "fast-clock node aligned to server clock must still fire ticks"
+    );
+    assert!(
+        last_tick <= server_now,
+        "last_tick {last_tick} must never exceed authoritative server_now {server_now}"
+    );
+    assert!(
+        last_tick < local_now - chrono::Duration::seconds(500),
+        "last_tick {last_tick} must track server clock rather than skewed local clock {local_now}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 9. TimerTask anchors persisted deadline and resume waits to store.now_ms()
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn jepsen_timer_task_uses_authoritative_store_clock_under_skew() {
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    enum TimerState {
+        Wait,
+        Done,
+    }
+
+    struct SkewTimer;
+    #[task::timer]
+    impl TimerTask<TimerState> for SkewTimer {
+        async fn wait(&self, _res: &Resources) -> Result<TimerOutcome, CanoError> {
+            Ok(TimerOutcome::Duration(Duration::from_millis(80)))
+        }
+        async fn after_wait(&self, _res: &Resources) -> Result<TimerState, CanoError> {
+            Ok(TimerState::Done)
+        }
+    }
+
+    let nem = NemesisState::new(0x71DE_0001);
+    {
+        let mut cfg = nem.cfg.lock();
+        // Server clock is 30 seconds ahead of local clock.
+        cfg.server_offset_ms = 30_000;
+        // Fail right after committing TimerDeadline (append 0 = StateEntry, append 1 = TimerDeadline).
+        cfg.crash_on_append = Some(1);
+        cfg.crash_after_commit = true;
+    }
+
+    let local_before_ms = Utc::now().timestamp_millis() as u64;
+    let wf1 = Workflow::bare()
+        .register(TimerState::Wait, SkewTimer)
+        .add_exit_state(TimerState::Done)
+        .with_checkpoint_store(Arc::new(nem.node("t1")))
+        .with_workflow_id("timer-skew");
+    let _ = wf1.orchestrate(TimerState::Wait).await;
+
+    let rows = nem.inner_ckpt.load_run("timer-skew").await.unwrap();
+    let deadline_row = rows
+        .iter()
+        .find(|r| r.kind == RowKind::TimerDeadline)
+        .expect("TimerDeadline must be persisted");
+    let persisted_ms = deadline_row.deadline_ms().unwrap();
+    assert!(
+        persisted_ms >= local_before_ms + 29_000,
+        "persisted deadline {persisted_ms} must be anchored to store.now_ms(), not local {local_before_ms}"
+    );
+
+    // Heal faults while keeping server clock 30 seconds ahead, and resume.
+    // If resume used local clock, it would sleep ~30 seconds instead of <= 80 ms.
+    nem.heal_all();
+    let wf2 = Workflow::bare()
+        .register(TimerState::Wait, SkewTimer)
+        .add_exit_state(TimerState::Done)
+        .with_checkpoint_store(Arc::new(nem.node("t2")))
+        .with_workflow_id("timer-skew");
+    let started = tokio::time::Instant::now();
+    let res = tokio::time::timeout(Duration::from_secs(2), wf2.resume_from("timer-skew"))
+        .await
+        .expect("resume must use store.now_ms() instead of sleeping 30s on local clock")
+        .unwrap();
+    assert_eq!(res, TimerState::Done);
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+// ---------------------------------------------------------------------------
+// 10. clear_if_head prevents cross-run ABA wipe of a live run at same sequence
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn jepsen_clear_if_head_prevents_aba_wipe_of_live_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let redb_store = RedbStore::new(dir.path().join("aba.redb")).unwrap();
+    let mem_store = InMemoryCheckpointStore::new();
+
+    for (name, store) in [
+        ("in-memory", &mem_store as &dyn CheckpointStore),
+        ("redb", &redb_store as &dyn CheckpointStore),
+    ] {
+        let run1_head = CheckpointRow::new(2, "Done", "exit").with_created_at_ms(1_700_000_000_001);
+        // Simulate Run #1 having cleared and Run #2 having reached seq=2 in a live state.
+        for (seq, state, task) in [(0, "Start", "t0"), (1, "Work", "t1"), (2, "Work", "t2")] {
+            store
+                .append(
+                    "shared-wf",
+                    CheckpointRow::new(seq, state, task)
+                        .with_created_at_ms(1_700_000_000_100 + seq),
+                )
+                .await
+                .unwrap();
+        }
+        assert!(
+            !store.clear_if_head("shared-wf", &run1_head).await.unwrap(),
+            "{name}: stale Run #1 clear_if_head must NOT wipe live Run #2 at seq=2"
+        );
+        let live_rows = store.load_run("shared-wf").await.unwrap();
+        assert_eq!(
+            live_rows.len(),
+            3,
+            "{name}: live Run #2 log must remain intact"
+        );
+        assert_eq!(live_rows[2].state, "Work");
+
+        let run2_head = live_rows[2].clone();
+        assert!(
+            store.clear_if_head("shared-wf", &run2_head).await.unwrap(),
+            "{name}: matching Run #2 clear_if_head must succeed"
+        );
+        assert!(store.load_run("shared-wf").await.unwrap().is_empty());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 11. Paused zombie worker fenced from cleared and restarted runs
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn jepsen_paused_zombie_worker_fenced_from_cleared_and_restarted_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let redb_store = RedbStore::new(dir.path().join("fence.redb")).unwrap();
+    let mem_store = InMemoryCheckpointStore::new();
+
+    for (name, store) in [
+        ("in-memory", &mem_store as &dyn CheckpointStore),
+        ("redb", &redb_store as &dyn CheckpointStore),
+    ] {
+        // Case A: Run #1 (token 1) finished and cleared; thawed zombie tries to write seq=1.
+        let err = store
+            .append(
+                "z-cleared",
+                CheckpointRow::new(1, "ZombieComp", "comp").with_fencing_token(1),
+            )
+            .await
+            .expect_err("zombie seq>0 write into cleared run must be rejected");
+        assert!(
+            err.is_checkpoint_conflict(),
+            "{name}: expected CheckpointConflict, got {err}"
+        );
+        assert!(
+            store.load_run("z-cleared").await.unwrap().is_empty(),
+            "{name}: cleared run must stay empty"
+        );
+
+        // Case B: Node 2 (token 2) started Run #2 at seq=0; thawed Node 1 (token 1) tries seq=1.
+        let run2_start = CheckpointRow::new(0, "Run2Start", "t2").with_fencing_token(2);
+        store
+            .append("z-restarted", run2_start.clone())
+            .await
+            .unwrap();
+        let err = store
+            .append(
+                "z-restarted",
+                CheckpointRow::new(1, "ZombieComp", "comp").with_fencing_token(1),
+            )
+            .await
+            .expect_err("zombie token=1 write into token=2 run must be rejected");
+        assert!(
+            err.is_checkpoint_conflict(),
+            "{name}: expected CheckpointConflict, got {err}"
+        );
+        assert_eq!(
+            store.load_run("z-restarted").await.unwrap(),
+            vec![run2_start],
+            "{name}: Run #2 log must remain uncorrupted"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 12. Timeout-after-commit reconciliation for Suspend, Compensated, and rival rows
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn jepsen_suspend_and_compensated_timeout_after_commit_reconciliation() {
+    // A. Timeout-after-commit on RowKind::Suspended returns Ok(Park) and runs 0 compensations.
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    enum SuspState {
+        Comp,
+        Park,
+        Done,
+    }
+
+    let susp_comps = Arc::new(AtomicUsize::new(0));
+    #[derive(Clone)]
+    struct CompBeforePark(Arc<AtomicUsize>);
+    #[cano::saga::task]
+    impl CompensatableTask<SuspState> for CompBeforePark {
+        type Output = u32;
+        fn name(&self) -> std::borrow::Cow<'static, str> {
+            std::borrow::Cow::Borrowed("comp_before_park")
+        }
+        async fn run(&self, _res: &Resources) -> Result<(SuspState, u32), CanoError> {
+            Ok((SuspState::Park, 7))
+        }
+        async fn compensate(&self, _res: &Resources, _out: u32) -> Result<(), CanoError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct ParkOnly;
+    #[task::suspend]
+    impl SuspendTask<SuspState> for ParkOnly {
+        type Input = ();
+        async fn suspend(&self, _res: &Resources) -> Result<(), CanoError> {
+            Ok(())
+        }
+        async fn resume(&self, _res: &Resources, _input: ()) -> Result<SuspState, CanoError> {
+            Ok(SuspState::Done)
+        }
+    }
+
+    let nem_susp = NemesisState::new(0x5059_0001);
+    {
+        let mut cfg = nem_susp.cfg.lock();
+        // 0 = StateEntry(Comp), 1 = CompensationCompletion(Park), 2 = StateEntry(Park), 3 = Suspended(Park)
+        cfg.crash_on_append = Some(3);
+        cfg.crash_after_commit = true;
+    }
+    let wf_susp = Workflow::bare()
+        .register(SuspState::Comp, CompBeforePark(Arc::clone(&susp_comps)))
+        .register(SuspState::Park, ParkOnly)
+        .add_exit_state(SuspState::Done)
+        .with_checkpoint_store(Arc::new(nem_susp.node("n1")))
+        .with_workflow_id("susp-tac");
+    assert_eq!(
+        wf_susp.orchestrate(SuspState::Comp).await.unwrap(),
+        SuspState::Park,
+        "Suspended timeout-after-commit must reconcile to Ok(Park)"
+    );
+    assert_eq!(
+        susp_comps.load(Ordering::SeqCst),
+        0,
+        "parked run must never compensate prior saga steps"
+    );
+
+    // B. Timeout-after-commit on RowKind::Compensated during a 3-step saga rollback
+    //    reconciles cleanly, compensates all 3 steps, and clears the log.
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    enum Saga3 {
+        S1,
+        S2,
+        S3,
+        Fail,
+        Done,
+    }
+    let undone = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    #[derive(Clone)]
+    struct NamedComp {
+        id: &'static str,
+        next: Saga3,
+        undone: Arc<Mutex<Vec<&'static str>>>,
+    }
+    #[cano::saga::task]
+    impl CompensatableTask<Saga3> for NamedComp {
+        type Output = u32;
+        fn name(&self) -> std::borrow::Cow<'static, str> {
+            std::borrow::Cow::Borrowed(self.id)
+        }
+        async fn run(&self, _res: &Resources) -> Result<(Saga3, u32), CanoError> {
+            Ok((self.next.clone(), 1))
+        }
+        async fn compensate(&self, _res: &Resources, _out: u32) -> Result<(), CanoError> {
+            self.undone.lock().push(self.id);
+            Ok(())
+        }
+    }
+    struct FailTask;
+    #[task]
+    impl Task<Saga3> for FailTask {
+        async fn run(&self, _res: &Resources) -> Result<Saga3, CanoError> {
+            Err(CanoError::task_execution("boom"))
+        }
+    }
+
+    let nem_comp = NemesisState::new(0x5A6A_0003);
+    {
+        let mut cfg = nem_comp.cfg.lock();
+        // 0..=6: 3*(entry+comp) + entry(Fail), 7 = CompensationStarted, 8 = Compensated(S3)
+        cfg.crash_on_append = Some(8);
+        cfg.crash_after_commit = true;
+    }
+    let wf_comp = Workflow::bare()
+        .register(
+            Saga3::S1,
+            NamedComp {
+                id: "s1",
+                next: Saga3::S2,
+                undone: Arc::clone(&undone),
+            },
+        )
+        .register(
+            Saga3::S2,
+            NamedComp {
+                id: "s2",
+                next: Saga3::S3,
+                undone: Arc::clone(&undone),
+            },
+        )
+        .register(
+            Saga3::S3,
+            NamedComp {
+                id: "s3",
+                next: Saga3::Fail,
+                undone: Arc::clone(&undone),
+            },
+        )
+        .register(Saga3::Fail, FailTask)
+        .add_exit_state(Saga3::Done)
+        .with_checkpoint_store(Arc::new(nem_comp.node("n1")))
+        .with_workflow_id("saga3-tac");
+    let err = wf_comp.orchestrate(Saga3::S1).await.unwrap_err();
+    assert!(
+        !matches!(err, CanoError::CompensationFailed { .. }),
+        "Compensated timeout-after-commit must reconcile cleanly, got: {err}"
+    );
+    assert_eq!(*undone.lock(), vec!["s3", "s2", "s1"]);
+    assert!(
+        nem_comp
+            .inner_ckpt
+            .load_run("saga3-tac")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // C. Split-brain timeout on CompensationCompletion where a rival wrote a DIFFERENT
+    //    output_blob at the same sequence must return CheckpointConflict instead of
+    //    absorbing the rival's row.
+    struct RivalInjectStore {
+        inner: Arc<InMemoryCheckpointStore>,
+        rival_blob: Vec<u8>,
+        state_name: &'static str,
+        task_name: &'static str,
+    }
+    #[checkpoint_store]
+    impl CheckpointStore for RivalInjectStore {
+        async fn append(&self, workflow_id: &str, row: CheckpointRow) -> Result<(), CanoError> {
+            if row.kind == RowKind::CompensationCompletion {
+                let rival = CheckpointRow::new(row.sequence, self.state_name, self.task_name)
+                    .with_output(self.rival_blob.clone())
+                    .with_created_at_ms(row.created_at_ms);
+                self.inner.append(workflow_id, rival).await?;
+                return Err(CanoError::checkpoint_store("timeout after rival write"));
+            }
+            self.inner.append(workflow_id, row).await
+        }
+        async fn load_run(&self, workflow_id: &str) -> Result<Vec<CheckpointRow>, CanoError> {
+            self.inner.load_run(workflow_id).await
+        }
+        async fn clear(&self, workflow_id: &str) -> Result<(), CanoError> {
+            self.inner.clear(workflow_id).await
+        }
+    }
+
+    let rival_inner = Arc::new(InMemoryCheckpointStore::new());
+    let rival_comps = Arc::new(AtomicUsize::new(0));
+    let wf_rival = Workflow::bare()
+        .register(SuspState::Comp, CompBeforePark(Arc::clone(&rival_comps)))
+        .register(SuspState::Park, ParkOnly)
+        .add_exit_state(SuspState::Done)
+        .with_checkpoint_store(Arc::new(RivalInjectStore {
+            inner: Arc::clone(&rival_inner),
+            rival_blob: b"999".to_vec(),
+            state_name: "Park",
+            task_name: "comp_before_park",
+        }))
+        .with_workflow_id("rival-absorb");
+    let err = wf_rival.orchestrate(SuspState::Comp).await.unwrap_err();
+    assert!(
+        err.is_checkpoint_conflict(),
+        "rival CompensationCompletion with different payload must return CheckpointConflict, got: {err}"
+    );
+    assert_eq!(
+        rival_comps.load(Ordering::SeqCst),
+        0,
+        "worker must not compensate rival's side effect on conflict"
+    );
 }

@@ -1432,7 +1432,7 @@ where
                     )
                     && self.is_exit_label(&last.state);
                 if is_completed_exit {
-                    if !store.clear_if_max_sequence(&wf_id, last.sequence).await? {
+                    if !store.clear_if_head(&wf_id, last).await? {
                         let mut reloaded = store.load_run(&wf_id).await.map_err(|e| {
                             CanoError::checkpoint_store(format!(
                                 "reload checkpoint run {wf_id:?}: {e}"
@@ -1491,7 +1491,7 @@ where
                     )
                     && self.is_exit_label(&last.state);
                 if is_completed_exit {
-                    if !store.clear_if_max_sequence(&id, last.sequence).await? {
+                    if !store.clear_if_head(&id, last).await? {
                         let mut reloaded = store.load_run(&id).await.map_err(|e| {
                             CanoError::checkpoint_store(format!(
                                 "reload checkpoint run {id:?}: {e}"
@@ -1619,7 +1619,7 @@ where
                         )
                         && self.is_exit_label(&last.state);
                     if is_completed_exit {
-                        if !store.clear_if_max_sequence(id, last.sequence).await? {
+                        if !store.clear_if_head(id, last).await? {
                             let mut reloaded = store.load_run(id).await.map_err(|e| {
                                 CanoError::checkpoint_store(format!(
                                     "reload checkpoint run {id:?}: {e}"

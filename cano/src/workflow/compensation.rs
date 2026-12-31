@@ -327,12 +327,12 @@ where
         }
         // Require a durable fencing row before invoking any compensator so two
         // concurrent callers cannot both drain the same saga log.
-        let mut last_written_seq: Option<u64> = None;
+        let mut last_written_row: Option<CheckpointRow> = None;
         if self.checkpoint_store.is_some()
             && let Some(wf_id) = workflow_id
             && let Some((ref mut seq, state_label, already_rolling_back)) = rollback_log
         {
-            let (row, what) = if !already_rolling_back {
+            let (mut row, what) = if !already_rolling_back {
                 (
                     CheckpointRow::new(*seq, state_label, "")
                         .compensation_started(original.to_string())
@@ -347,6 +347,8 @@ where
                     "compensation claim",
                 )
             };
+            row.fencing_token = resources.run_context().and_then(|c| c.fencing_token());
+            let row_copy = row.clone();
             if let Err(e) = self
                 .append_row(wf_id, seq, row, what, resources.metadata())
                 .await
@@ -356,7 +358,7 @@ where
                 }
                 return Err(CanoError::compensation_failed(vec![original, e]));
             }
-            last_written_seq = seq.checked_sub(1);
+            last_written_row = Some(row_copy);
         }
         let mut errors = vec![original];
         while let Some(entry) = stack.pop() {
@@ -490,24 +492,54 @@ where
                         && let Some(wf_id) = workflow_id
                         && let Some((ref mut seq, state_label, _)) = rollback_log
                     {
-                        let row = CheckpointRow::new(*seq, state_label, &*entry.task_id)
+                        let mut row = CheckpointRow::new(*seq, state_label, &*entry.task_id)
                             .compensated(entry.completion_sequence)
                             .with_workflow_version(self.workflow_version);
+                        row.fencing_token = resources.run_context().and_then(|c| c.fencing_token());
+                        let row_copy = row.clone();
                         if let Err(e) = self
                             .append_row(wf_id, seq, row, "compensated", resources.metadata())
                             .await
                         {
                             #[cfg(feature = "tracing")]
                             tracing::warn!(workflow_id = %wf_id, task_id = %entry.task_id, error = %e, "failed to record Compensated marker");
-                            let is_conflict = e.is_checkpoint_conflict();
-                            errors.push(e);
-                            if is_conflict {
+                            if e.is_checkpoint_conflict() {
+                                errors.push(e);
                                 #[cfg(feature = "metrics")]
                                 crate::metrics::compensation_drain(false);
                                 return Err(CanoError::compensation_failed(errors));
                             }
+                            let mut reconciled = false;
+                            if e.category() == "checkpoint_store"
+                                && let Some(store) = self.checkpoint_store.as_ref()
+                                && let Ok(mut rows) = store.load_run(wf_id).await
+                            {
+                                rows.sort_by_key(|r| r.sequence);
+                                if let Some(max_row) = rows.last() {
+                                    let max_seq = max_row.sequence;
+                                    let at_seq = rows.iter().find(|r| r.sequence == *seq);
+                                    if max_seq == *seq
+                                        && let Some(r) = at_seq
+                                        && r.matches_head(&row_copy)
+                                    {
+                                        if let Some(next) = max_seq.checked_add(1) {
+                                            *seq = next;
+                                        }
+                                        last_written_row = Some(row_copy);
+                                        reconciled = true;
+                                    } else if max_seq >= *seq {
+                                        errors.push(CanoError::checkpoint_conflict(wf_id, *seq));
+                                        #[cfg(feature = "metrics")]
+                                        crate::metrics::compensation_drain(false);
+                                        return Err(CanoError::compensation_failed(errors));
+                                    }
+                                }
+                            }
+                            if !reconciled {
+                                errors.push(e);
+                            }
                         } else {
-                            last_written_seq = seq.checked_sub(1);
+                            last_written_row = Some(row_copy);
                         }
                     }
                     #[cfg(feature = "metrics")]
@@ -519,7 +551,7 @@ where
             // Clean rollback — clear the log conditionally (best-effort), surface the original error.
             #[cfg(feature = "metrics")]
             crate::metrics::compensation_drain(true);
-            self.clear_checkpoint_log_if_max(workflow_id, last_written_seq)
+            self.clear_checkpoint_log_if_head(workflow_id, last_written_row.as_ref())
                 .await;
             Err(errors
                 .into_iter()
@@ -533,19 +565,19 @@ where
     }
 
     /// Best-effort conditional clear on the checkpoint store: clears only when the
-    /// persisted max sequence still equals `expected_max_seq`, preventing a finished
-    /// run from wiping a rival's newer rows. Falls back to `clear` when `expected_max_seq`
-    /// is `None`.
-    pub(super) async fn clear_checkpoint_log_if_max(
+    /// persisted head row still matches `expected_head`, preventing a finished run
+    /// from wiping a rival's newer run at the same sequence. Falls back to `clear`
+    /// when `expected_head` is `None`.
+    pub(super) async fn clear_checkpoint_log_if_head(
         &self,
         workflow_id: Option<&str>,
-        expected_max_seq: Option<u64>,
+        expected_head: Option<&CheckpointRow>,
     ) {
         let Some((store, wf_id)) = self.checkpoint_store.as_ref().zip(workflow_id) else {
             return;
         };
-        let clear_result = match expected_max_seq {
-            Some(seq) => store.clear_if_max_sequence(wf_id, seq).await.map(|_| ()),
+        let clear_result = match expected_head {
+            Some(head) => store.clear_if_head(wf_id, head).await.map(|_| ()),
             None => store.clear(wf_id).await,
         };
         #[cfg(feature = "metrics")]
@@ -570,7 +602,7 @@ where
     /// a fresh run, or as duplicate compensation on a subsequent `resume_from`.
     #[allow(dead_code)]
     pub(super) async fn clear_checkpoint_log(&self, workflow_id: Option<&str>) {
-        self.clear_checkpoint_log_if_max(workflow_id, None).await;
+        self.clear_checkpoint_log_if_head(workflow_id, None).await;
     }
 
     /// Run a compensatable task under `config`. The entry's config has
@@ -942,9 +974,10 @@ where
 
                     // Atomically claim expiration AFTER resource setup succeeded so a setup
                     // failure never burns the `SuspendExpired` claim.
-                    let claim_row = CheckpointRow::new(sequence, &last.state, &*name)
+                    let mut claim_row = CheckpointRow::new(sequence, &last.state, &*name)
                         .suspend_expired()
                         .with_workflow_version(self.workflow_version);
+                    claim_row.fencing_token = fencing_token;
                     self.append_row(
                         &workflow_id,
                         &mut sequence,
@@ -957,6 +990,7 @@ where
                     let mut claim = CheckpointRow::new(sequence - 1, &last.state, &*name)
                         .suspend_expired()
                         .with_workflow_version(self.workflow_version);
+                    claim.fencing_token = fencing_token;
                     claim.metadata = merged_meta;
                     rows.push(claim);
 
@@ -1440,9 +1474,11 @@ where
             (RowKind::Suspended, Some(_), None) => return Ok(resume_state),
             (RowKind::Suspended, Some(task), Some(bytes)) => {
                 task.check_input(&bytes)?;
-                let row = CheckpointRow::new(sequence, last.state.clone(), last.task_id.clone())
-                    .with_resume_input(bytes.clone())
-                    .with_workflow_version(self.workflow_version);
+                let mut row =
+                    CheckpointRow::new(sequence, last.state.clone(), last.task_id.clone())
+                        .with_resume_input(bytes.clone())
+                        .with_workflow_version(self.workflow_version);
+                row.fencing_token = fencing_token;
                 self.append_row(
                     &workflow_id,
                     &mut sequence,
@@ -1531,7 +1567,7 @@ where
                 notify_observers(&self.observers, |o| o.on_state_enter(&label));
             }
             if !self.retain_completed_checkpoints {
-                self.clear_checkpoint_log_if_max(Some(&workflow_id), Some(last.sequence))
+                self.clear_checkpoint_log_if_head(Some(&workflow_id), Some(last))
                     .await;
             }
             let result = Ok(resume_state);
@@ -1615,9 +1651,11 @@ where
                 o.on_resume(&workflow_id, last.sequence)
             });
             let result = if compensation_stack.is_empty() {
-                let claim = CheckpointRow::new(sequence, &resume_label, "")
+                let mut claim = CheckpointRow::new(sequence, &resume_label, "")
                     .compensation_claim()
                     .with_workflow_version(self.workflow_version);
+                claim.fencing_token = fencing_token;
+                let claim_copy = claim.clone();
                 if let Err(e) = self
                     .append_row(
                         &workflow_id,
@@ -1630,7 +1668,7 @@ where
                 {
                     Err(e)
                 } else {
-                    self.clear_checkpoint_log_if_max(Some(&workflow_id), sequence.checked_sub(1))
+                    self.clear_checkpoint_log_if_head(Some(&workflow_id), Some(&claim_copy))
                         .await;
                     Err(CanoError::workflow(orig_msg))
                 }

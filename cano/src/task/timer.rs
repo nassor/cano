@@ -167,9 +167,8 @@ impl TimerOutcome {
         Self::UntilUnixMillis(ms)
     }
 
-    /// Resolve this outcome to an absolute Unix epoch millisecond deadline.
-    pub(crate) fn to_unix_millis(&self) -> u64 {
-        let now_ms = crate::rt::unix_millis_now();
+    /// Resolve this outcome to an absolute Unix epoch millisecond deadline relative to `now_ms`.
+    pub(crate) fn to_unix_millis_from(&self, now_ms: u64) -> u64 {
         match self {
             Self::Duration(d) => {
                 now_ms.saturating_add(u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
@@ -180,6 +179,13 @@ impl TimerOutcome {
             }
             Self::UntilUnixMillis(ms) => *ms,
         }
+    }
+
+    /// Resolve this outcome to an absolute Unix epoch millisecond deadline.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn to_unix_millis(&self) -> u64 {
+        self.to_unix_millis_from(crate::rt::unix_millis_now())
     }
 }
 

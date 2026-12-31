@@ -261,20 +261,40 @@ impl PostgresStore {
                 row.sequence
             )))
         })?;
+        let fencing_token = row
+            .fencing_token
+            .map(|ft| {
+                i64::try_from(ft).map_err(|_| {
+                    Failure::fatal(CanoError::checkpoint_store(format!(
+                        "postgres append: fencing_token {ft} exceeds the Postgres bigint range"
+                    )))
+                })
+            })
+            .transpose()?;
         let client = Checkout::get(&self.pool, "append").await?;
         let result = self
-            .insert_or_verify(&client, workflow_id, sequence, row, write_id, sent)
+            .insert_or_verify(
+                &client,
+                workflow_id,
+                sequence,
+                row,
+                fencing_token,
+                write_id,
+                sent,
+            )
             .await;
         client.finish(&result);
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn insert_or_verify(
         &self,
         client: &Object,
         workflow_id: &str,
         sequence: i64,
         row: &CheckpointRow,
+        fencing_token: Option<i64>,
         write_id: &[u8; 16],
         sent: &std::sync::atomic::AtomicBool,
     ) -> Result<(), Failure> {
@@ -311,6 +331,7 @@ impl PostgresStore {
                     &created_at_ms,
                     &metadata_bytes.as_deref(),
                     &row.state_snapshot.as_deref(),
+                    &fencing_token,
                 ],
             )
             .await
@@ -424,37 +445,95 @@ impl PostgresStore {
         result
     }
 
-    async fn clear_if_max_sequence_once(
+    async fn clear_if_expected_once(
         &self,
         workflow_id: &str,
         expected_max_sequence: u64,
+        expected_head: Option<&CheckpointRow>,
+        pinned_head_write_id: &std::sync::Mutex<Option<Option<Vec<u8>>>>,
     ) -> Result<bool, Failure> {
         let expected_i64 = i64::try_from(expected_max_sequence).map_err(|_| {
             Failure::fatal(CanoError::checkpoint_store(format!(
                 "postgres clear_if_max_sequence: sequence {expected_max_sequence} exceeds bigint range"
             )))
         })?;
-        let client = Checkout::get(&self.pool, "clear_if_max_sequence").await?;
-        let result = async {
-            client.batch_execute("BEGIN").await?;
-            let lock_stmt = client.prepare_cached(&self.sql.advisory_lock).await?;
-            client.execute(&lock_stmt, &[&workflow_id]).await?;
-            let select_max = client.prepare_cached(&self.sql.select_max_seq).await?;
-            let row = client.query_one(&select_max, &[&workflow_id]).await?;
-            let current_max: Option<i64> = row.try_get(0)?;
-            let cleared = if current_max == Some(expected_i64) {
-                let delete = client.prepare_cached(&self.sql.delete).await?;
-                client.execute(&delete, &[&workflow_id]).await?;
-                true
-            } else {
-                false
-            };
-            client.batch_execute("COMMIT").await?;
+        let op = if expected_head.is_some() {
+            "clear_if_head"
+        } else {
+            "clear_if_max_sequence"
+        };
+        let client = Checkout::get(&self.pool, op).await?;
+        let result: Result<bool, Failure> = async {
+            client
+                .batch_execute("BEGIN")
+                .await
+                .map_err(|e| statement_failure(op, &e))?;
+            let lock_stmt = client
+                .prepare_cached(&self.sql.advisory_lock)
+                .await
+                .map_err(|e| statement_failure(op, &e))?;
+            client
+                .execute(&lock_stmt, &[&workflow_id])
+                .await
+                .map_err(|e| statement_failure(op, &e))?;
+            let select_max = client
+                .prepare_cached(&self.sql.select_max_row)
+                .await
+                .map_err(|e| statement_failure(op, &e))?;
+            let maybe_row = client
+                .query_opt(&select_max, &[&workflow_id])
+                .await
+                .map_err(|e| statement_failure(op, &e))?;
+            let mut cleared = false;
+            if let Some(row) = maybe_row {
+                let current_seq: i64 = row.try_get(0).map_err(|e| statement_failure(op, &e))?;
+                let seq_ok = current_seq == expected_i64;
+                let head_ok = if seq_ok {
+                    match expected_head {
+                        Some(expected) => decode_row(workflow_id, &row)?.matches_head(expected),
+                        None => true,
+                    }
+                } else {
+                    false
+                };
+                if head_ok {
+                    let row_write_id: Option<Vec<u8>> =
+                        row.try_get(10).map_err(|e| statement_failure(op, &e))?;
+                    let write_id_ok = {
+                        let mut pinned = pinned_head_write_id
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        match pinned.as_ref() {
+                            Some(prev) => prev.as_deref() == row_write_id.as_deref(),
+                            None => {
+                                *pinned = Some(row_write_id);
+                                true
+                            }
+                        }
+                    };
+                    if write_id_ok {
+                        let delete = client
+                            .prepare_cached(&self.sql.delete)
+                            .await
+                            .map_err(|e| statement_failure(op, &e))?;
+                        client
+                            .execute(&delete, &[&workflow_id])
+                            .await
+                            .map_err(|e| statement_failure(op, &e))?;
+                        cleared = true;
+                    }
+                }
+            }
+            client
+                .batch_execute("COMMIT")
+                .await
+                .map_err(|e| statement_failure(op, &e))?;
             Ok(cleared)
         }
-        .await
-        .map_err(|e: tokio_postgres::Error| statement_failure("clear_if_max_sequence", &e));
-        client.finish(&result);
+        .await;
+        if result.is_ok() {
+            client.release();
+        }
         result
     }
 
@@ -582,7 +661,9 @@ impl PostgresStore {
             let status = match last_kind {
                 RowKind::Suspended => RunStatus::Suspended,
                 RowKind::ResumeInput | RowKind::SuspendExpired => RunStatus::ResumePending,
-                RowKind::CompensationStarted | RowKind::Compensated => RunStatus::Compensating,
+                RowKind::CompensationStarted
+                | RowKind::Compensated
+                | RowKind::CompensationClaim => RunStatus::Compensating,
                 _ => RunStatus::InProgress,
             };
             let summary = RunSummary {
@@ -664,11 +745,35 @@ impl CheckpointStore for PostgresStore {
         workflow_id: &str,
         expected_max_sequence: u64,
     ) -> Result<bool, CanoError> {
+        let pinned = std::sync::Mutex::new(None);
+        let pinned = &pinned;
         retry::run(&self.retry, |_| {
             retry::bounded(
                 "postgres clear_if_max_sequence",
                 self.operation_timeout,
-                self.clear_if_max_sequence_once(workflow_id, expected_max_sequence),
+                self.clear_if_expected_once(workflow_id, expected_max_sequence, None, pinned),
+            )
+        })
+        .await
+    }
+
+    async fn clear_if_head(
+        &self,
+        workflow_id: &str,
+        expected_head: &CheckpointRow,
+    ) -> Result<bool, CanoError> {
+        let pinned = std::sync::Mutex::new(None);
+        let pinned = &pinned;
+        retry::run(&self.retry, |_| {
+            retry::bounded(
+                "postgres clear_if_head",
+                self.operation_timeout,
+                self.clear_if_expected_once(
+                    workflow_id,
+                    expected_head.sequence,
+                    Some(expected_head),
+                    pinned,
+                ),
             )
         })
         .await
@@ -912,8 +1017,10 @@ impl PostgresStore {
                 {
                     return Ok((CasOutcome::Written(record.version), server_now));
                 }
-                return Ok((CasOutcome::Conflict, server_now));
             }
+            return Err(Failure::fatal(CanoError::scheduler_store(format!(
+                "postgres scheduler swap: outcome indeterminate for flow_id={flow_id:?} after lost acknowledgement"
+            ))));
         }
         Ok((CasOutcome::Conflict, None))
     }
@@ -1345,11 +1452,13 @@ fn create_table_sql(table: &str) -> String {
     write_id         bytea,
     metadata         bytea,
     state_snapshot   bytea,
+    fencing_token    bigint,
     PRIMARY KEY (workflow_id, sequence)
 );
 ALTER TABLE {table} ADD COLUMN IF NOT EXISTS write_id bytea;
 ALTER TABLE {table} ADD COLUMN IF NOT EXISTS metadata bytea;
-ALTER TABLE {table} ADD COLUMN IF NOT EXISTS state_snapshot bytea;"
+ALTER TABLE {table} ADD COLUMN IF NOT EXISTS state_snapshot bytea;
+ALTER TABLE {table} ADD COLUMN IF NOT EXISTS fencing_token bigint;"
     )
 }
 
@@ -1380,7 +1489,7 @@ struct Statements {
     insert: String,
     select_run: String,
     select_row: String,
-    select_max_seq: String,
+    select_max_row: String,
     select_clear_targets: String,
     advisory_lock: String,
     try_advisory_lock: String,
@@ -1399,20 +1508,27 @@ impl Statements {
             // so `prune_older_than` and `clear_if_max_sequence` serialize cleanly against
             // concurrent `append` without extra RTTs or cross-workflow contention.
             insert: format!(
-                "INSERT INTO {table} (workflow_id, sequence, state, task_id, kind, workflow_version, output_blob, write_id, created_at, metadata, state_snapshot) \
-                 SELECT $1, $2, $3, $4, $5, $6, $7, $8, to_timestamp($9::bigint / 1000.0), $10, $11 \
+                "INSERT INTO {table} (workflow_id, sequence, state, task_id, kind, workflow_version, output_blob, write_id, created_at, metadata, state_snapshot, fencing_token) \
+                 SELECT $1, $2, $3, $4, $5, $6, $7, $8, to_timestamp($9::bigint / 1000.0), $10, $11, $12 \
                  WHERE pg_advisory_xact_lock(hashtextextended($1, 1667329647)) IS NOT NULL \
+                   AND ($12::bigint IS NULL OR ( \
+                       NOT EXISTS (SELECT 1 FROM {table} WHERE workflow_id = $1 AND fencing_token > $12::bigint) \
+                       AND ($2::bigint = 0 OR EXISTS (SELECT 1 FROM {table} WHERE workflow_id = $1)) \
+                   )) \
                  ON CONFLICT (workflow_id, sequence) DO NOTHING"
             ),
             select_run: format!(
-                "SELECT sequence, state, task_id, kind, workflow_version, output_blob, (EXTRACT(EPOCH FROM created_at) * 1000)::bigint, metadata, state_snapshot \
+                "SELECT sequence, state, task_id, kind, workflow_version, output_blob, (EXTRACT(EPOCH FROM created_at) * 1000)::bigint, metadata, state_snapshot, fencing_token \
                  FROM {table} WHERE workflow_id = $1 ORDER BY sequence"
             ),
             select_row: format!(
-                "SELECT state, task_id, kind, workflow_version, output_blob, write_id, metadata, state_snapshot FROM {table} \
+                "SELECT state, task_id, kind, workflow_version, output_blob, write_id, metadata, state_snapshot, fencing_token FROM {table} \
                  WHERE workflow_id = $1 AND sequence = $2"
             ),
-            select_max_seq: format!("SELECT MAX(sequence) FROM {table} WHERE workflow_id = $1"),
+            select_max_row: format!(
+                "SELECT sequence, state, task_id, kind, workflow_version, output_blob, (EXTRACT(EPOCH FROM created_at) * 1000)::bigint, metadata, state_snapshot, fencing_token, write_id \
+                 FROM {table} WHERE workflow_id = $1 ORDER BY sequence DESC LIMIT 1"
+            ),
             select_clear_targets: format!(
                 "SELECT sequence, write_id FROM {table} WHERE workflow_id = $1"
             ),
@@ -1698,6 +1814,9 @@ fn same_row(
         && stored
             .try_get::<_, Option<&[u8]>>(7)
             .is_ok_and(|s| s == row.state_snapshot.as_deref())
+        && stored
+            .try_get::<_, Option<i64>>(8)
+            .is_ok_and(|ft| ft.and_then(|v| u64::try_from(v).ok()) == row.fencing_token)
 }
 
 /// Map a `select_run` row; any out-of-range or unknown value is a fatal failure.
@@ -1736,6 +1855,11 @@ fn decode_row(workflow_id: &str, stored: &tokio_postgres::Row) -> Result<Checkpo
         _ => std::collections::BTreeMap::new(),
     };
     let state_snapshot: Option<Vec<u8>> = stored.try_get(8).ok().flatten();
+    let fencing_token: Option<u64> = stored
+        .try_get::<_, Option<i64>>(9)
+        .ok()
+        .flatten()
+        .and_then(|v| u64::try_from(v).ok());
     Ok(CheckpointRow {
         sequence,
         state,
@@ -1746,6 +1870,7 @@ fn decode_row(workflow_id: &str, stored: &tokio_postgres::Row) -> Result<Checkpo
         created_at_ms,
         metadata,
         state_snapshot,
+        fencing_token,
     })
 }
 
@@ -1872,6 +1997,9 @@ mod tests {
             RowKind::TimerDeadline,
             RowKind::CompensationStarted,
             RowKind::Compensated,
+            RowKind::SuspendExpired,
+            RowKind::ResumeEntry,
+            RowKind::CompensationClaim,
         ] {
             assert_eq!(kind_from_db(kind_to_db(kind)), Some(kind));
         }

@@ -336,7 +336,9 @@ impl Due {
                         .is_none_or(|last| plus(last, interval) <= now)
             }
             Due::Cron(tick) => {
-                !record.in_backoff(now) && record.last_tick.is_none_or(|last| last < tick)
+                !record.in_backoff(now)
+                    && now >= tick
+                    && record.last_tick.is_none_or(|last| last < tick)
             }
             Due::OnceAt(run_at) => {
                 let already_done = match record.once_completed_for {
@@ -378,6 +380,8 @@ pub(super) struct HeldLease {
     claimed_once_at: Option<DateTime<Utc>>,
     record: FlowRecord,
     expires_mono: tokio::time::Instant,
+    /// Last authoritative `(server_utc, local_monotonic)` pair observed for this lease.
+    server_anchor: Option<(DateTime<Utc>, tokio::time::Instant)>,
 }
 
 impl HeldLease {
@@ -395,6 +399,16 @@ impl HeldLease {
 
     pub(super) fn record(&self) -> &FlowRecord {
         &self.record
+    }
+
+    /// Best estimate of the store server's current UTC clock derived from the last
+    /// authoritative timestamp plus monotonic elapsed time.
+    fn authoritative_now(&self, coord: &Coordinator) -> DateTime<Utc> {
+        if let Some((anchor_utc, anchor_mono)) = self.server_anchor {
+            plus(anchor_utc, anchor_mono.elapsed())
+        } else {
+            coord.estimated_now()
+        }
     }
 
     /// Time left on the lease as measured strictly by monotonic time so local
@@ -451,6 +465,10 @@ pub(super) struct Coordinator {
     ttl: Duration,
     writes: AtomicU64,
     leases: AtomicU64,
+    /// Last observed `server_now - local_utc_now` offset in milliseconds.
+    clock_offset_ms: std::sync::atomic::AtomicI64,
+    /// Whether the store has returned an authoritative `server_now` timestamp.
+    has_server_clock: std::sync::atomic::AtomicBool,
     /// Bounded record of `(flow_id, lease_id, sent_at)` triples from unstarted claims
     /// whose `abort_claim` gave up (or saw `lease == None` while a delayed commit could
     /// still land), retained for `2 * ttl`.
@@ -504,8 +522,37 @@ impl Coordinator {
             ttl,
             writes: AtomicU64::new(0),
             leases: AtomicU64::new(0),
+            clock_offset_ms: std::sync::atomic::AtomicI64::new(0),
+            has_server_clock: std::sync::atomic::AtomicBool::new(false),
             unstarted_leases: parking_lot::Mutex::new(VecDeque::new()),
         }
+    }
+
+    fn record_server_now(&self, server_now: Option<DateTime<Utc>>) {
+        if let Some(sn) = server_now {
+            let offset = sn
+                .timestamp_millis()
+                .saturating_sub(Utc::now().timestamp_millis());
+            self.clock_offset_ms.store(offset, Ordering::Relaxed);
+            self.has_server_clock.store(true, Ordering::Release);
+        }
+    }
+
+    pub(super) fn estimated_now(&self) -> DateTime<Utc> {
+        if self.has_server_clock.load(Ordering::Acquire) {
+            let offset = self.clock_offset_ms.load(Ordering::Relaxed);
+            let local_ms = Utc::now().timestamp_millis();
+            DateTime::from_timestamp_millis(local_ms.saturating_add(offset))
+                .unwrap_or_else(Utc::now)
+        } else {
+            Utc::now()
+        }
+    }
+
+    fn make_anchor(&self, now: DateTime<Utc>) -> Option<(DateTime<Utc>, tokio::time::Instant)> {
+        self.has_server_clock
+            .load(Ordering::Acquire)
+            .then_some((now, tokio::time::Instant::now()))
     }
 
     pub(super) fn ttl(&self) -> Duration {
@@ -571,6 +618,7 @@ impl Coordinator {
         flow_id: &str,
     ) -> Result<(Option<(u64, FlowRecord)>, DateTime<Utc>), CanoError> {
         let (stored, server_now) = guarded(self.ttl, self.store.load_stamped(flow_id)).await?;
+        self.record_server_now(server_now);
         let now = server_now.unwrap_or_else(Utc::now);
         let decoded = stored
             .map(|stored| {
@@ -625,6 +673,7 @@ impl Coordinator {
                 .compare_and_swap_stamped(flow_id, expected, bytes),
         )
         .await?;
+        self.record_server_now(server_now);
         let now = server_now.unwrap_or_else(Utc::now);
         let ver = match outcome {
             CasOutcome::Written(version) => Some(version),
@@ -726,6 +775,7 @@ impl Coordinator {
                             claimed_once_at,
                             record,
                             expires_mono: self.expires_mono_from(swap_started),
+                            server_anchor: self.make_anchor(now),
                         })));
                     }
                     if !self.is_same_session(&lease) {
@@ -851,7 +901,9 @@ impl Coordinator {
             sent_lease.store(true, Ordering::Release);
             let swap_started = tokio::time::Instant::now();
             last_swap_started = Some(swap_started);
-            if let Some(version) = self.swap_stamped(flow_id, version, &mut record).await?.0 {
+            if let (Some(version), swap_now) =
+                self.swap_stamped(flow_id, version, &mut record).await?
+            {
                 if let Some(old_id) = resolved_unstarted {
                     self.remove_unstarted(flow_id, old_id);
                 }
@@ -866,6 +918,7 @@ impl Coordinator {
                     claimed_once_at,
                     record,
                     expires_mono: self.expires_mono_from(swap_started),
+                    server_anchor: self.make_anchor(swap_now),
                 })));
             }
         }
@@ -1058,6 +1111,7 @@ impl Coordinator {
     /// no record is stored); `Renewed` when extended; `Retry` on a transient store
     /// problem while monotonic lease budget remains.
     async fn renew_inner(&self, flow_id: &str, held: &mut HeldLease, ignore_cancel: bool) -> Renew {
+        let mut reextended = false;
         for _ in 0..CAS_ATTEMPTS {
             let remaining = held.remaining();
             if remaining.is_zero() {
@@ -1070,17 +1124,14 @@ impl Coordinator {
             if !ignore_cancel && next.cancel_matches(self.session, held.id) {
                 return Renew::CancelRequested;
             }
-            let prev_expires_at = held
-                .record
-                .lease
-                .as_ref()
-                .map_or_else(Utc::now, |l| l.expires_at);
-            let now = Utc::now();
+            let est_now = held.authoritative_now(self);
+            let prev_expires_at = held.record.lease.as_ref().map_or(est_now, |l| l.expires_at);
+            let desired_expiry = plus(est_now, self.ttl).max(prev_expires_at);
             next.lease = Some(Lease {
                 owner: self.instance_id.to_string(),
                 session: self.session,
                 id: held.id,
-                expires_at: plus(now, self.ttl).max(prev_expires_at),
+                expires_at: desired_expiry,
                 prev_run_count: None,
                 prev_last_run: None,
                 prev_last_tick: None,
@@ -1094,13 +1145,25 @@ impl Coordinator {
             .await
             {
                 Ok(Ok((Some(version), server_now))) => {
-                    let desired_expiry = plus(server_now, self.ttl).max(prev_expires_at);
-                    if let Some(l) = next.lease.as_mut() {
-                        l.expires_at = l.expires_at.max(desired_expiry);
-                    }
+                    let server_remaining = (desired_expiry - server_now)
+                        .to_std()
+                        .unwrap_or(Duration::ZERO);
                     held.version = version;
                     held.record = next;
-                    held.expires_mono = self.expires_mono_from(swap_started);
+                    held.server_anchor = self.make_anchor(server_now);
+                    held.expires_mono = self
+                        .expires_mono_from(swap_started)
+                        .min(crate::workflow::deadline_after(server_remaining));
+                    if server_remaining.is_zero() {
+                        return Renew::Lost(None);
+                    }
+                    if self.has_server_clock.load(Ordering::Acquire)
+                        && server_remaining < self.ttl / 2
+                        && !reextended
+                    {
+                        reextended = true;
+                        continue;
+                    }
                     return Renew::Renewed;
                 }
                 Ok(Ok((None, _))) => {}
@@ -1119,7 +1182,7 @@ impl Coordinator {
             // instance): follow it while this exact lease (`held.id`) is still ours,
             // keeping existing `held.expires_mono` since the lease was not extended here.
             match tokio::time::timeout_at(deadline, self.load_stamped(flow_id)).await {
-                Ok(Ok((Some((version, record)), _)))
+                Ok(Ok((Some((version, record)), server_now)))
                     if record
                         .lease
                         .as_ref()
@@ -1128,6 +1191,7 @@ impl Coordinator {
                     let cancel_req = !ignore_cancel && record.cancel_matches(self.session, held.id);
                     held.version = version;
                     held.record = record;
+                    held.server_anchor = self.make_anchor(server_now);
                     if cancel_req {
                         return Renew::CancelRequested;
                     }
@@ -1261,7 +1325,12 @@ impl Coordinator {
         last_write_seq: &mut Option<u64>,
     ) -> Result<ReleaseAttempt, CanoError> {
         let mut record = held.record.clone();
-        record.apply_result(policy, result, Utc::now(), held.claimed_once_at);
+        record.apply_result(
+            policy,
+            result,
+            held.authoritative_now(self),
+            held.claimed_once_at,
+        );
         let swapped = self
             .swap_stamped(flow_id, Some(held.version), &mut record)
             .await;
@@ -1458,7 +1527,7 @@ impl Coordinator {
         info.failure_streak = record.failure_streak;
         info.next_eligible = record.next_eligible;
         if info.status != Status::Running {
-            info.status = record.status(&self.instance_id, self.session, Utc::now());
+            info.status = record.status(&self.instance_id, self.session, self.estimated_now());
         }
     }
 

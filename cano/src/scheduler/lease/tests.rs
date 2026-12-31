@@ -1003,6 +1003,10 @@ fn a_cron_firing_is_due_once_and_never_after_a_later_one() {
         "an instance with a lagging clock must not run an older firing"
     );
     assert!(Due::Cron(tick + second).is_due(&rec, tick + second));
+    assert!(
+        !Due::Cron(tick + second * 600).is_due(&rec, tick),
+        "a fast-clock node must not claim a future cron firing before server now"
+    );
 }
 
 #[test]
@@ -2871,4 +2875,163 @@ fn once_at_is_due_skips_when_once_ran_at_covers_run_at() {
     assert!(Due::OnceAt(run_at).is_due(&rec, run_at));
     rec.once_ran_at = Some(run_at);
     assert!(!Due::OnceAt(run_at).is_due(&rec, run_at));
+}
+
+struct OffsetSchedulerStore {
+    inner: InMemorySchedulerStore,
+    offset_ms: std::sync::atomic::AtomicI64,
+}
+
+impl OffsetSchedulerStore {
+    fn new(offset_ms: i64) -> Self {
+        Self {
+            inner: InMemorySchedulerStore::new(),
+            offset_ms: std::sync::atomic::AtomicI64::new(offset_ms),
+        }
+    }
+
+    fn server_now(&self) -> chrono::DateTime<Utc> {
+        let ms = Utc::now()
+            .timestamp_millis()
+            .saturating_add(self.offset_ms.load(Ordering::Relaxed));
+        chrono::DateTime::from_timestamp_millis(ms).unwrap_or_else(Utc::now)
+    }
+}
+
+#[crate::scheduler_store]
+impl SchedulerStore for OffsetSchedulerStore {
+    async fn load(&self, flow_id: &str) -> Result<Option<VersionedRecord>, CanoError> {
+        self.inner.load(flow_id).await
+    }
+
+    async fn compare_and_swap(
+        &self,
+        flow_id: &str,
+        expected: Option<u64>,
+        value: Vec<u8>,
+    ) -> Result<CasOutcome, CanoError> {
+        self.inner.compare_and_swap(flow_id, expected, value).await
+    }
+
+    async fn remove(&self, flow_id: &str) -> Result<(), CanoError> {
+        self.inner.remove(flow_id).await
+    }
+
+    async fn load_stamped(
+        &self,
+        flow_id: &str,
+    ) -> Result<(Option<VersionedRecord>, Option<chrono::DateTime<Utc>>), CanoError> {
+        Ok((self.inner.load(flow_id).await?, Some(self.server_now())))
+    }
+
+    async fn compare_and_swap_stamped(
+        &self,
+        flow_id: &str,
+        expected: Option<u64>,
+        value: Vec<u8>,
+    ) -> Result<(CasOutcome, Option<chrono::DateTime<Utc>>), CanoError> {
+        let out = self
+            .inner
+            .compare_and_swap(flow_id, expected, value)
+            .await?;
+        Ok((out, Some(self.server_now())))
+    }
+}
+
+#[tokio::test]
+async fn renew_writes_server_anchored_expiry_under_local_clock_skew() {
+    for offset_ms in [60_000i64, -60_000i64] {
+        let store = Arc::new(OffsetSchedulerStore::new(offset_ms));
+        let ttl = Duration::from_millis(600);
+        let coord = super::Coordinator::new(
+            Arc::clone(&store) as Arc<dyn SchedulerStore>,
+            Arc::from("skewed-node"),
+            ttl,
+        );
+        let policy = BackoffPolicy::default();
+        let Some(super::Claim::Won(mut held)) = coord
+            .claim(
+                "skew",
+                coord.next_lease_id(),
+                &policy,
+                Due::Trigger,
+                None,
+                &AtomicBool::new(false),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("claim must win");
+        };
+        sleep(Duration::from_millis(120)).await;
+        let before = store.server_now();
+        let res = coord.renew("skew", &mut held).await;
+        assert!(matches!(res, super::Renew::Renewed));
+        let stored = record(&store.inner, "skew");
+        let persisted_expiry = stored.lease.expect("lease persisted").expires_at;
+        let expected_min = before + chrono::Duration::milliseconds(400);
+        let expected_max = before + chrono::Duration::seconds(2);
+        assert!(
+            persisted_expiry >= expected_min && persisted_expiry <= expected_max,
+            "offset={offset_ms}ms: persisted_expiry={persisted_expiry} outside [{expected_min}, {expected_max}]"
+        );
+        assert_eq!(
+            held.record().lease.as_ref().unwrap().expires_at,
+            persisted_expiry,
+            "held record expiry must match what was persisted"
+        );
+    }
+}
+
+#[tokio::test]
+async fn optimistic_release_anchors_backoff_to_server_clock_under_skew() {
+    for offset_ms in [60_000i64, -60_000i64] {
+        let store = Arc::new(OffsetSchedulerStore::new(offset_ms));
+        let coord = super::Coordinator::new(
+            Arc::clone(&store) as Arc<dyn SchedulerStore>,
+            Arc::from("skewed-release"),
+            Duration::from_secs(5),
+        );
+        let policy = BackoffPolicy {
+            initial: Duration::from_secs(10),
+            multiplier: 1.0,
+            max_delay: Duration::from_secs(10),
+            jitter: 0.0,
+            streak_limit: None,
+        };
+        let Some(super::Claim::Won(held)) = coord
+            .claim(
+                "rel-skew",
+                coord.next_lease_id(),
+                &policy,
+                Due::Trigger,
+                None,
+                &AtomicBool::new(false),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("claim must win");
+        };
+        let before = store.server_now();
+        let rel = coord
+            .release(
+                "rel-skew",
+                &held,
+                &policy,
+                &Err(CanoError::task_execution("boom")),
+            )
+            .await;
+        assert!(matches!(rel, super::Release::Written(_)));
+        let stored = record(&store.inner, "rel-skew");
+        let eligible = stored
+            .next_eligible
+            .expect("backoff must set next_eligible");
+        let min = before + chrono::Duration::seconds(9);
+        let max = before + chrono::Duration::seconds(12);
+        assert!(
+            eligible >= min && eligible <= max,
+            "offset={offset_ms}ms: next_eligible={eligible} outside [{min}, {max}]"
+        );
+    }
 }

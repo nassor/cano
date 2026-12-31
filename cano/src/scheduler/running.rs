@@ -641,7 +641,7 @@ fn flow_info(rt: &FlowRuntime) -> FlowInfo {
     if let (Some(coord), Status::RunningElsewhere { lease_expires, .. }) =
         (&rt.coordinator, &info.status)
     {
-        let now = chrono::Utc::now();
+        let now = coord.estimated_now();
         if *lease_expires <= now {
             info.status = coord.normalized_status(&cell, now);
         }

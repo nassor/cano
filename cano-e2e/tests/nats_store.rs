@@ -728,3 +728,131 @@ async fn compare_and_swap_create_lost_ack_plus_remove_never_resurrects() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn compare_and_swap_swap_lost_ack_overwritten_is_indeterminate() {
+    let nats = NatsFixture::start().await;
+    let store_a = Arc::new(
+        proxied_store(&nats, |b| {
+            b.with_operation_timeout(Duration::from_millis(600))
+                .with_retry(RetryMode::fixed(20, Duration::from_millis(150)))
+        })
+        .await,
+    );
+    let store_b = Arc::new(NatsStore::connect(nats.direct_url()).await.unwrap());
+    let CasOutcome::Written(v1) = store_b
+        .compare_and_swap("swap-ow", None, b"v1".to_vec())
+        .await
+        .unwrap()
+    else {
+        panic!("seed must write");
+    };
+    store_a.load("swap-ow").await.unwrap();
+
+    nats.toxi.blackhole_responses().await;
+    let a = Arc::clone(&store_a);
+    let task_a = tokio::spawn(async move {
+        a.compare_and_swap("swap-ow", Some(v1), b"v2-a".to_vec())
+            .await
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let v2_a = loop {
+        if let Some(rec) = store_b.load("swap-ow").await.unwrap()
+            && rec.value == b"v2-a"
+        {
+            break rec.version;
+        }
+        assert!(std::time::Instant::now() < deadline, "v2-a did not land");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    // Rival overwrites A's committed write before A retries.
+    let CasOutcome::Written(_) = store_b
+        .compare_and_swap("swap-ow", Some(v2_a), b"v3-b".to_vec())
+        .await
+        .unwrap()
+    else {
+        panic!("rival overwrite must write");
+    };
+    tokio::time::sleep(Duration::from_millis(750)).await;
+    nats.toxi.heal().await;
+
+    let err = task_a
+        .await
+        .unwrap()
+        .expect_err("overwritten lost-ack swap must return indeterminate error");
+    assert_eq!(err.category(), "scheduler_store", "{err}");
+    assert!(
+        err.to_string().contains("indeterminate"),
+        "expected indeterminate error, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn server_clock_now_ms_and_stamped_scheduler_ops() {
+    let nats = NatsFixture::start().await;
+    let store = NatsStore::connect(nats.direct_url()).await.unwrap();
+
+    let now_ms = store.now_ms().await.expect("now_ms must return server ts");
+    let local_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    assert!(
+        now_ms.abs_diff(local_ms) < 60_000,
+        "server now_ms {now_ms} too far from local {local_ms}"
+    );
+
+    let (loaded, load_ts) = store.load_stamped("clock-key").await.unwrap();
+    assert!(loaded.is_none());
+    assert!(load_ts.is_some(), "load_stamped must return server_now");
+
+    let (outcome, swap_ts) = store
+        .compare_and_swap_stamped("clock-key", None, b"v1".to_vec())
+        .await
+        .unwrap();
+    assert!(matches!(outcome, CasOutcome::Written(_)));
+    assert!(
+        swap_ts.is_some(),
+        "compare_and_swap_stamped must return server_now"
+    );
+}
+
+#[tokio::test]
+async fn clear_if_max_sequence_racing_append_never_fractures_log() {
+    let nats = NatsFixture::start().await;
+    let store_a = Arc::new(NatsStore::connect(nats.direct_url()).await.unwrap());
+    let store_b = Arc::new(NatsStore::connect(nats.direct_url()).await.unwrap());
+
+    for round in 0..20u64 {
+        let id = format!("fence-clear-{round}");
+        for seq in 0..=2u64 {
+            store_a.append(&id, row(seq)).await.unwrap();
+        }
+        let a = Arc::clone(&store_a);
+        let b = Arc::clone(&store_b);
+        let id_a = id.clone();
+        let id_b = id.clone();
+        let (cleared, appended) =
+            tokio::join!(a.clear_if_max_sequence(&id_a, 2), b.append(&id_b, row(3)));
+        let was_cleared = cleared.expect("clear_if_max_sequence must not error");
+        let rows = store_a.load_run(&id).await.unwrap();
+        let seqs: Vec<u64> = rows.iter().map(|r| r.sequence).collect();
+        if was_cleared {
+            assert!(
+                appended.is_err(),
+                "round {round}: clear won so append(3) must fail with conflict"
+            );
+            assert!(
+                seqs.is_empty(),
+                "round {round}: cleared run must be empty, got {seqs:?}"
+            );
+        } else {
+            appended.expect("clear lost so append(3) must succeed");
+            assert_eq!(
+                seqs,
+                vec![0, 1, 2, 3],
+                "round {round}: losing clear must leave log intact"
+            );
+        }
+    }
+}

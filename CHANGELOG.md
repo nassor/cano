@@ -2,6 +2,41 @@
 
 ## Unreleased
 
+### Added
+
+- Defaulted `CheckpointStore::clear_if_head(workflow_id, expected_head)` (forwarded by
+  `#[checkpoint_store]` and implemented atomically in `PostgresStore`, `NatsStore`, `RedbStore`,
+  and `InMemoryCheckpointStore`) to prevent ABA log wipes of newly restarted runs when a stale
+  cleanup races a clear-and-restart.
+
+### Changed
+
+- **Breaking:** `CheckpointRow` now includes `fencing_token: Option<u64>` (with
+  `with_fencing_token` builder; `store::codec` writes `ROW_TAG_V9`/`V10` while decoding legacy
+  untagged and `V1`..`V8` rows; `PostgresStore` adds a nullable `fencing_token bigint` column).
+  All built-in stores and `InMemoryCheckpointStore` enforce monotonic `fencing_token` checks across
+  `append`, surviving `clear` / restart cycles via a per-workflow fence high-water mark so paused
+  zombie workers cannot overwrite a restarted run.
+
+### Fixed
+
+- `PostgresStore` and `NatsStore` `SchedulerStore::compare_and_swap` return an indeterminate
+  `CanoError::SchedulerStore` error instead of `Ok(CasOutcome::Conflict)` when a retried write
+  cannot prove whether its prior attempt committed.
+- Distributed scheduler lease renewals, `Due::Cron` future-tick rejection, optimistic release
+  backoffs, background loop scheduling, and `flow_info` status now anchor timestamps to the
+  authoritative store server clock offset instead of local wall clocks.
+- `NatsStore` implements authoritative server timestamps (`CheckpointStore::now_ms`,
+  `SchedulerStore::load_stamped`, `SchedulerStore::compare_and_swap_stamped`) via JetStream
+  `STREAM.INFO` metadata, and makes `clear_if_max_sequence` atomic using a Raft-ordered
+  clear-fence tombstone so concurrent appends cannot fracture the log.
+- `TimerTask` deadlines and resume waits now read `CheckpointStore::now_ms` when available instead
+  of local wall time.
+- Timeout-after-commit reconciliation in workflow execution and saga compensation now matches the
+  exact `CheckpointRow` head (recovering `Suspended` rows as `Ok(state)`, `Compensated` rows
+  during bounded compensation drains, and `StepCursor` / `TimerDeadline` writes).
+- `PostgresStore::list_runs` now classifies `RowKind::CompensationClaim` as `Compensating`.
+
 ## 0.19.0 - 2026-12-30
 
 ### Added
