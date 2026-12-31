@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.19.1 - 2026-12-31
+
 ### Added
 
 - Defaulted `CheckpointStore::clear_if_head(workflow_id, expected_head)` (forwarded by
